@@ -1,0 +1,106 @@
+# Two releases of the upstream for the release scenarios: the backend with
+# -version blue or green (answers carry X-Bench-Version) and a stats port no
+# route points at. release-both selects both, for cookie affinity (R4).
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: release-blue
+  namespace: bench-demo
+  labels: { app: release, version: blue, mxwaf-bench: "true" }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: release, version: blue } }
+  template:
+    metadata:
+      labels: { app: release, version: blue, mxwaf-bench: "true" }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: backend
+        image: ${BENCH_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/backend", "-size", "128", "-version", "blue", "-stats", ":8081", "-grpc", ""]
+        ports:
+        - { name: http, containerPort: 8080 }
+        - { name: stats, containerPort: 8081 }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 2
+        resources:
+          requests: { cpu: "${RELEASE_CPU}", memory: "${RELEASE_MEMORY}" }
+          limits: { cpu: "${RELEASE_CPU}", memory: "${RELEASE_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-blue
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  selector: { app: release, version: blue }
+  ports:
+  - { name: http, port: 8080, targetPort: 8080, appProtocol: http }
+  - { name: stats, port: 8081, targetPort: 8081 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: release-green
+  namespace: bench-demo
+  labels: { app: release, version: green, mxwaf-bench: "true" }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: release, version: green } }
+  template:
+    metadata:
+      labels: { app: release, version: green, mxwaf-bench: "true" }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: backend
+        image: ${BENCH_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/backend", "-size", "128", "-version", "green", "-stats", ":8081", "-grpc", ""]
+        ports:
+        - { name: http, containerPort: 8080 }
+        - { name: stats, containerPort: 8081 }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 2
+        resources:
+          requests: { cpu: "${RELEASE_CPU}", memory: "${RELEASE_MEMORY}" }
+          limits: { cpu: "${RELEASE_CPU}", memory: "${RELEASE_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-green
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  selector: { app: release, version: green }
+  ports:
+  - { name: http, port: 8080, targetPort: 8080, appProtocol: http }
+  - { name: stats, port: 8081, targetPort: 8081 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-both
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  selector: { app: release }
+  ports:
+  - { name: http, port: 8080, targetPort: 8080, appProtocol: http }

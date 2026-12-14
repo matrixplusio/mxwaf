@@ -1,0 +1,160 @@
+{{- /* The control plane makes every Gateway's proxies from these values
+(docs/design/provisioning.md); the checks on them stay here, where they are
+written. A release with a gateway alone is no longer possible. */}}
+{{- if not .Values.controlplane.enabled }}
+{{- fail "controlplane.enabled false (a release with a gateway alone) is no longer supported: the control plane makes each Gateway's proxies; see docs/upgrading.md" }}
+{{- end }}
+{{- if gt (int .Values.controlplane.maxGatewaysPerNamespace) (int .Values.controlplane.maxGateways) }}
+{{- fail "controlplane.maxGatewaysPerNamespace must not be above controlplane.maxGateways" }}
+{{- end }}
+{{- if not .Values.xds.certManager.enabled }}
+{{- fail "xds.certManager.enabled is required: the control plane has cert-manager issue each Gateway's proxies their client certificate" }}
+{{- end }}
+{{- /* The control plane refuses these too; said here, they fail at install. */}}
+{{- if and .Values.gateway.proxyProtocol.enabled (eq .Values.gateway.service.type "NodePort") }}
+{{- fail "gateway.proxyProtocol cannot be used with gateway.service.type NodePort: through a node port the proxies' peer is a node, or any pod reaching one" }}
+{{- end }}
+{{- if and .Values.gateway.proxyProtocol.enabled (or (not .Values.gateway.proxyProtocol.trustedProxies) (not .Values.networkPolicy.enabled)) }}
+{{- fail "gateway.proxyProtocol needs gateway.proxyProtocol.trustedProxies and networkPolicy.enabled: Envoy believes a PROXY header from anyone who connects" }}
+{{- end }}
+{{- if and .Values.gateway.tracing.enabled (eq (not .Values.gateway.tracing.otlp.tls.caConfigMap) (not .Values.gateway.tracing.otlp.plaintext)) }}
+{{- fail "gateway.tracing needs otlp.tls.caConfigMap or otlp.plaintext: true, one of the two" }}
+{{- end }}
+{{- $stats := .Values.gateway.metrics }}
+{{- $kafka := .Values.gateway.events.kafka }}
+{{- $store := .Values.gateway.events.store }}
+{{- /* The schema checks these too; a chart used as a subchart may skip it, and
+the string "false" counts as true in every check below. */}}
+{{- range $name, $v := dict "gateway.events.kafka.enabled" $kafka.enabled "gateway.events.kafka.plaintext" $kafka.plaintext "gateway.events.kafka.acceptUnseenDrops" $kafka.acceptUnseenDrops "gateway.events.kafka.tls.clientCertificate" $kafka.tls.clientCertificate "controlplane.events.sidecar" .Values.controlplane.events.sidecar "gateway.events.store.enabled" $store.enabled "gateway.events.store.all" $store.all }}
+{{- if not (kindIs "bool" $v) }}
+{{- fail (printf "%s must be true or false" $name) }}
+{{- end }}
+{{- end }}
+{{- if and $store.enabled (not .Values.eventStore.enabled) (not $store.url) }}
+{{- fail "gateway.events.store needs eventStore.enabled or gateway.events.store.url: otherwise every event would go to a Service that is not there" }}
+{{- end }}
+{{- /* Another release's store cannot be seen from here: its keepAll goes with
+store.all on each gateway, by hand. */}}
+{{- if and $store.enabled $store.all .Values.eventStore.enabled (not $store.url) (not .Values.eventStore.keepAll) }}
+{{- fail "gateway.events.store.all sends this release's store every event, and without eventStore.keepAll it keeps only security events: set both or neither" }}
+{{- end }}
+{{- $sidecar := or $kafka.enabled $store.enabled }}
+{{- if $kafka.enabled }}
+{{- if or (not $kafka.brokers) (not $kafka.topic) }}
+{{- fail "gateway.events.kafka needs brokers and topic" }}
+{{- end }}
+{{- if and $kafka.sasl.mechanism (not $kafka.sasl.secretName) }}
+{{- fail "gateway.events.kafka.sasl.mechanism needs sasl.secretName" }}
+{{- end }}
+{{- if and $kafka.tls.clientCertificate (not $kafka.tls.secretName) }}
+{{- fail "gateway.events.kafka.tls.clientCertificate needs tls.secretName" }}
+{{- end }}
+{{- if and $kafka.sasl.secretName (not $kafka.sasl.mechanism) }}
+{{- fail "gateway.events.kafka.sasl.secretName needs sasl.mechanism" }}
+{{- end }}
+{{- if and $kafka.plaintext (or $kafka.tls.secretName $kafka.tls.serverName $kafka.tls.clientCertificate) }}
+{{- fail "gateway.events.kafka: plaintext excludes the tls settings" }}
+{{- end }}
+{{- /* In the clear, PLAIN gives the password away and a captured SCRAM
+exchange can be attacked offline; the sidecar would refuse to start. */}}
+{{- if and $kafka.plaintext $kafka.sasl.mechanism }}
+{{- fail "gateway.events.kafka: plaintext and sasl together" }}
+{{- end }}
+{{- /* "full" events quote requests, credentials included. */}}
+{{- if and $kafka.plaintext (eq (toString .Values.controlplane.events.detail) "full") }}
+{{- fail "gateway.events.kafka.plaintext with controlplane.events.detail full would send request content and credentials in the clear" }}
+{{- end }}
+{{- /* The pattern in the schema takes these, and the sidecar refuses them at
+start, which keeps the Pod from being Ready. */}}
+{{- if regexMatch "^([0.]+(ms|s|m|h))+$" (toString $kafka.deliveryTimeout) }}
+{{- fail "gateway.events.kafka.deliveryTimeout must be above zero" }}
+{{- end }}
+{{- end }}
+{{- if $sidecar }}
+{{- /* A sidecar killed for memory makes the Pod not Ready: the gateway leaves
+the Service because of Kafka. The limit must hold the full buffer. */}}
+{{- $limit := toString (dig "limits" "memory" "" $kafka.resources) }}
+{{- if not (regexMatch "^[1-9][0-9]*(Mi|Gi)$" $limit) }}
+{{- fail "gateway.events.kafka.resources.limits.memory is required, in Mi or Gi" }}
+{{- end }}
+{{- $limitBytes := mul (trimSuffix "Mi" (trimSuffix "Gi" $limit) | int64) (ternary 1073741824 1048576 (hasSuffix "Gi" $limit)) }}
+{{- /* Measured at a full buffer, with the process's own 12 MiB in it: 2.7
+times at worst for 64 MiB of small events; at 3 times 16 MiB it touched the
+limit. */}}
+{{- /* Each record costs memory beyond its bytes: about 530 measured, 600 here.
+Anything that may write the socket can send "{}", so bytes do not bound it.
+Kafka's buffer and the store's each hold up to these. */}}
+{{- $outputs := ternary 2 1 (and $kafka.enabled $store.enabled) }}
+{{- $byBytes := add (mul 3 (int64 $kafka.maxBufferedBytes) $outputs) 33554432 }}
+{{- $byRecords := add (mul 600 (int64 $kafka.maxBuffered) $outputs) 33554432 }}
+{{- if lt $limitBytes (max $byBytes $byRecords) }}
+{{- fail "gateway.events.kafka.resources.limits.memory must be at least, for each of Kafka and the store, 3 times maxBufferedBytes and 600 bytes per maxBuffered record, plus 32 MiB" }}
+{{- end }}
+{{- /* The module's drops (would-block above all) are counted in the proxy's
+statistics and logged nowhere: without them the loss cannot be seen. */}}
+{{- if not (or $stats.enabled $kafka.acceptUnseenDrops) }}
+{{- fail "gateway.events.kafka needs gateway.metrics.enabled: events the module drops are counted only there; set gateway.events.kafka.acceptUnseenDrops to go without" }}
+{{- end }}
+{{- $port := $kafka.metricsPort }}
+{{- if not (and (or (kindIs "float64" $port) (kindIs "int64" $port) (kindIs "int" $port)) (ge (int $port) 1) (le (int $port) 65535) (eq (float64 (int $port)) (float64 $port))) }}
+{{- fail "gateway.events.kafka.metricsPort must be a port number" }}
+{{- end }}
+{{- if and $stats.enabled (eq (int $stats.port) (int $port)) }}
+{{- fail "gateway.events.kafka.metricsPort is gateway.metrics.port" }}
+{{- end }}
+{{- end }}
+{{- /* Both halves together: the control plane's setting reaches every
+gateway, so with only one of them the events would go nowhere. */}}
+{{- if ne (not (not $sidecar)) (not (not .Values.controlplane.events.sidecar)) }}
+{{- fail "a gateway events sidecar (gateway.events.kafka or gateway.events.store) and controlplane.events.sidecar go together" }}
+{{- end }}
+{{- if $stats.enabled }}
+{{- /* --set gives integers, values files float64: both, if whole. */}}
+{{- if not (and (or (kindIs "float64" $stats.port) (kindIs "int64" $stats.port) (kindIs "int" $stats.port)) (ge (int $stats.port) 1) (le (int $stats.port) 65535) (eq (float64 (int $stats.port)) (float64 $stats.port))) }}
+{{- fail "gateway.metrics.port must be a port number" }}
+{{- end }}
+{{- end }}
+{{- range .Values.challenge.gateways }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?/[a-z0-9]([-.a-z0-9]{0,251}[a-z0-9])?$" (toString .)) }}
+{{- fail (printf "challenge.gateways: %q is not namespace/name" (toString .)) }}
+{{- end }}
+{{- end }}
+---
+# The proxies' parameters. Read by the control plane once, at start; its
+# Deployment carries a checksum of them, so that a change restarts it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.cp" . }}-gateway-defaults
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+data:
+  defaults.json: |
+    {{- include "mxwaf.gatewayDefaults" . | nindent 4 }}
+{{- if and (or $stats.enabled $sidecar) $stats.podMonitor.enabled }}
+{{- if not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PodMonitor") }}
+{{- fail "gateway.metrics.podMonitor.enabled needs the PodMonitor resource of the Prometheus Operator" }}
+{{- end }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ .Release.Name }}-gateway
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  # Every Gateway's proxies, as the control plane labels them.
+  selector:
+    matchLabels: {{- include "mxwaf.gwSelector" . | nindent 6 }}
+  podMetricsEndpoints:
+    {{- if $stats.enabled }}
+    - port: stats
+      path: /stats/prometheus
+      interval: {{ $stats.podMonitor.interval }}
+    {{- end }}
+    {{- if $sidecar }}
+    - port: events-metrics
+      path: /metrics
+      interval: {{ $stats.podMonitor.interval }}
+    {{- end }}
+{{- end }}

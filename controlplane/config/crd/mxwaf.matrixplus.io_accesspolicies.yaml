@@ -1,0 +1,241 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: accesspolicies.mxwaf.matrixplus.io
+spec:
+  group: mxwaf.matrixplus.io
+  names:
+    categories:
+    - mxwaf
+    kind: AccessPolicy
+    listKind: AccessPolicyList
+    plural: accesspolicies
+    singular: accesspolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetRef.kind
+      name: Target
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AccessPolicy allows or denies client addresses on a Gateway, a namespace
+          or an HTTPRoute. A refused request is answered 403 before the WAF sees it.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              AccessPolicySpec says which client addresses may reach the target. The
+              client address is the one the gateway derives from the connection and its
+              trusted-proxies annotation, never a header the client sets on its own.
+
+              Entries are an IPv4 or IPv6 address or a CIDR prefix without host bits,
+              such as 10.0.0.0/8. The control plane checks them; a policy with a bad
+              entry closes the routes it targets rather than being skipped.
+            properties:
+              allow:
+                description: |-
+                  Allow, when set, is the only set of addresses let through. The most
+                  specific policy that sets it decides it on its own, so a route can
+                  narrow what its namespace or gateway allows. To refuse everyone, deny
+                  0.0.0.0/0 and ::/0; an empty list is not accepted, because an empty
+                  list and an absent one are too easily confused.
+                items:
+                  maxLength: 64
+                  type: string
+                maxItems: 1024
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: set
+              allowGroups:
+                description: |-
+                  AllowGroups adds the entries of these IP groups to Allow. Setting it
+                  sets Allow, even without entries of its own: the policy then lets
+                  through only the groups' addresses, and nobody if they are empty.
+                items:
+                  description: |-
+                    IPGroupRef names an IPGroup: one of the policy's own namespace, or a
+                    global one in the control plane's namespace. A group elsewhere, or one
+                    that does not exist, makes the policy invalid.
+                  properties:
+                    name:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: |-
+                        Namespace is empty for the policy's own namespace, or the control
+                        plane's for a global group.
+                      maxLength: 63
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 32
+                type: array
+                x-kubernetes-list-type: atomic
+              deny:
+                description: |-
+                  Deny addresses are refused whatever Allow says. They add up with those
+                  of less specific policies: a route cannot lift what its gateway denies.
+                items:
+                  maxLength: 64
+                  type: string
+                maxItems: 1024
+                type: array
+                x-kubernetes-list-type: set
+              denyGroups:
+                description: DenyGroups adds the entries of these IP groups to Deny.
+                items:
+                  description: |-
+                    IPGroupRef names an IPGroup: one of the policy's own namespace, or a
+                    global one in the control plane's namespace. A group elsewhere, or one
+                    that does not exist, makes the policy invalid.
+                  properties:
+                    name:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: |-
+                        Namespace is empty for the policy's own namespace, or the control
+                        plane's for a global group.
+                      maxLength: 63
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 32
+                type: array
+                x-kubernetes-list-type: atomic
+              targetRef:
+                description: |-
+                  TargetRef names what a policy is attached to. It has no namespace: a
+                  policy only reaches objects in its own namespace.
+
+                  The rule avoids an empty string literal on purpose: gofmt rewrites two
+                  adjacent quotes in a comment into one typographic quote, which breaks it.
+                properties:
+                  group:
+                    description: |-
+                      Group is "gateway.networking.k8s.io" for a Gateway or HTTPRoute and
+                      empty for a Namespace.
+                    maxLength: 253
+                    type: string
+                  kind:
+                    enum:
+                    - Gateway
+                    - HTTPRoute
+                    - Namespace
+                    type: string
+                  name:
+                    description: |-
+                      Name of the Gateway or HTTPRoute. Must be empty for a Namespace, which
+                      always means the policy's own namespace.
+                    maxLength: 253
+                    type: string
+                required:
+                - kind
+                type: object
+                x-kubernetes-validations:
+                - message: a Namespace target takes no group and no name; a Gateway
+                    or HTTPRoute target needs group gateway.networking.k8s.io and
+                    a name
+                  rule: 'self.kind == ''Namespace'' ? (!has(self.group) || size(self.group)
+                    == 0) && (!has(self.name) || size(self.name) == 0) : (has(self.group)
+                    && self.group == ''gateway.networking.k8s.io'' && has(self.name)
+                    && size(self.name) > 0)'
+            required:
+            - targetRef
+            type: object
+          status:
+            description: AccessPolicyStatus reports whether the policy is in effect.
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

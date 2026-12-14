@@ -1,0 +1,11 @@
+# kong/kong-operator chart 1.4.3 (Kong Operator 2.3.4). Checked with helm
+# template: with these values it renders no Gateway API CRDs.
+gwapi-standard-crds:
+  # Off: would install Gateway API 1.6.2 CRDs over ours.
+  enabled: false
+gwapi-experimental-crds:
+  enabled: false
+ko-crds:
+  # Kong's own CRDs (*.konghq.com), as templates; removed by the runner after
+  # uninstall since they are kept by helm (gateway.sh).
+  enabled: true

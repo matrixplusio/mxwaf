@@ -1,0 +1,826 @@
+# 中文说明见 docs/quickstart.md。 / See docs/quickstart.md.
+
+# Images. Pin them by digest (repository@sha256:...) outside development:
+# a tag can be moved.
+images:
+  controlplane: mxwaf-controlplane:0.1.0
+  gateway: mxwaf-gateway:0.1.0
+  pullPolicy: IfNotPresent
+
+# The GatewayClass this installation serves. Set create to false when it is
+# managed elsewhere; its controllerName must still be ours.
+gatewayClass:
+  create: true
+  name: mxwaf
+  # What this class's Gateways' proxies take instead of the defaults:
+  # serviceType (ClusterIP, NodePort or LoadBalancer) and replicas (1 to 32);
+  # http.extraMethods (WebDAV-style methods only, never TRACE or CONNECT) and
+  # http.http10 (accept HTTP/1.0); errorPages ("503.html": "<page>", for 404,
+  # 502, 503 and 504 the gateway itself answers, at most 16 KiB each; see
+  # docs/design/gateway-api.md, section 12). Set, the chart makes the
+  # ConfigMap <release>-gatewayclass-parameters and names it in the class's
+  # parametersRef. Empty: the defaults under gateway.* (docs/design/provisioning.md).
+  #
+  # Addresses a Gateway may ask for in spec.addresses (LoadBalancer only):
+  # addresses.cidrs ["192.0.2.0/24"]; without it none, so that one tenant
+  # cannot take an address meant for another. They go to the Service's
+  # spec.loadBalancerIP (one address), or, with loadBalancerIPAnnotation
+  # (the load balancer's own annotation, such as MetalLB's), to that
+  # annotation, comma-separated.
+  #
+  # Backends outside the cluster (docs/design/gateway-api.md, "Backends
+  # outside the cluster"): externalBackends.hosts the names an ExternalName
+  # Service may point at ("api.example.com", "*.example.com", with ":port"
+  # when not 443), externalBackends.cidrs the addresses it may point at or
+  # resolve to, private ones included. The control plane resolves the names
+  # and hands the proxies checked addresses. Loopback, link-local and cloud
+  # metadata addresses are refused whatever is listed. A private range listed
+  # that holds the cluster's own Pods or Services lets routes reach them
+  # without a ReferenceGrant. Empty, the default, allows nothing outside.
+  # externalBackends.endpointCIDRs are the addresses, other than private ones,
+  # that EndpointSlices may have: the Pod range of a cluster whose Pods are
+  # not given private addresses (IPv6 global addresses, the shared range of
+  # carrier-grade NAT), or nodes' public addresses for hostNetwork Pods.
+  # ExternalName Services never use it.
+  parameters: {}
+  # Other parameter ConfigMaps, in this namespace, that classes made
+  # elsewhere may name in their parametersRef; the control plane may read
+  # these names and no other ConfigMap. A class naming one not listed is
+  # Accepted=False (InvalidParameters).
+  parameterConfigMaps: []
+
+controlplane:
+  # One control plane serves every Gateway of the class and makes each one's
+  # proxies in this namespace (docs/design/provisioning.md). Install it once.
+  # false (a release with a gateway alone) is no longer supported.
+  enabled: true
+  # How many Gateways are served (their configuration built and their
+  # proxies made), by when each was first admitted; the others are told
+  # OverQuota in their status until one goes. A Gateway served is never pushed
+  # out; one that leaves (another class, addresses it cannot have) loses its
+  # place and comes back at the end.
+  maxGateways: 32
+  # How many of them one namespace may have, the oldest first: so that one
+  # tenant cannot take every place. Those past it are told OverQuota and
+  # take no place in maxGateways.
+  maxGatewaysPerNamespace: 4
+  # One by default. Proxies keep running what they have while it restarts, and
+  # replicas each build their own snapshot, so with more than one a proxy that
+  # reconnects to a replica behind goes back to older configuration, possibly a
+  # weaker WAF mode, until that replica catches up. A rolling update runs two
+  # for a moment, with the same window. New proxies do not come up while no
+  # replica is running (docs/design/controlplane.md).
+  replicas: 1
+  # The behaviour layer (docs/design/behavior.md, section 12). Its bans and
+  # challenges hold for a source on every route of the gateway, other
+  # namespaces' included, so only Gateway policies may use them; true lets
+  # namespace and route policies do so too, for tenants trusted with that.
+  behavior:
+    routeActions: false
+    # Send the behaviour layer's rate rules (CC protection, section 13) to
+    # the gateways. A gateway image from before them refuses its whole
+    # configuration when one is named; set false while such gateways remain,
+    # and rate rules are reported as not applied meanwhile.
+    rate: true
+    # Let Gateways' owners lift bans through the management API (section 12):
+    # the control plane keeps every Gateway's releases in one ConfigMap of
+    # this namespace, which the chart makes, and sends them as
+    # behavior_release. A gateway
+    # image from before it refuses its whole configuration when one is named;
+    # set false while such gateways remain, and the API answers 503.
+    release: true
+  # AuthPolicy (docs/design/gateway-api.md). jwksAllowedHosts are the hosts
+  # whose HTTPS URLs AuthPolicies may fetch JWT keys from, outside the
+  # cluster: "idp.example.com", "*.example.com" (names below it) or either
+  # with ":port" (443 otherwise). Names only, never addresses. Empty, the
+  # default, allows no URL: keys then come from a ConfigMap or a Service.
+  # oidcAllowedHosts are the hosts an AuthPolicy's OIDC sign-in provider may
+  # be on (its authorization, token, end session and key endpoints), in the
+  # same form; empty, the default, allows no sign-in. Setting it makes the
+  # Secret <controlplane>-oidc-key the cookie keys are derived from.
+  auth:
+    jwksAllowedHosts: []
+    oidcAllowedHosts: []
+  # Direct responses a route's filter takes from a ConfigMap
+  # (docs/design/gateway-api.md): how many ConfigMaps across the cluster,
+  # and how many bytes of their keys, the control plane holds at most. A
+  # rule naming one past them answers 500 and says so in its status. Only
+  # with gateway.backendTLSPolicy, which reads ConfigMaps.
+  directResponse:
+    configMaps: 256
+    bytes: 1048576
+  # Traffic statistics (docs/design/traffic-stats.md): every gateway's WAF
+  # module counts requests, status classes, time in the WAF, top lists and
+  # cardinality sketches per route, and sends a summary a minute and a rate
+  # every 5 seconds with its events, which the event store keeps for the
+  # management API's /traffic endpoints. No request and no address is kept,
+  # only counts. Off by default until load tested. Needs
+  # controlplane.events.sidecar and gateway.events.store (and eventStore).
+  # A gateway image from before it refuses its whole configuration while on.
+  # The sketches' hash key is in the Secret <controlplane>-traffic-key,
+  # made empty here and filled once by the control plane, kept on uninstall:
+  # deleting it makes a new key, and ranges across the change merge high.
+  traffic:
+    enabled: false
+    # Routes a gateway worker tracks a minute; more fold into the gateway's
+    # other routes. 1 to 4096.
+    routesMax: 256
+    # Bytes of one datagram of a summary, 1024 to 65507.
+    partBytes: 60000
+  # Rule files, as PATH or PATH=SHA256 inside the gateway image. Empty means
+  # the image's defaults (the rule set and mxwaf-defaults.conf). Any entry
+  # replaces the defaults as a whole.
+  rules: []
+  # A rule inventory for custom rules, as a path the control plane can read
+  # (mount it with extraVolumes). Empty uses the built-in one when it fits.
+  ruleInventory: ""
+  # What one namespace's routes may hold of a gateway's WAF configuration. Past
+  # it the namespace's own longest routes give way (uninspected, or 503 if set
+  # to refuse); no other namespace is touched. An eighth of the gateway's total
+  # of 32 MiB, so eight namespaces at full quota fit on one port with no exclusions
+  # at the Gateway; a second port or Gateway exclusions fit fewer, as the total
+  # counts real bytes. Past the total, one tenant can cost another
+  # (docs/design/controlplane.md).
+  namespaceWAFQuotaBytes: 4194304
+  # The control plane's own metrics, over HTTPS with the xDS server
+  # certificate, at /metrics. A scraper needs a service account token bound
+  # to the ClusterRole <release>-controlplane-metrics-reader (cluster-wide
+  # GET /metrics), and must trust the xDS CA with server_name set to the
+  # certificate's host name (see docs/metrics.md). With networkPolicy
+  # enabled, only pods in scraperNamespace reach the port.
+  metrics:
+    enabled: false
+    port: 8443
+    scraperNamespace: monitoring
+  # The management API (docs/design/management-api.md) over HTTPS, on every
+  # replica. certSecret is an existing kubernetes.io/tls Secret whose
+  # certificate carries the name clients use. Callers authenticate with
+  # their own Kubernetes token. With networkPolicy enabled, only pods in
+  # clientNamespaces reach it; empty lets every namespace through (the API
+  # authenticates every request either way). Do not put it behind a proxy:
+  # its rate limit before authentication is per source address, and behind
+  # a proxy every caller shares one. With it on, the Service keeps each
+  # client on one replica, since a list's continue token is signed by the
+  # replica that gave it. ui.enabled also serves the web UI on the same port,
+  # from /usr/share/mxwaf/ui in the image; with an image without it the pages
+  # answer 503, mxwaf_controlplane_ui_loaded is 0, and the rest runs on. The
+  # UI is signed into with accounts (docs/design/ui-accounts.md), kept in the
+  # event store's PostgreSQL, so it needs eventStore.enabled. Without a
+  # session only the sign-in page is served. The first administrator, admin,
+  # gets the password in the Secret <release>-controlplane-ui-admin (key
+  # password), generated once, or in ui.adminSecret, a Secret of your own
+  # with that key (required when rendering without a cluster); it must be
+  # changed at the first sign-in. Accounts' writes are made as the control
+  # plane, which ui.enabled lets write the two policies: whoever can change
+  # the account database (its mxwaf_ui role, or the database's superuser)
+  # can therefore change those policies in every namespace, so guard its
+  # credentials as you would that permission. The ConfigMap
+  # <release>-controlplane-ui-state records that accounts were made; an
+  # emptied account table then gets no new administrator, and the alert
+  # MxwafUIAccountsEmptied fires. That mark guards only against an emptied
+  # table being given its administrator again with the initial password: not
+  # against account rows changed in the database, and it is lost if the
+  # ConfigMap is deleted or replaced whole (a GitOps sync with Replace).
+  # Failed sign-ins lock a source out of an account for 15 minutes, no
+  # longer when repeated; the account as a whole is only delayed, which
+  # slows guesses one after another but not many sent at once; there is no
+  # list of weak passwords. A locked-out administrator is let back in
+  # from outside the UI:
+  #   kubectl exec deploy/<release>-controlplane -- mxwaf-controlplane accounts unlock admin
+  # (or accounts reset-password admin, the new password on standard input).
+  # While the database cannot be reached the control plane runs on, the
+  # UI's sign-in answers 503, and it keeps trying.
+  api:
+    enabled: false
+    port: 9443
+    certSecret: ""
+    clientNamespaces: []
+    # CIDRs of the proxies in front of the API (an Ingress controller's
+    # pods, a load balancer) whose X-Forwarded-For is believed. Required when
+    # the UI is reached through one: otherwise every caller has the proxy's
+    # address, so all share one sign-in limit, and ten wrong passwords from
+    # anyone lock everyone out of that account for 15 minutes. Empty (the
+    # default) believes no X-Forwarded-For, which is right when clients
+    # reach the Service directly. Only the header's last entry counts, the
+    # client as the proxy saw it; nothing a client writes further left does
+    # (one proxy hop; several in a row are not supported yet). List the
+    # proxies' own addresses only, never the pod network or any range with
+    # clients in it: every address in a trusted range can name any source.
+    trustedProxies: []
+    ui:
+      enabled: false
+      adminSecret: ""
+      # How long the copy of the management API's audit records in the
+      # account database is kept, whole hours from 24h to 87600h (180 days by
+      # default), for the UI's audit log; past it they are deleted every
+      # hour. The control plane's standard output keeps every record anyway,
+      # for as long as the log collector does.
+      auditRetention: 4320h
+      # The most records the copy holds, whatever their age, by class, each
+      # trimmed among its own alone every 10 minutes, the oldest first,
+      # counted (mxwaf_controlplane_audit_db_trimmed_total{class}, alert
+      # MxwafAuditLogTrimmed): what callers did with the permission to
+      # (from 10000), what authenticated callers were refused (from 1000),
+      # and refused sign-ins with their challenges (from 1000). A flood of
+      # refusals or sign-ins never trims what administrators did. About 450
+      # bytes a record: the defaults take about 540 MB of the event store's
+      # PostgreSQL volume at most.
+      auditMaxRows: 1000000
+      auditMaxRefusedRows: 100000
+      auditMaxSignInRows: 100000
+  # Decision events of every gateway's WAF module (docs/design/events.md):
+  # stdout, to the gateway container's standard output for the log
+  # collector; or sidecar, to the events sidecar beside every gateway of the
+  # class, which sends them to Kafka (gateway.events.kafka); sidecar takes
+  # precedence. With sidecar, a gateway without the sidecar drops its events
+  # (counted, mxwaf_events_dropped{reason="unavailable"}). detail "full"
+  # quotes request content, credentials included. On by default, at ids: every pass of what
+  # could not be judged leaves a trace, and a slow collector loses events rather
+  # than holds up requests. ids still carry paths, parameter names and client
+  # addresses (docs/design/events.md). Clean decisions and what the route or
+  # protocol leaves uninspected are counts only, unless clean is set. stdout false
+  # and sidecar false writes none, with a warning at start.
+  events:
+    stdout: true
+    sidecar: false
+    detail: ids
+    clean: false
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    # The control plane, and up to two definition checks of up to half this.
+    limits: { memory: 384Mi }
+  extraVolumes: []
+  extraVolumeMounts: []
+
+# The proxies the control plane makes for every Gateway of the class, all
+# alike: a Deployment, a Service with the ports of the Gateway's accepted
+# listeners, a client certificate and a PodDisruptionBudget, in this
+# namespace (docs/design/provisioning.md). Gateway owners change none of
+# this. The proxies listen on the listeners' own ports, below 1024 too,
+# through the pod sysctl net.ipv4.ip_unprivileged_port_start=0: on a cluster
+# that forbids it they do not start. When on, gateway.metrics.port and
+# gateway.events.kafka.metricsPort are the proxies' own and refused to
+# listeners. Readiness takes no port: the probe asks Envoy's admin socket
+# from inside the container (mxwaf-probe, in the gateway image).
+gateway:
+  # Where a route's requests go (docs/design/controlplane.md, "Backends"):
+  # endpointSlice sends them to the Service's ready Pods, read from
+  # EndpointSlices and delivered to the proxies over EDS; clusterIP to the
+  # Service's cluster IP, as releases before did (headless Services are then
+  # refused). Nothing switches from one to the other by itself.
+  backendEndpoints: endpointSlice
+  # With endpointSlice: also take EndpointSlices that Kubernetes'
+  # endpointslice controller did not make, and those of Services without a
+  # selector (whose backends otherwise answer 503). Off, because anyone who
+  # may write EndpointSlices in a namespace could then send its routes, and
+  # the gateway, to any address. On, a tenant may point the gateway at any
+  # private address in the cluster's reach. On or off, an address in any
+  # slice that is not private is taken only when the class's
+  # externalBackends.endpointCIDRs lists it: a cluster whose pods are not
+  # given private addresses lists their range there.
+  unmanagedEndpointSlices: false
+  # WebSocket upgrades on every route whose backends speak HTTP/1 (and on
+  # Service ports with appProtocol kubernetes.io/ws). The WAF inspects the
+  # handshake, which can be refused like any request; what follows it is not
+  # inspected, and is counted as `tunnel`. false refuses upgrades, and routes
+  # to kubernetes.io/ws ports, for every Gateway of this installation.
+  webSocket: true
+  # BackendTLSPolicy (Gateway API): TLS to the Service ports a policy
+  # targets, verified with the CA certificates of the ConfigMaps it names
+  # (ca.crt). That takes reading ConfigMaps in every namespace: the control
+  # plane gets a ClusterRole for it, and keeps nothing of them but ca.crt.
+  # false renders no such role, refuses every BackendTLSPolicy, and leaves
+  # the ports they target unserved rather than reached in plain text.
+  backendTLSPolicy: true
+  # Interface definitions for the context layer (docs/design/context.md):
+  # ConfigMaps in this release's namespace, immutable, each holding OpenAPI
+  # 3.0 or 3.1 definitions as JSON (at most 1 MiB, a ConfigMap's limit).
+  # Each is mounted into the proxies of the Gateways its annotation
+  # mxwaf.matrixplus.io/openapi-for names, as <namespace>/<name> (several
+  # comma separated), and policies of a Gateway may name only those. The
+  # control plane may read only these. A new definition is a new ConfigMap:
+  # listing it, or naming another Gateway in its annotation, rolls those
+  # proxies, and until a proxy restarts it cannot read it and keeps its
+  # previous configuration. At most 64.
+  openapi:
+    configMaps: []
+  # The events sidecar (docs/design/events.md, "To Kafka"): receives the
+  # WAF module's events over a socket in a volume the two containers share
+  # and sends them to Kafka. For it to receive any, the control plane runs
+  # with controlplane.events.sidecar. TLS is on unless plaintext is set;
+  # without tls.secretName the system's CAs are trusted. tls.secretName
+  # holds ca.crt, and with clientCertificate also tls.crt and tls.key, for
+  # brokers that ask for one. sasl.secretName holds username and password.
+  # Events the module cannot hand over are counted only in the proxy's
+  # statistics, so gateway.metrics must be on unless acceptUnseenDrops is set.
+  # The sidecar's own metrics, on metricsPort, are plain and unauthenticated;
+  # they are not part of the Service.
+  events:
+    # To the event store (eventStore below; docs/design/events.md, "The event
+    # store"), by the same sidecar, with the same limits as Kafka's below.
+    # This Gateway's client certificate is its identity there. url is for a
+    # store of another release; empty means this release's. The store's
+    # certificate must chain to the CA of the xds client Secret.
+    # Only security events are sent; all, for a store of another release that
+    # has eventStore.keepAll (with this release's store, keepAll is enough).
+    store:
+      enabled: false
+      url: ""
+      all: false
+    kafka:
+      enabled: false
+      brokers: ""
+      topic: ""
+      plaintext: false
+      tls: { secretName: "", serverName: "", clientCertificate: false }
+      sasl: { mechanism: "", secretName: "" }
+      maxBuffered: 100000
+      maxBufferedBytes: 67108864
+      deliveryTimeout: 2m
+      metricsPort: 9102
+      acceptUnseenDrops: false
+      # net.unix.max_dgram_qlen in the Pod; 0 leaves the default (often 10).
+      # An unsafe sysctl: the kubelet refuses the Pod, and with it the gateway,
+      # unless started with --allowed-unsafe-sysctls=net.unix.max_dgram_qlen.
+      maxDatagramQueue: 0
+      resources:
+        requests: { cpu: 20m, memory: 64Mi }
+        # At least 3 times maxBufferedBytes plus 32 MiB, and 600 bytes per
+        # maxBuffered record plus 32 MiB, or rendering fails. A sidecar
+        # killed for memory takes the Pod out of the Service.
+        limits: { memory: 256Mi }
+  # Operations (docs/design/provisioning.md, "Operations"): set here by the
+  # platform, the same for every Gateway; no Gateway or route owner can change
+  # them. All off by default.
+  #
+  # One JSON line per request on each proxy's stdout. The fields are fixed:
+  # time, request id, client address (as the WAF and access rules see it),
+  # method, authority, path without the query string, protocol, status,
+  # response flags, bytes in and out, duration, time to the backend's first
+  # byte, route, backend cluster and address. No headers, cookies, query
+  # strings, bodies or user agent. Requests a protocol guard refused have a
+  # route named mxwaf-guard-*. Not a replacement for the WAF's events.
+  accessLog:
+    enabled: false
+  # OpenTelemetry spans (OTLP over gRPC). otlp.service is the collector's
+  # Service inside the cluster, as namespace/name:port; no URL is taken.
+  # tls.caConfigMap, a ConfigMap in this release's namespace with ca.crt,
+  # makes the proxies speak TLS and verify name.namespace.svc: the control
+  # plane reads it (by that name only) and sends it with the configuration;
+  # missing or unusable, no spans are sent and the Gateway's status says so,
+  # nothing else is held up. A changed CA is taken up at the Gateway's next
+  # reconcile. Without it
+  # plaintext: true must be set, for a collector reached inside the cluster
+  # only. W3C traceparent passes through. Spans carry no query string and no
+  # header the gateway adds; Envoy's own user_agent tag cannot be turned off
+  # (docs/known-limits.md). samplingPercent: 0 to 100.
+  tracing:
+    enabled: false
+    otlp:
+      service: ""
+      tls: { caConfigMap: "" }
+      plaintext: false
+    samplingPercent: 1
+  # gzip of responses of these types, at least minBytes long, when the client
+  # takes gzip and the backend did not compress them itself. The WAF inspects
+  # the response before it is compressed. Compression over HTTPS of a page that
+  # reflects input and carries a secret can leak the secret (BREACH, see
+  # docs/known-limits.md): keep to static types such as these.
+  compression:
+    enabled: false
+    minBytes: 1024
+    contentTypes: [text/css, application/javascript, image/svg+xml]
+  # The PROXY protocol (v1 and v2) on every listener: the client address is
+  # the one the load balancer's header gives, and a connection without a
+  # header is closed. Envoy believes a header from whoever connects, so the
+  # proxies close connections whose direct peer is outside trustedProxies
+  # (the load balancers' addresses as the proxies see them; refusals count in
+  # mxwaf_proxy_protocol.rbac.denied), and each Gateway's NetworkPolicy admits
+  # the listener ports from those ranges alone as a second layer, where the
+  # CNI enforces it. Needs networkPolicy.enabled. With a LoadBalancer Service,
+  # externalTrafficPolicy becomes Local, so that the peer is the load balancer
+  # and not a node: only nodes with a ready proxy get traffic, by the load
+  # balancer's health check. Not with service.type NodePort. trustedProxies
+  # must never include the cluster's node or pod ranges. List each load
+  # balancer address as a single address (/32 or /128), such as the fixed
+  # address a load balancer has in each zone, not the subnet it runs in:
+  # anything else in that subnet could claim any client address. A load
+  # balancer health-checking the traffic port must send the PROXY header from
+  # a listed address, or the check fails and the node gets no traffic.
+  proxyProtocol:
+    enabled: false
+    trustedProxies: []
+  # A HorizontalPodAutoscaler for each Gateway's proxies, on the proxy
+  # container's CPU against resources.requests.cpu; their Deployment then has
+  # no replica count of its own. A GatewayClass's replicas parameter becomes
+  # the minimum (cut to maxReplicas). maxReplicas is at most 64. Needs
+  # metrics-server; without it the autoscaler does nothing and the proxies
+  # stay at what they have. A minimum of 1 means no PodDisruptionBudget.
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilization: 70
+  # Without autoscaling. Rollouts start a new proxy before stopping an old
+  # one (maxSurge 1, maxUnavailable 0).
+  replicas: 2
+  # Envoy worker threads. 0 takes resources.limits.cpu, rounded down and at
+  # least 1; without a CPU limit Envoy uses one per CPU of the node.
+  concurrency: 0
+  # The most client connections one proxy holds; new ones beyond it are
+  # closed on accept. 0 derives it from resources.limits.memory: half the limit
+  # less a fortieth for bodies collected first and two for copies kept for a
+  # later rule (17/40 of it), at 1.25 MiB a connection (about 696 for 2Gi),
+  # at least 64 and at most
+  # 50000; 50000 without a memory limit. A number set here above what the
+  # limit holds is used, with a warning at start. Raise the memory limit and
+  # the derived value follows. The WAF module holds request bodies it inspects
+  # within a tenth of the limit; with what it derives from them, about a fifth
+  # (measured, not fully accounted for). HTTP/2 multiplexes up to 100 streams
+  # per connection, so this counts connections, not streams; memoryGuard is
+  # the backstop (docs/design/controlplane.md).
+  maxConnections: 0
+  # Near the container's memory limit the proxy answers new requests 503 and
+  # then stops accepting connections, rather than be killed for memory with
+  # every connection on it: on Envoy's heap at 80% / 85% of the limit, or the
+  # container at 90% / 92% (docs/design/controlplane.md). Needs
+  # resources.limits.memory, from 256Mi to 1Ti.
+  memoryGuard: true
+  # Listener parameters for every Gateway, the install's layer: a class's
+  # parameters (key "listener") and each Gateway's GatewayPolicy override it
+  # (docs/design/configurable-layer.md). Empty keeps the defaults, which are
+  # hardening rather than Envoy's own. Ranges: connectTimeout 1s-75s,
+  # idleConnectionTimeout 1s-10m (60s), requestHeadersTimeout 1s-30s (10s),
+  # streamIdleTimeout 1s-1h (5m), maxRequestHeaders 1-200 (100);
+  # http2.connectionWindowBytes 65536-1048576 and http2.maxConcurrentStreams
+  # 1-100 can only be tightened: a wider window or more streams multiply
+  # what one connection holds, past what maxConnections is derived from.
+  # Changing these rebuilds the listeners, which closes open connections.
+  listener: {}
+  service:
+    # Of each Gateway's Service: LoadBalancer, NodePort or ClusterIP. Its
+    # ports are the Gateway's; its address is the Gateway's status.addresses
+    # (a load balancer's once assigned, the cluster address otherwise).
+    type: LoadBalancer
+    # None or ClientIP. A waiting room counts its places on each proxy, so
+    # with more than one proxy (or autoscaling) a visitor must keep reaching
+    # the same one, or they queue again; the routes' status says so when it
+    # is not set. ClientIP keys on the source address the Service sees:
+    # behind a load balancer that hides it (the PROXY protocol, a CDN, a
+    # layer-7 load balancer) it keys on the load balancer's address instead,
+    # which sends its traffic to one proxy; there make the load balancer
+    # sticky, or run one proxy. It applies to every route of the gateway.
+    # See docs/provisioning.md.
+    sessionAffinity: None
+    # With ClientIP: 1-86400 seconds, 0 for the Kubernetes default (10800).
+    sessionAffinityTimeoutSeconds: 0
+  # The proxies' statistics in Prometheus format, at /stats/prometheus on a
+  # port of their own and nothing else. They are served without
+  # authentication and name every route and backend: restrict the port to
+  # the scraper, for example with a NetworkPolicy (see docs/metrics.md). It
+  # is not part of the Service.
+  metrics:
+    enabled: false
+    port: 19001
+    # The namespace whose pods may reach the proxies' statistics and the
+    # events sidecar's metrics, through the NetworkPolicy the control plane
+    # makes for each Gateway's proxies (with networkPolicy.enabled; see
+    # docs/design/provisioning.md); empty lets none.
+    scraperNamespace: monitoring
+    # A PodMonitor for the Prometheus Operator.
+    podMonitor:
+      enabled: false
+      interval: 30s
+  resources:
+    requests: { cpu: 500m, memory: 512Mi }
+    limits: { memory: 2Gi }
+
+# Alert rules for the Prometheus Operator, on what passes without being
+# judged. Off by default: they need the operator's PrometheusRule resource and
+# controlplane.metrics. You scrape the control plane yourself, as docs/metrics.md
+# says: the chart has no ServiceMonitor for it, since a scraper needs its token
+# and CA. Without that scrape the rules on routes never fire. Gateway rules need
+# gateway.metrics.
+# passedPerSecond is the rate of requests passed unjudged, per reason across
+# the gateway, past which a warning goes out: bodies over the inspection limit
+# are ordinary on some sites, so set it from what is normal here.
+alerts:
+  enabled: false
+  passedPerSecond: 1
+  # MxwafIPGroupEntriesHigh: entries of all IP groups past which to warn.
+  # About 70 bytes an entry of the control plane's memory.
+  ipGroupEntries: 1000000
+  labels: {}
+
+# Alert notifications sent by the control plane itself (docs/design/alerting.md):
+# attacks rising, gateways in trouble, certificates expiring, events lost, to a
+# webhook, Feishu or Lark, WeCom, or email, set by global administrator
+# accounts on the settings page. The other way to be told is the Prometheus
+# rules above with your own Alertmanager; use one or the other, or both will
+# tell you the same thing twice. Off by default.
+# allowedHosts is the only place alerts may go: host names (host or *.domain,
+# with :port when not 443; a mail server with :465 or :587), never addresses.
+# Empty allows none. Write the robot hosts you use, e.g. open.feishu.cn,
+# open.larksuite.com or qyapi.weixin.qq.com. Every connection is to a public
+# address, unless allowedCIDRs opens a private range for an alert gateway of
+# your own; loopback, link-local and cloud metadata are never reachable.
+# proxy is an HTTPS proxy for webhooks (http(s)://host:port); the environment's
+# proxy variables are not read. consoleURL, if set, is linked from messages.
+# caConfigMap names a ConfigMap of this namespace whose ca.crt holds the CA of
+# an alert gateway with a private certificate, trusted besides the system's.
+# The chart makes the ConfigMap and the Secret the settings and secrets live in,
+# empty, kept on uninstall, whether or not this is on: off, nothing is sent,
+# and the settings page still keeps the settings.
+alerting:
+  enabled: false
+  allowedHosts: []
+  allowedCIDRs: []
+  proxy: ""
+  consoleURL: ""
+  caConfigMap: ""
+
+# Processing quotas (docs/design/controlplane.md, quotas): how many objects
+# of a kind one namespace may have in effect, the oldest first. Past one the
+# namespace's newest are left out of every build, their status saying
+# OverQuota; the routes a WAF, access or authentication policy left out
+# targets answer 503 rather than go without it, a backend or Gateway policy
+# left out leaves its target on the defaults, and a route left out is not
+# served. 0 is no limit. routes counts HTTPRoutes, GRPCRoutes, TLSRoutes and
+# TCPRoutes together. IP groups have their own bound of 64 a namespace.
+# Run mxwaf-controlplane check-quota before lowering one (docs/upgrading.md).
+quota:
+  routes: 512
+  wafPolicies: 256
+  accessPolicies: 256
+  backendPolicies: 128
+  gatewayPolicies: 128
+  authPolicies: 128
+  backendTLSPolicies: 128
+  # The access-list entries all gateways may hold together, in fixed shares
+  # of total ÷ controlplane.maxGateways (each at most 400,000; 65,536 with the
+  # defaults); within a gateway the namespaces past their share lose their
+  # largest routes (503). 0 derives it
+  # from controlplane.resources.limits.memory (an eighth of it at 24 bytes an
+  # entry: 2,097,152 for 384Mi).
+  totalAccessEntries: 0
+  # The quotas above bound what the control plane uses of each namespace, not
+  # what the objects take of the API server's storage and of its cache: a
+  # ResourceQuota does, in each namespace listed. Multi-tenant installations
+  # should bound tenants' namespaces so; those not listed, and those made
+  # later, are not bounded by it. A limit of 0 is not rendered (no limit), not
+  # "none may be made". It bounds how many, not how large; Services and
+  # Secrets, which the control plane caches whole, are the installation's to
+  # bound in its own ResourceQuotas (docs/known-limits.md).
+  resourceQuota:
+    enabled: false
+    namespaces: []
+    hard:
+      gateways: 4
+      referencegrants: 128
+      backendtlspolicies: 128
+      httproutes: 512
+      grpcroutes: 512
+      tlsroutes: 512
+      tcproutes: 512
+      wafpolicies: 256
+      accesspolicies: 256
+      backendpolicies: 128
+      gatewaypolicies: 128
+      authpolicies: 128
+      ipgroups: 64
+
+# admission: a ValidatingAdmissionPolicy (Kubernetes 1.30 or later) refusing
+# an IP group entry longer than maxEntryLength characters, so that long
+# spellings of an address cannot multiply what a group takes. Off by
+# default (docs/design/controlplane.md, IP groups).
+ipGroups:
+  admission:
+    enabled: false
+    maxEntryLength: 50
+
+# Mutual TLS between the control plane and the proxies. Each Gateway's
+# proxies get a client certificate of their own, with the common name
+# gw-<the whole sha256(namespace/name) in base32>: the proxies claim the
+# Gateway as namespace.name, and get nothing unless the certificate is that
+# Gateway's (a former one whose common name is the namespace.name itself
+# counts too). A Gateway whose namespace.name is longer than 253 characters
+# gets no proxies.
+xds:
+  port: 18000
+  # The name the proxies dial the control plane by; empty means its
+  # Service's DNS name. The server certificate carries it.
+  controlplaneHost: ""
+  # The Secret cert-manager writes the server certificate to; empty means
+  # <release>-xds-server.
+  serverSecret: ""
+  # Required: cert-manager issues the server certificate and every
+  # Gateway's client certificate from a namespaced Issuer of a dedicated CA
+  # (a ClusterIssuer is refused: anyone able to request certificates from it
+  # could claim any Gateway). The CA signs nothing but these and the
+  # challenge service's server certificate (server auth only): the control
+  # plane trusts any client certificate it signs as the Gateway it names.
+  # Both sides take up a renewed certificate by themselves (see
+  # docs/quickstart.md). A removed Gateway's client certificate Secret is
+  # left in this namespace (cert-manager keeps it, and the control plane may
+  # not delete Secrets): mxwaf_controlplane_orphaned_secrets counts them,
+  # and they carry app.kubernetes.io/managed-by=mxwaf-controlplane.
+  certManager:
+    enabled: false
+    issuerRef: {}   # e.g. { kind: Issuer, name: mxwaf-xds-ca }
+    duration: 2160h
+    renewBefore: 360h
+
+# The event store: keeps events in PostgreSQL, for the management API's event
+# queries (docs/design/events.md, "The event store"). The control plane reads
+# it with a read-only role, when controlplane.api is on.
+eventStore:
+  enabled: false
+  replicas: 1
+  port: 8443
+  metricsPort: 9103
+  # How long events are kept, 1h to 8760h. Past it they are deleted, whatever
+  # the room; partitions go by the hour, so up to about an hour later. Lowered,
+  # what is past the new value is deleted when the store starts, for good: a
+  # rollback does not bring it back. Raised with maxBytesPerSecond 0, the rate
+  # falls, see below.
+  retention: 168h
+  # What is kept: blocked and flagged requests, anything found and only recorded,
+  # and what was let through unjudged, with why. An ordinary request is only
+  # counted. A body with no type that is parsed, read by a guess, counts as
+  # unjudged. true keeps every event, as a way back; a gateway of another release
+  # needs gateway.events.store.all as well. For everything, or for
+  # longer than this, send events to Kafka and on to a store of your own.
+  keepAll: false
+  # Once the events take this much, new ones are dropped and counted until
+  # retention frees room: nothing is deleted to make room, so that a flood
+  # cannot erase what came before it. With the installed PostgreSQL, at most
+  # 80% of postgres.storage.
+  maxBytes: 17179869184
+  # Bytes of events a second from all gateways together, as each event really
+  # is. 0: what fills maxBytes in retention, 28405 with these defaults, which is
+  # about 45 events a second of 625 bytes. Beyond it events are dropped and
+  # counted. Raising retention alone lowers it: 30 days gives about 6.6 KB/s,
+  # about 10 events a second. To keep more, raise maxBytes and the storage, or
+  # shorten retention;
+  # a rate above that fills up early and then drops until retention frees room.
+  maxBytesPerSecond: 0
+  # What one gateway may send of it. 0: half. Passed events have 80% of that by
+  # default (blockedShare), so one gateway keeps about 18 passed events a second
+  # of 625 bytes with these defaults. Arithmetic, not measured. Only security
+  # events count against it; with keepAll a normal request makes 3 events.
+  perGatewayBytesPerSecond: 0
+  # The part of each rate only blocked events may use: passed ones, which anyone
+  # can cause, cannot crowd them out.
+  blockedShare: 0.2
+  # The part of maxBytes after which passed events are dropped and only blocked
+  # ones written.
+  passesStopAt: 0.9
+  # Events waiting for the database at most; the memory limit must hold 3
+  # times this, plus 128 MiB.
+  queueBytes: 134217728
+  metrics:
+    # NetworkPolicy peers allowed to scrape metricsPort, such as a namespace
+    # selector for the monitoring stack. Empty: nobody can.
+    from: []
+    # For the Prometheus Operator. A PodMonitor needs from to be set.
+    podMonitor: { enabled: false, interval: 30s }
+    prometheusRule: { enabled: false }
+  # Also keep what signals quote from requests (with controlplane.events.detail
+  # full). It may hold credentials. No API returns it.
+  keepDetail: false
+  # Traffic statistics (controlplane.traffic): counts only, apart from the
+  # events' room and rates, neither taking from the other. Kept by the
+  # minute for minuteRetention (1h to 72h), by the hour for hourRetention
+  # (24h to 9600h, whole days). When maxBytes is reached the oldest days of
+  # hour rows are deleted early, down to 90%, and new summaries go on; only
+  # when the minute rows alone fill it are new ones dropped. With the
+  # installed PostgreSQL, maxBytes and the events' maxBytes together are at
+  # most 80% of postgres.storage. mmdb: a region database of your own, in a
+  # PersistentVolumeClaim of yours (existingClaim) at path: a regular file,
+  # not a link, replaced by renaming a new one over it. It is read whole into
+  # memory, and may be at most a tenth of GOMEMLIMIT (85% of
+  # resources.limits.memory), at most 1 GiB: about 43 MiB at 512Mi, enough
+  # for a country database; a city database wants about 1Gi. Without one
+  # regions stay unknown.
+  traffic:
+    minuteRetention: 24h
+    hourRetention: 744h
+    maxBytes: 2147483648
+    bytesPerSecond: 1048576
+    perGatewayBytesPerSecond: 0
+    maxInstancesPerGateway: 64
+    maxRoutesPerGateway: 1024
+    rateMaxSeries: 2048
+    mmdb: { existingClaim: "", path: "" }
+  # A kubernetes.io/tls Secret with tls.crt, tls.key and ca.crt, for the name
+  # <release>-eventstore.<namespace>.svc; ca.crt is the CA of the gateways'
+  # client certificates. Empty with xds.certManager: issued from its Issuer.
+  tls: { secretName: "" }
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 512Mi }
+  # A database of your own: secretName holds writer-dsn and reader-dsn, and
+  # with controlplane.api.ui.enabled ui-dsn, as a role owning a schema
+  # mxwaf_ui that the other two cannot use; all with sslmode=verify-full. The reader role needs SELECT on events, given
+  # by the store if the role exists under the name mxwaf_reader. caSecret, if
+  # set, holds the database's ca.crt and is mounted at the path
+  # /etc/mxwaf/eventstore-db/ca.crt the connection strings can name. Without
+  # secretName a PostgreSQL is installed here.
+  external: { secretName: "", caSecret: "" }
+  postgres:
+    # By digest: postgres:17.11, multi-architecture index.
+    image: docker.io/library/postgres@sha256:31ba9c94a03ada9988f2bb493a22a75eef3a185884533e5cdbcd498ea835b08f
+    # Empty: 20Gi, or 24Gi while controlplane.traffic is on, so that the
+    # default 16 GiB of events and 2 GiB of summaries fit its 80%. A
+    # StatefulSet's volume size cannot change on upgrade: on a volume made
+    # with statistics off, set 20Gi here and lower the two maxBytes to fit.
+    storage: ""
+    storageClass: ""
+    # A Secret of your own with admin-password, store-password,
+    # reader-password, ui-password, writer-dsn, reader-dsn and ui-dsn.
+    # Required when rendering without a cluster (helm template, GitOps);
+    # otherwise generated once. The roles are made when the volume is first
+    # initialised: a volume from before ui-password was added has no
+    # mxwaf_ui role, and on it the control plane runs on but the UI's
+    # sign-in answers 503 and keeps trying, until the role is made.
+    existingSecret: ""
+    # As eventStore.tls, for the name <release>-eventstore-pg.<namespace>.svc.
+    tlsSecret: ""
+    # How often to look for a renewed certificate and have PostgreSQL reload it.
+    tlsReloadSeconds: 60
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { memory: 2Gi }
+
+podDisruptionBudget:
+  enabled: true
+
+# Seconds a stopping proxy keeps serving while load balancers take it out,
+# then drains its connections (Connection: close, HTTP/2 GOAWAY) before
+# SIGTERM: Envoy does not drain on SIGTERM itself.
+gracefulShutdown:
+  delaySeconds: 10
+  drainSeconds: 20
+# The challenge service (docs/design/challenge.md): proof-of-work
+# challenges and passes for the behaviour layer's challenge action. Off by
+# default. With it on, the control plane routes /.mxwaf/challenge on every
+# gateway of the class to this release's service. The proxies of the
+# Gateways in challenge.gateways mount the key Secret and check passes once
+# the keys have been there 5 minutes; other gateways do not, and a
+# challenge action there only records (docs/design/behavior.md, section 12). passTTL is at most 1h. The service is protected by a
+# NetworkPolicy keyed on pod labels; see docs/design/challenge.md,
+# section 7, for what that does not cover.
+#
+# Keys: by default the control plane fills and rotates them (rotation),
+# which also suits GitOps, since the Secret is rendered without data. With rotation
+# off, keySecret names an existing Secret with a "keys" entry in the key
+# file format, or, empty, Helm makes one at install and keeps it; rendered
+# with `helm template` (Argo CD and the like) that gives a new key on every
+# render, so such deployments must name their own Secret.
+challenge:
+  enabled: false
+  replicas: 2
+  difficulty: 18
+  passTTL: 30m
+  keySecret: ""
+  # The Gateways, as namespace/name, whose proxies mount the keys: anyone
+  # who can read them can forge passes for every gateway, so they never
+  # leave this namespace, and only these Gateways' pods get them.
+  gateways: []
+  # The control plane fills the key Secret (rendered empty here) and
+  # rotates its key, in three steps (docs/design/challenge.md, section 5);
+  # it may read and change that one Secret, and create none. every is whole
+  # hours, 2h to 8760h. Turned off, the keys are Helm's (made once) or
+  # keySecret's, rotated by hand. Upgrading or rolling back between a
+  # release with rotation and one without replaces the keys (see
+  # docs/design/challenge.md, section 5): passes stop working once.
+  rotation:
+    enabled: true
+    every: 24h
+  # Gateways reach the service over mutual TLS: they present their xDS
+  # client certificate, and only those get in; the service's certificate
+  # is from the xDS CA, for server authentication only. secret is an
+  # existing kubernetes.io/tls Secret with tls.crt and tls.key for
+  # <release>-challenge.<namespace>.svc and ca.crt the xDS CA; empty has
+  # cert-manager issue one from xds.certManager's Issuer. Turned off, the
+  # service is reached in plain HTTP, guarded by the NetworkPolicy alone.
+  tls:
+    enabled: true
+    secret: ""
+  resources:
+    requests: { cpu: 20m, memory: 32Mi }
+    limits: { memory: 128Mi }
+  metrics:
+    # NetworkPolicy peers allowed to scrape /metrics on the health port
+    # (8081; counts only: the page settings' reloads), such as a namespace
+    # selector for the monitoring stack, as for the event store. Empty:
+    # nobody can.
+    from: []
+
+networkPolicy:
+  # Only the gateway's pods may reach the control plane's xDS port; and the
+  # control plane gives each Gateway's proxies a NetworkPolicy: listener
+  # ports from anywhere, metrics from gateway.metrics.scraperNamespace,
+  # nothing else (readiness takes no port).
+  # Effective only where the CNI enforces NetworkPolicy.
+  enabled: true

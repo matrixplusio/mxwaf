@@ -1,0 +1,184 @@
+/*
+ * mxwaf design tokens. Pages are written against roles, never raw hex, so the
+ * two themes swap in one place. Chart series and status colors come from a
+ * palette checked for colour-blind separation; status colors are never reused
+ * as series, and always ship with an icon or a label.
+ */
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg: #f2f3f5;
+  --surface: #ffffff;
+  --surface-2: #f7f8fa;
+  --surface-3: #f2f3f5;
+  --overlay: rgb(15 23 42 / 0.45);
+  --border: #e5e6eb;
+  --border-strong: #c9cdd4;
+
+  /* Text */
+  --text: #1d2129;
+  --text-2: #4e5969;
+  --text-3: #86909c;
+  --text-on-brand: #ffffff;
+
+  /* Brand */
+  --brand: #165dff;
+  --brand-hover: #4080ff;
+  --brand-soft: #e8f3ff;
+  --brand-line: #bedaff;
+  /* The MXWAF mark only (components/Logo.tsx); never an accent for controls */
+  --logo-ink: #1d2129;
+  --logo-red: #c81e1e;
+
+  /* Status: fg for text and icons, bg for fills behind them */
+  --ok: #00a854;
+  --ok-bg: #e8ffea;
+  --warn: #d25f00;
+  --warn-bg: #fff7e8;
+  --bad: #cb2634;
+  --bad-bg: #ffece8;
+  --info: #165dff;
+  --info-bg: #e8f3ff;
+  --mute-bg: #f2f3f5;
+
+  /* Chart series, fixed order (validated); never cycled */
+  --s1: #2a78d6;
+  --s2: #eb6834;
+  --s3: #1baf7a;
+  --s4: #eda100;
+  --s5: #e87ba4;
+  --seq-1: #cde2fb;
+  --seq-2: #86b6ef;
+  --seq-3: #3987e5;
+  --seq-4: #1c5cab;
+  --seq-5: #0d366b;
+  --grid: #f2f3f5;
+
+  /* Type */
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
+  --mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-14: 14px;
+  --fs-16: 16px;
+  --fs-20: 20px;
+  --fs-24: 24px;
+  --fs-32: 32px;
+  --fs-48: 48px;
+
+  /* Space: a 4 px grid */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+
+  --r-s: 2px;
+  --r-m: 4px;
+  --r-l: 8px;
+  --r-xl: 12px;
+
+  --shadow-1: none;
+  --shadow-2: 0 4px 12px rgb(16 24 40 / 0.08), 0 1px 3px rgb(16 24 40 / 0.06);
+  --shadow-3: 0 16px 40px rgb(16 24 40 / 0.18);
+
+  --side-w: 236px;
+  /* Motion: still pages, moving transitions */
+  --ease: cubic-bezier(0.34, 0.69, 0.1, 1);
+  --t-fast: 120ms;
+  --t-mid: 220ms;
+  --t-slow: 320ms;
+  --top-h: 56px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #17171a;
+    --surface: #232324;
+    --surface-2: #2a2a2b;
+    --surface-3: #313132;
+    --overlay: rgb(0 0 0 / 0.6);
+    --border: #333335;
+    --border-strong: #4a4a4d;
+    --text: #f6f6f6;
+    --text-2: #c5c5c5;
+    --text-3: #929293;
+    --brand: #3c7eff;
+    --brand-hover: #689fff;
+    --brand-soft: #1d2d4f;
+    --brand-line: #2a4a8a;
+    --logo-ink: #ffffff;
+    --logo-red: #eb4c4c;
+    --ok: #27c346;
+    --ok-bg: #163121;
+    --warn: #ff9626;
+    --warn-bg: #382816;
+    --bad: #f76965;
+    --bad-bg: #3a1d1d;
+    --info: #3c7eff;
+    --info-bg: #1d2d4f;
+    --mute-bg: #313132;
+    --s1: #3987e5;
+    --s2: #d95926;
+    --s3: #199e70;
+    --s4: #c98500;
+    --s5: #d55181;
+    --seq-1: #184f95;
+    --seq-2: #1c5cab;
+    --seq-3: #2a78d6;
+    --seq-4: #5598e7;
+    --seq-5: #9ec5f4;
+    --grid: #2a2a2b;
+    --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
+    --shadow-2: 0 6px 16px rgb(0 0 0 / 0.45);
+    --shadow-3: 0 20px 48px rgb(0 0 0 / 0.6);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #17171a;
+  --surface: #232324;
+  --surface-2: #2a2a2b;
+  --surface-3: #313132;
+  --overlay: rgb(0 0 0 / 0.6);
+  --border: #333335;
+  --border-strong: #4a4a4d;
+  --text: #f6f6f6;
+  --text-2: #c5c5c5;
+  --text-3: #929293;
+  --brand: #3c7eff;
+  --brand-hover: #689fff;
+  --brand-soft: #1d2d4f;
+  --brand-line: #2a4a8a;
+  --logo-ink: #ffffff;
+  --logo-red: #eb4c4c;
+  --ok: #27c346;
+  --ok-bg: #163121;
+  --warn: #ff9626;
+  --warn-bg: #382816;
+  --bad: #f76965;
+  --bad-bg: #3a1d1d;
+  --info: #3c7eff;
+  --info-bg: #1d2d4f;
+  --mute-bg: #313132;
+  --s1: #3987e5;
+  --s2: #d95926;
+  --s3: #199e70;
+  --s4: #c98500;
+  --s5: #d55181;
+  --seq-1: #184f95;
+  --seq-2: #1c5cab;
+  --seq-3: #2a78d6;
+  --seq-4: #5598e7;
+  --seq-5: #9ec5f4;
+  --grid: #2a2a2b;
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow-2: 0 6px 16px rgb(0 0 0 / 0.45);
+  --shadow-3: 0 20px 48px rgb(0 0 0 / 0.6);
+}

@@ -1,0 +1,12 @@
+# Only what the build needs goes to the builder; everything else stays out,
+# local notes and credentials first of all.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!deploy/local/
+!deploy/crs/
+!ui/
+ui/node_modules/
+ui/dist/

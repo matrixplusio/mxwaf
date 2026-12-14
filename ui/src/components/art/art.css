@@ -1,0 +1,143 @@
+/*
+ * Isometric guide illustrations (iso.tsx). Tokens, faces and badges are in
+ * iso-core.css; this file holds the guide scenes only.
+ */
+
+/* Layout: two tiles side by side; stacked when the art itself is narrow. */
+.iso-art { container-type: inline-size; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); min-width: 0; }
+@container (max-width: 380px) { .iso-art > .iso-half { grid-column: 1 / -1; } }
+.iso-half { display: flex; flex-direction: column; border-radius: var(--r-l); border: 1px solid var(--border); padding: var(--sp-2) var(--sp-2) var(--sp-3); min-width: 0; }
+.iso-half.off { background: radial-gradient(90% 70% at 70% 20%, var(--iso-tile-off), transparent 70%), var(--surface-2); }
+.iso-half.on { background: radial-gradient(90% 70% at 50% 40%, var(--iso-tile-on), transparent 70%), var(--surface-2); }
+.iso-cap { display: grid; gap: 2px; justify-items: center; text-align: center; padding: 0 var(--sp-2); }
+.iso-cap b { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-14); font-weight: 600; color: var(--text); }
+.iso-cap i { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); box-shadow: 0 0 0 3px var(--bad-bg); }
+.on .iso-cap i { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+.iso-cap span { font-size: var(--fs-12); color: var(--text-3); }
+
+.iso-lane path { fill: none; stroke-linecap: round; }
+.iso-lane .glow { stroke-width: 7; opacity: 0.12; }
+.iso-lane .dash { stroke-width: 1.4; stroke-dasharray: 3 5; opacity: 0.55; animation: iso-dash 1.2s linear infinite; }
+.iso-lane.tone-bad path { stroke: var(--iso-bad-l); }
+.iso-lane.tone-ok path { stroke: var(--iso-ok-l); }
+.iso-lane.tone-warn path { stroke: var(--iso-warn-l); }
+.iso-lane.tone-gate path { stroke: var(--iso-gate-l); }
+
+/* Checkpoints */
+.iso-ghost { fill: none; stroke: var(--text-3); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.6; }
+.iso-gate.g-gate .tone-gate .l, .iso-gate.g-gate .tone-gate .r { fill-opacity: 0.9; }
+.iso-gate-edge { fill: none; stroke: #fff; stroke-opacity: 0.75; stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; animation: iso-breathe 3s ease-in-out infinite; }
+.g-m .iso-gate-edge { stroke-opacity: 0.35; animation: none; }
+.iso-gate-halo { animation: iso-breathe 3s ease-in-out infinite; }
+.iso-emblem { fill: #fff; fill-opacity: 0.95; }
+.iso-emblem-tick { fill: none; stroke: var(--iso-gate-l); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.g-m .iso-emblem { fill: #fff; fill-opacity: 0.9; }
+.g-m .iso-emblem-tick { stroke: var(--iso-m-r); }
+.iso-port { fill: var(--iso-ok-t); fill-opacity: 0.6; stroke: #fff; stroke-opacity: 0.85; stroke-width: 1; vector-effect: non-scaling-stroke; animation: iso-breathe 2s ease-in-out infinite; }
+.iso-curtain { fill: var(--iso-brand); fill-opacity: 0.16; stroke: var(--iso-brand); stroke-opacity: 0.35; stroke-width: 0.8; }
+.iso-scan { fill: var(--iso-gate-t); opacity: 0.9; animation: iso-scan 2.6s ease-in-out infinite alternate; }
+.iso-arch .tone-gate .t, .iso-stack .tone-gate .t { stroke: rgb(255 255 255 / 0.55); }
+.iso-stack .lv1 { opacity: 0.94; }
+.iso-stack .lv2 { opacity: 0.88; }
+.iso-stack .lv3 { opacity: 0.82; }
+
+.iso-slot { fill: var(--iso-slot); }
+.iso-led.ok { fill: var(--iso-calm); }
+.iso-led.bad { fill: var(--iso-warm); animation: iso-blink 0.9s ease-in-out infinite; }
+.iso-led.bad.b { animation-delay: -0.45s; }
+.iso-heat { animation: iso-heat 1.8s ease-in-out infinite; }
+/* Strained: the faces themselves warm up, not just the halo behind them. */
+.iso-srv.strained .tone-srv { --t: color-mix(in srgb, var(--iso-s-t) 88%, var(--iso-warm)); --l: color-mix(in srgb, var(--iso-s-l) 86%, var(--iso-warm)); --r: color-mix(in srgb, var(--iso-s-r) 84%, var(--iso-warm)); }
+
+/* Packets */
+.iso-pk-mark { fill: none; stroke: #fff; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.iso-antenna { fill: none; stroke: var(--iso-bad-l); stroke-width: 1.2; stroke-linecap: round; }
+.iso-shell .iso-box .l, .iso-shell .iso-box .r, .iso-shell .iso-box .t { fill-opacity: 0.55; }
+.iso-burst { fill: none; stroke: var(--iso-bad-t); stroke-width: 2; opacity: 0; transform-box: fill-box; transform-origin: center; }
+.iso-okay { opacity: 0; }
+.iso-tray-in { fill: var(--iso-slot); }
+.iso-card { opacity: 0; }
+
+/*
+ * Packet runs. Distances are world units along −y converted with U = 14:
+ * one unit = (12.12px, −7px). Pass = 6.35 units (start to server face),
+ * stop = 3.3 units (start to checkpoint face). Negative delays start each
+ * packet mid-run, so the scene is already busy when it appears. .iso-sync
+ * parts inside a packet follow its delay, so flashes land on the hit.
+ */
+.iso-run-pass { animation: iso-pass 6s linear infinite; }
+.iso-run-flood { animation: iso-pass 4s linear infinite; }
+.iso-run-stop { animation: iso-stop 6s linear infinite; }
+.iso-run-front { animation: iso-front 6s linear infinite; }
+.iso-run-back { animation: iso-back 6s linear infinite; }
+.iso-run-stop .iso-burst { animation: iso-burst 6s ease-out infinite; }
+.iso-run-back .iso-okay { animation: iso-okay 6s ease-out infinite; }
+.iso-run-stop .iso-shell.unwrap { animation: iso-unwrap 6s linear infinite; }
+.dl-1, .dl-1 .iso-sync { animation-delay: -1s; }
+.dl-2, .dl-2 .iso-sync { animation-delay: -2s; }
+.dl-3, .dl-3 .iso-sync { animation-delay: -3s; }
+.dl-4, .dl-4 .iso-sync { animation-delay: -4s; }
+.dl-5, .dl-5 .iso-sync { animation-delay: -5s; }
+.fl-1 { animation-delay: -0.8s; }
+.fl-2 { animation-delay: -1.6s; }
+.fl-3 { animation-delay: -2.4s; }
+.fl-4 { animation-delay: -3.2s; }
+/* A card lands in the tray as each packet on odd delays crosses (1.91 s into every 2 s). */
+.iso-card { animation: iso-card 2s ease-out -0.97s infinite; }
+
+@keyframes iso-pass {
+  0% { transform: translate(0, 0); opacity: 0; }
+  6%, 86% { opacity: 1; }
+  92%, 100% { transform: translate(76.99px, -44.45px); opacity: 0; }
+}
+/* Through the checkpoint: the front copy hides as it enters, the copy behind it takes over. */
+@keyframes iso-front {
+  0% { transform: translate(0, 0); opacity: 0; }
+  6%, 48.5% { opacity: 1; }
+  48.6%, 100% { opacity: 0; }
+  92%, 100% { transform: translate(76.99px, -44.45px); }
+}
+@keyframes iso-back {
+  0%, 48.5% { opacity: 0; }
+  0% { transform: translate(0, 0); }
+  48.6%, 86% { opacity: 1; }
+  92%, 100% { transform: translate(76.99px, -44.45px); opacity: 0; }
+}
+/* Into the checkpoint: hit, bounce back, settle, fade. */
+@keyframes iso-stop {
+  0% { transform: translate(0, 0); opacity: 0; }
+  6% { opacity: 1; }
+  48% { transform: translate(40.01px, -23.1px); animation-timing-function: cubic-bezier(0.2, 0.7, 0.3, 1); }
+  55% { transform: translate(36.37px, -21px); animation-timing-function: ease-in-out; }
+  62%, 66% { transform: translate(39.4px, -22.75px); opacity: 1; }
+  80%, 100% { transform: translate(39.4px, -22.75px); opacity: 0; }
+}
+@keyframes iso-burst {
+  0%, 46% { opacity: 0; transform: scale(0.6); }
+  49% { opacity: 0.95; transform: scale(1); }
+  62%, 100% { opacity: 0; transform: scale(1.7); }
+}
+@keyframes iso-okay {
+  0%, 50% { opacity: 0; transform: translateY(4px); }
+  56%, 72% { opacity: 1; transform: translateY(0); }
+  80%, 100% { opacity: 0; transform: translateY(-3px); }
+}
+@keyframes iso-unwrap {
+  0%, 40% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+@keyframes iso-card {
+  0%, 44% { opacity: 0; transform: translateY(-8px); }
+  52%, 80% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(0); }
+}
+@keyframes iso-scan { to { transform: translateY(1.7px); } }
+@keyframes iso-dash { to { stroke-dashoffset: -8; } }
+@keyframes iso-breathe { 50% { opacity: 0.55; } }
+@keyframes iso-heat { 50% { opacity: 0.5; } }
+@keyframes iso-blink { 50% { opacity: 0.25; } }
+
+.parked .iso-burst { opacity: 0.85; }
+.parked .iso-okay { opacity: 1; }
+.parked .iso-shell.unwrap { opacity: 0; }
+.iso-scene:has(.parked) .iso-card { opacity: 1; }

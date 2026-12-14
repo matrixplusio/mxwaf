@@ -1,0 +1,22 @@
+/* Empty, error and loading states (ui.tsx). The spots are in art/spot.css. */
+.state { display: flex; flex-direction: column; align-items: center; gap: var(--sp-2); padding: var(--sp-5) var(--sp-4); text-align: center; color: var(--text-3); font-size: var(--fs-13); line-height: 1.6; animation: st-in var(--t-slow) var(--ease) both; }
+.state-t { max-width: 440px; }
+.state.err .state-t { color: var(--text-2); }
+.state.err b { display: block; color: var(--text); font-weight: 600; font-size: var(--fs-14); }
+.err-list { margin: 6px 0 0; padding-left: 18px; text-align: left; }
+.noapi .arco-alert-icon-wrapper { margin-right: var(--sp-3); }
+
+.sk { display: grid; gap: 10px; padding: var(--sp-2) 0; }
+.sk i {
+  display: block; height: 14px; border-radius: var(--r-m);
+  background: linear-gradient(100deg, var(--surface-3) 30%, color-mix(in srgb, var(--brand-soft) 70%, var(--surface-2)) 50%, var(--surface-3) 70%) 0 0 / 300% 100%;
+  animation: sk-shimmer 1.6s ease-in-out infinite;
+}
+.sk i:first-child { width: 38%; }
+.sk i:last-child:not(:first-child) { width: 62%; }
+.page-loading { display: grid; justify-items: center; gap: var(--sp-5); padding: var(--sp-8) var(--sp-6); animation: st-in 0.2s ease 0.15s both; }
+.page-loading .sk { width: min(640px, 100%); }
+
+@keyframes sk-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
+@keyframes st-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .sk i, .state, .page-loading { animation: none; } }

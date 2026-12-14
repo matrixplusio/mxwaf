@@ -1,0 +1,23 @@
+# coraza-proxy-wasm 0.6.0 (Apache-2.0) on the Gateway's proxy, blocking, with
+# CRS v4.30.0 and the settings of gateways/coraza/setup.conf, inlined by
+# gateways/coraza/crs430.py in place of the placeholder (the plugin reads rule
+# files only from its embedded CRS v4.14.0). Shape from the project's
+# example/istio README; selector by the label istiod puts on Gateway API
+# deployments.
+apiVersion: extensions.istio.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: coraza
+  namespace: ${GW_NS}
+  labels: { mxwaf-bench: "true" }
+spec:
+  selector:
+    matchLabels: { gateway.networking.k8s.io/gateway-name: ${GW_NAME} }
+  url: oci://${CORAZA_WASM_IMAGE}
+  imagePullPolicy: IfNotPresent
+  phase: AUTHN
+  pluginConfig:
+    default_directives: default
+    directives_map:
+      default:
+      - __CRS430_DIRECTIVES__

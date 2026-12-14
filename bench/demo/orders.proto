@@ -1,0 +1,11 @@
+// The demo's order service. The request is an order id ([0-9a-z-], at most 64
+// bytes); the answer is the order as JSON bytes.
+syntax = "proto3";
+
+package mxwaf.demo.v1;
+
+import "google/protobuf/wrappers.proto";
+
+service Orders {
+  rpc Get(google.protobuf.BytesValue) returns (google.protobuf.BytesValue);
+}

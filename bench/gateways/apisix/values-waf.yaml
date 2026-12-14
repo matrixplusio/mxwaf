@@ -1,0 +1,14 @@
+# The WAF scenario: APISIX's Wasm support with coraza-proxy-wasm as plugin
+# coraza-filter, as in https://apisix.apache.org/blog/2023/09/08/APISIX-integrates-with-Coraza/
+# and https://apisix.apache.org/docs/apisix/wasm/. Known limits there: only part
+# of the proxy-wasm ABI is implemented, request bodies are not reliably
+# inspected (open upstream issue), and the plugin's 0.6.0 release warns of
+# memory growth. The image is built from Dockerfile.coraza.
+apisix:
+  wasm:
+    enabled: true
+    plugins:
+    - name: coraza-filter
+      priority: 7999
+      file: /usr/local/apisix/proxywasm/coraza-proxy-wasm.wasm
+      http_request_phase: access

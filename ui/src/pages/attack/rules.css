@@ -1,0 +1,35 @@
+/* Rule library; tokens only. */
+.rb-id { display: inline-flex; gap: 8px; align-items: center; }
+.rb-tags { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rb-table .arco-table-tr { cursor: pointer; }
+.rb-table .arco-table-expand-content, .rb-table .arco-table-tr-expand > td { background: var(--surface-2); }
+
+.rb-pl { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 10px; font-size: 11px; font-weight: 700; font-family: var(--mono); background: var(--mute-bg); color: var(--text-2); }
+.rb-pl.p1 { background: var(--ok-bg); color: var(--ok); }
+.rb-pl.p2 { background: var(--info-bg); color: var(--info); }
+.rb-pl.p3 { background: var(--warn-bg); color: var(--warn); }
+.rb-pl.p4 { background: var(--bad-bg); color: var(--bad); }
+
+/* The paranoia-level cell: one small button per level, each filters the table. */
+.rb-pls { display: inline-flex; gap: 4px; flex-wrap: nowrap; }
+.rb-pls button { display: inline-grid; justify-items: center; min-width: 30px; padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--r-m); background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-14); font-weight: 650; line-height: 1.15; cursor: pointer; transition: border-color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease); }
+.rb-pls button small { white-space: nowrap; font-size: 10px; font-weight: 600; color: var(--text-3); }
+.rb-pls button:hover { border-color: var(--brand-line); }
+.rb-pls button.on { border-color: var(--brand); background: var(--brand-soft); }
+
+.rb-on { display: inline-flex; gap: 6px; align-items: center; font-size: var(--fs-13); color: var(--text-2); }
+.rb-on i { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+
+.rb-hits { display: inline-grid; grid-template-columns: auto 64px; gap: 8px; align-items: center; justify-content: end; }
+.rb-hits .tr { height: 5px; border-radius: 3px; background: var(--mute-bg); overflow: hidden; }
+.rb-hits .fl { display: block; height: 100%; border-radius: 3px; background: var(--s2); transition: width var(--t-slow) var(--ease); }
+
+.rb-rk { display: inline-flex; gap: 8px; align-items: baseline; min-width: 0; }
+.rb-rk .faint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-12); }
+
+.rb-exp { padding: var(--sp-2) var(--sp-4); }
+.rb-kv { grid-template-columns: 96px minmax(0, 1fr); }
+
+.rb-nr { display: grid; gap: 6px; font-size: var(--fs-13); }
+.rb-nr > div { display: flex; gap: 10px; align-items: center; }
+.rb-nr svg.i { width: 13px; height: 13px; color: var(--warn); }

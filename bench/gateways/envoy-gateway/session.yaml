@@ -1,0 +1,15 @@
+# R4: cookie affinity (BackendTrafficPolicy loadBalancer ConsistentHash/Cookie,
+# fields as in the v1.9.3 CRD) on the route over release-both.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: release-session
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, name: release-session }]
+  loadBalancer:
+    type: ConsistentHash
+    consistentHash:
+      type: Cookie
+      cookie: { name: bench-session, ttl: 1h }

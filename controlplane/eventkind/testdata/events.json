@@ -1,0 +1,15 @@
+[
+  {"name": "clean", "keep": false, "event": {"version":1,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"allowed","signals":[]}},
+  {"name": "only the report", "keep": false, "event": {"version":1,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"allowed","signals":[{"id":"980170","layer":"rules"}]}},
+  {"name": "read by a guess, json", "keep": true, "event": {"version":1,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"allowed","signals":[{"id":"body-read-as-json","layer":"parser"}]}},
+  {"name": "read by a guess, form", "keep": true, "event": {"version":1,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"allowed","signals":[{"id":"body-read-as-form","layer":"parser"}]}},
+  {"name": "recorded", "keep": true, "event": {"version":1,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"allowed","signals":[{"id":"920350","layer":"rules"}]}},
+  {"name": "blocked", "keep": true, "event": {"version":1,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"blocked","signals":[]}},
+  {"name": "signals cut", "keep": true, "event": {"version":1,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"allowed","signals":[],"signals_left_out":3}},
+  {"name": "shortened", "keep": true, "event": {"version":1,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"allowed","signals":[],"shortened":true}},
+  {"name": "configured", "keep": false, "event": {"version":1,"type":"uninspected","time":"2026-11-01T12:00:00Z","reason":"response-body-off"}},
+  {"name": "configured, answered", "keep": true, "event": {"version":1,"type":"uninspected","time":"2026-11-01T12:00:00Z","reason":"route-off","status":403}},
+  {"name": "not judged", "keep": true, "event": {"version":1,"type":"uninspected","time":"2026-11-01T12:00:00Z","reason":"engine-error"}},
+  {"name": "new type", "keep": true, "row": false, "event": {"version":1,"type":"new","time":"2026-11-01T12:00:00Z"}},
+  {"name": "new version", "keep": true, "row": false, "event": {"version":2,"type":"decision","time":"2026-11-01T12:00:00Z","outcome":"allowed","signals":[]}}
+]

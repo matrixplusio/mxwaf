@@ -1,0 +1,42 @@
+{{- if .Values.controlplane.api.enabled }}
+# Roles for whoever calls the management API with a Kubernetes token of
+# their own, such as a ServiceAccount's for a script or CI (docs/design/
+# management-api.md, "Tokens"; the settings page's API access). Bound to no
+# one here: bind them with a RoleBinding in a namespace, or a
+# ClusterRoleBinding for every namespace. They name what the API reads and
+# writes alone: no Secrets, no RBAC, nothing by wildcard.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mxwaf.cp" . }}-api-reader
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["mxwaf.matrixplus.io"]
+    resources: ["wafpolicies", "accesspolicies", "authpolicies", "ipgroups", "backendpolicies", "gatewaypolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "gateways/events", "httproutes", "grpcroutes", "tlsroutes", "tcproutes", "backendtlspolicies"]
+    verbs: ["get", "list", "watch"]
+---
+# What the reader may, and the writes the API forwards with the caller's
+# token: the policies and IP groups the console writes, and routes created
+# and changed (the API deletes none).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mxwaf.cp" . }}-api-editor
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["mxwaf.matrixplus.io"]
+    resources: ["wafpolicies", "accesspolicies", "authpolicies", "ipgroups"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["mxwaf.matrixplus.io"]
+    resources: ["backendpolicies", "gatewaypolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "gateways/events", "grpcroutes", "tlsroutes", "tcproutes", "backendtlspolicies"]
+    verbs: ["get", "list", "watch"]
+{{- end }}

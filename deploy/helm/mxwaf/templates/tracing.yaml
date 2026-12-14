@@ -1,0 +1,29 @@
+{{- $t := .Values.gateway.tracing }}
+{{- if and $t.enabled $t.otlp.tls.caConfigMap }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $t.otlp.tls.caConfigMap) }}
+{{- fail (printf "gateway.tracing.otlp.tls.caConfigMap: %q is not a ConfigMap name" $t.otlp.tls.caConfigMap) }}
+{{- end }}
+{{- /* The collector's CA, read by name and inlined into the proxies'
+configuration (docs/design/provisioning.md, section 4b); no other ConfigMap. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ printf "%s-tracing-ca-reader" .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+    resourceNames: [{{ $t.otlp.tls.caConfigMap | quote }}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ printf "%s-tracing-ca-reader" .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-tracing-ca-reader" .Release.Name }} }
+subjects:
+  - { kind: ServiceAccount, name: {{ include "mxwaf.cp" . }}, namespace: {{ .Release.Namespace }} }
+{{- end }}

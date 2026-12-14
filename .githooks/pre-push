@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+#
+# 推送到公开托管平台前的闸门：默认拒绝。
+# Gate before pushing to a public host: denied by default.
+#
+# 推送不可收回——克隆与 fork 会永久保留推出去的每一个提交。所以推送必须是一个
+# 显式的、指名具体提交的动作，并且要推的每个提交都要先过内容扫描。
+# A push cannot be taken back: clones and forks keep every commit for good. A
+# push must therefore be an explicit act that names the commit, and every commit
+# to be pushed must pass the content scan first.
+#
+# 放行 / To allow one push:
+#   git rev-parse HEAD > .git/push-approval && git push ...
+# 批准记录用后即焚；它放不过内容扫描。
+# The approval is consumed by the push; it does not override the content scan.
+#
+# 安装 / Install: make hooks
+
+set -uo pipefail
+
+remote_name="${1:-}"
+remote_url="${2:-}"
+
+# 只管公开托管平台；本地与备份 remote 不拦。
+case "$remote_url" in
+  *github.com*|*gitlab.com*|*gitee.com*) ;;
+  *) exit 0 ;;
+esac
+
+root="$(git rev-parse --show-toplevel)"
+approval_file="$(git rev-parse --git-dir)/push-approval"
+approved=""
+[ -f "$approval_file" ] && approved="$(tr -d '[:space:]' < "$approval_file")"
+
+deny() {
+  echo "" >&2
+  echo "推送被拦下 · push denied: $remote_name ($remote_url)" >&2
+  echo "  $1" >&2
+  echo "" >&2
+  echo "  git rev-parse HEAD > .git/push-approval && git push ..." >&2
+  exit 1
+}
+
+# shellcheck source=leakscan.sh
+. "$root/.githooks/leakscan.sh"
+
+# 本地字典缺席时扫描会悄悄变弱，所以缺了就不推。
+# Without the local dictionary the scan silently weakens, so no dictionary, no push.
+if [ ! -s "$root/.production-identifiers" ]; then
+  echo "" >&2
+  echo "推送被拦下：找不到 .production-identifiers（或为空）。" >&2
+  echo "Push denied: .production-identifiers is missing or empty." >&2
+  exit 1
+fi
+
+leak_deny() {
+  echo "" >&2
+  echo "推送被拦下：要推出去的提交里有不该公开的内容（见上）。改写相应提交后再推。" >&2
+  echo "Push denied: a commit to be pushed contains content that must not be published (see above). Rewrite that commit, then push." >&2
+  exit 1
+}
+
+zero="0000000000000000000000000000000000000000"
+refs="$(cat)"
+
+# 扫每一个要公开的提交，而不是最终差异：中间提交同样会公开。
+# Scan every commit to be published, not the final diff: intermediate commits are published too.
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  [ "$local_sha" = "$zero" ] && continue
+
+  if [ "$remote_sha" != "$zero" ] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    range=("$remote_sha..$local_sha")
+  else
+    range=("$local_sha" --not --remotes="$remote_name")
+  fi
+
+  git log --no-color --no-ext-diff -p -U0 --format='@@@COMMIT %h%n%an <%ae> / %cn <%ce>%n%B@@@END' "${range[@]}" \
+    | awk '/^@@@COMMIT /{h=$2; msg=1; next}
+           /^@@@END$/{msg=0; next}
+           msg{print h " message\t" $0; next}
+           /^\+\+\+ b\//{f=substr($0,7); next}
+           /^\+/ && !/^\+\+\+/{print h " " f "\t" substr($0,2)}' \
+    | leakscan_lines || leak_deny
+  git log --no-color --format= --name-only --diff-filter=A "${range[@]}" | sort -u \
+    | leakscan_paths || leak_deny
+done <<< "$refs"
+
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  [ "$local_sha" = "$zero" ] && continue
+  [ -n "$approved" ] || deny "没有批准记录 · no approval record (.git/push-approval)"
+  case "$local_sha" in
+    "$approved"*) ;;
+    *) deny "批准的是 ${approved}，要推的是 ${local_sha} · approval names a different commit" ;;
+  esac
+done <<< "$refs"
+
+rm -f "$approval_file"
+exit 0

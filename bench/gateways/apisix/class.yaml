@@ -1,0 +1,26 @@
+# How the controller reaches the data plane's Admin API (GatewayProxy,
+# apisix.apache.org/v1alpha1), and the class. Fields as in the controller
+# chart's own gatewayproxy.yaml template and CRD; not run yet (see gateway.sh).
+apiVersion: apisix.apache.org/v1alpha1
+kind: GatewayProxy
+metadata:
+  name: bench
+  namespace: ${GW_NS}
+  labels: { mxwaf-bench: "true" }
+spec:
+  provider:
+    type: ControlPlane
+    controlPlane:
+      service: { name: apisix-admin, port: 9180 }
+      auth:
+        type: AdminKey
+        adminKey:
+          valueFrom: { secretKeyRef: { name: apisix-admin-key, key: key } }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: bench-apisix
+  labels: { mxwaf-bench: "true" }
+spec:
+  controllerName: apisix.apache.org/apisix-ingress-controller

@@ -1,0 +1,168 @@
+/* Light wall screen (Screen.tsx sets the light theme while it is shown); tokens only. */
+.scr-light {
+  --map-dot: var(--brand-line);
+  --map-hot: var(--bad);
+  --map-line: var(--bad);
+  --map-label-bg: var(--surface);
+  --map-label-text: var(--text);
+  --map-shadow: rgb(16 24 40 / 0.16);
+  height: 100vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 24px;
+  color: var(--text);
+  background: radial-gradient(ellipse 70% 60% at 50% 45%, var(--surface) 0%, var(--brand-soft) 60%, var(--bg) 100%);
+}
+
+.sl-h { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.sl-h h1 { font-size: 22px; letter-spacing: 0.04em; font-weight: 650; }
+.sl-h .logo { width: 40px; height: 40px; margin: -4px -6px -4px -4px; }
+.sl-clock { margin-left: auto; display: grid; justify-items: end; line-height: 1.15; }
+.sl-clock b { font-size: 20px; font-weight: 600; letter-spacing: 0.02em; }
+.sl-clock span { font-size: 12px; color: var(--text-3); }
+.sl-tools { display: flex; gap: 8px; flex-wrap: wrap; }
+.sl-tools a, .sl-tools button { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--r-l); border: 1px solid var(--border); background: var(--surface); color: var(--text-2); font: 500 13px var(--font); cursor: pointer; transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), box-shadow var(--t-mid) var(--ease); }
+.sl-tools a:hover, .sl-tools button:hover { color: var(--brand); border-color: var(--brand-line); box-shadow: var(--shadow-2); }
+
+.sl-body { flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(270px, 20%) minmax(0, 1fr) minmax(350px, 24%); gap: 18px; }
+.sl-left { min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.sl-left > * { flex: none; }
+/* The top sources take what the three totals leave, down to the strip. */
+.sl-left > .sl-top { flex: 1 1 0; min-height: 0; }
+.sl-top-b { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+/* Five rows spread over the card rather than bunched at its top. */
+.sl-top-b > .rk { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: space-evenly; max-height: 420px; }
+.sl-top .rk { gap: 6px; }
+
+.sl-card, .sl-kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-xl); box-shadow: 0 2px 10px rgb(16 24 40 / 0.05); transition: box-shadow var(--t-mid) var(--ease), transform var(--t-mid) var(--ease); }
+.sl-card { padding: 14px 16px; min-height: 0; display: flex; flex-direction: column; }
+.sl-card.grow { flex: 1 1 0; overflow: hidden; }
+.sl-card h3 { font-size: 14px; font-weight: 600; margin-bottom: 10px; display: flex; gap: 8px; align-items: center; }
+.sl-card h3 .faint { font-weight: 400; font-size: 12px; }
+.sl-card h3 .push { margin-left: auto; }
+
+.sl-kpi { display: flex; gap: 16px; align-items: center; padding: 16px 18px; overflow: hidden; }
+.sl-kpi:hover { box-shadow: var(--shadow-2); transform: translateY(-2px); }
+/* Solid coloured squares, as on wall displays: they read from across the room. */
+.sl-kpi .kpi-ic { width: 52px; height: 52px; border-radius: 12px; background: var(--brand); color: var(--text-on-brand); box-shadow: 0 6px 14px rgb(22 93 255 / 0.22); }
+.sl-kpi .kpi-ic.t-ok { background: var(--ok); box-shadow: 0 6px 14px rgb(0 168 84 / 0.22); }
+.sl-kpi .kpi-ic.t-bad { background: var(--bad); box-shadow: 0 6px 14px rgb(203 38 52 / 0.22); }
+.sl-kpi .kpi-ic svg.i { width: 26px; height: 26px; stroke: var(--text-on-brand); }
+.sl-kpi > div { display: grid; gap: 4px; min-width: 0; }
+.sl-kpi .l { font-size: 13px; color: var(--text-3); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; row-gap: 2px; white-space: nowrap; }
+.sl-kpi b { font-size: 34px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.sl-kpi b.bad { color: var(--bad); }
+.sl-geo { font-family: var(--font); font-size: 12px; }
+
+.sl-map { position: relative; min-height: 0; min-width: 0; }
+.sl-map-h { position: absolute; top: 0; left: 0; display: flex; align-items: center; gap: 8px; z-index: 1; }
+.sl-map-h h3 { font-size: 14px; font-weight: 600; color: var(--text-2); }
+.dot-map { position: absolute; inset: 28px 0 0; width: 100%; height: calc(100% - 28px); display: block; }
+/* A caption pill at the foot of the map: the map itself stays visible. */
+.sl-map-cap { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: inline-flex; gap: 8px; align-items: center; max-width: calc(100% - 24px); padding: 7px 14px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-2); color: var(--text-2); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: scr-fade var(--t-slow) var(--ease) both; }
+.sl-map-cap svg.i { width: 15px; height: 15px; color: var(--brand); flex: none; }
+
+.sl-right { overflow: hidden; }
+.sl-list-h, .sl-list a { display: grid; grid-template-columns: 128px minmax(0, 1fr) 68px 72px; gap: 8px; align-items: center; }
+.sl-list-h.no-loc, .sl-list.no-loc a { grid-template-columns: minmax(0, 1fr) 68px 72px; }
+.sl-list-h { font-size: 12px; color: var(--text-3); padding: 0 6px 6px; border-bottom: 1px solid var(--border); }
+.sl-list-h > span { display: flex; gap: 4px; align-items: center; min-width: 0; }
+.sl-list { flex: 1 1 0; min-height: 0; overflow: hidden; mask-image: linear-gradient(180deg, var(--text) 85%, transparent); }
+.sl-list a { padding: 8px 6px; border-bottom: 1px solid var(--border); font-size: 13px; color: inherit; border-radius: var(--r-m); transition: background var(--t-fast) var(--ease); }
+.sl-list a:hover { background: var(--surface-2); color: inherit; }
+.sl-list a > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.sl-list a.new { animation: slide-in 600ms var(--ease) both; }
+.sl-list .r, .sl-list-h .r { justify-content: end; text-align: right; }
+.sl-list p { padding: 12px 6px; }
+.sl-list.idle { mask-image: none; display: flex; flex-direction: column; justify-content: center; }
+
+.sl-qps { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 16px; align-items: center; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-xl); padding: 6px 16px; }
+.sl-qps .l { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--text-3); }
+.sl-qps .l svg.i { width: 14px; height: 14px; color: var(--brand); }
+.sl-qps b { font-size: 20px; font-weight: 650; min-width: 48px; }
+.sl-qps .bars { min-width: 0; height: 36px; display: flex; align-items: center; }
+.sl-qps .bars > div { flex: 1 1 auto; }
+/* Not wired: a flat dashed baseline with a slow shimmer, and one line on what comes here. */
+.sl-qps-idle { position: relative; flex: 1 1 auto; height: 36px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.sl-qps-idle i { position: absolute; left: 0; right: 0; top: 50%; border-top: 1px dashed var(--border-strong); }
+.sl-qps-idle i::after { content: ""; position: absolute; top: -2px; left: 0; width: 18%; height: 3px; border-radius: 2px; background: linear-gradient(90deg, transparent, var(--brand-line), transparent); animation: sl-sweep 4.5s linear infinite; }
+.sl-qps-idle em { position: relative; font-style: normal; font-size: 12px; color: var(--text-3); background: var(--surface); padding: 0 10px; }
+@keyframes sl-sweep { from { transform: translateX(-100%); } to { transform: translateX(560%); } }
+
+/* Narrower walls (1440 and below): tighter list so addresses and places both fit. */
+@media (max-width: 1600px) {
+  .sl-list-h, .sl-list a { grid-template-columns: 112px minmax(0, 1fr) 60px 34px; gap: 6px; }
+  .sl-list a { font-size: 12px; }
+}
+/* Shorter walls (900 high): tighter cards; the trend goes first when there is no room. */
+@media (max-height: 1000px) and (min-width: 1001px) {
+  .sl-kpi { padding: 10px 14px; gap: 12px; }
+  .sl-kpi .kpi-ic { width: 42px; height: 42px; border-radius: 10px; }
+  .sl-kpi .kpi-ic svg.i { width: 22px; height: 22px; }
+  .sl-kpi b { font-size: 26px; }
+  .sl-kpi .l { font-size: 12px; }
+  .sl-left { gap: 10px; }
+  .sl-card { padding: 10px 14px; }
+  .sl-card h3 { margin-bottom: 6px; }
+}
+@media (max-width: 1280px) {
+  .sl-body { grid-template-columns: minmax(230px, 21%) minmax(0, 1fr) minmax(300px, 28%); gap: 14px; }
+  .sl-kpi b { font-size: 26px; }
+}
+/* Below a wall-sized display the screen scrolls like a page. */
+@media (max-width: 1000px) {
+  .scr-light { height: auto; min-height: 100vh; overflow: visible; padding: 16px; }
+  .sl-body { flex: none; grid-template-columns: minmax(0, 1fr); }
+  .sl-map { height: 260px; order: -1; }
+  .sl-card.grow, .sl-list { flex: none; }
+  .sl-left > .sl-top { flex: none; }
+  .sl-right { max-height: 520px; }
+  .sl-clock { margin-left: 0; justify-items: start; }
+  .sl-h { gap: 10px; }
+}
+@media (max-width: 560px) {
+  .sl-map { height: 190px; }
+  .sl-list-h, .sl-list a { grid-template-columns: 112px minmax(0, 1fr) 60px 34px; font-size: 12px; }
+  .sl-qps { grid-template-columns: auto auto; }
+  .sl-qps .bars { grid-column: 1 / -1; }
+}
+
+/* ---------- Shared by both walls ---------- */
+.scr-scope { width: 180px; }
+.screen .scr-h .scr-note { flex-basis: 100%; }
+.scr-note { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 0; padding: 7px 12px; border-radius: var(--r-l); background: var(--warn-bg); color: var(--warn); font-size: 13px; animation: scr-rise var(--t-slow) var(--ease) both; }
+.scr-note svg.i { width: 15px; height: 15px; flex: none; }
+.scr-note.quiet { background: var(--surface-2); color: var(--text-3); }
+.scr-note .faint { margin-left: auto; }
+.screen.wall .mid .scr-types { flex: 1 1 0; }
+
+/* An empty panel: icon in a soft disc with a slow ripple, one line under it. */
+.scr-ph { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 16px 12px; text-align: center; animation: scr-rise var(--t-slow) var(--ease) both; }
+.scr-ph .disc { position: relative; width: 60px; height: 60px; border-radius: 50%; display: grid; place-items: center; background: var(--brand-soft); color: var(--brand); }
+.scr-ph .disc svg.i { width: 26px; height: 26px; position: relative; }
+.scr-ph .disc i { position: absolute; inset: 0; border-radius: 50%; border: 1px solid currentColor; opacity: 0; animation: scr-ripple 3.2s var(--ease) infinite; }
+.scr-ph.t-ok .disc { background: var(--ok-bg); color: var(--ok); }
+.scr-ph.t-bad .disc { background: var(--bad-bg); color: var(--bad); }
+.scr-ph.t-muted .disc { background: var(--mute-bg); color: var(--text-3); }
+.scr-ph.t-warn .disc { background: var(--warn-bg); color: var(--warn); }
+/* Counts that are a lower bound carry this beside their label. */
+.scr-partial { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: var(--r-m); background: var(--warn-bg); color: var(--warn); font-size: 11px; font-weight: 500; cursor: help; }
+/* The data time beside "live"; past two refreshes without an answer the dot stops and turns amber. */
+.live .scr-at { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.live.stale { color: var(--warn); }
+.live.stale i { background: var(--warn); animation: none; }
+.scr-ph p { margin: 0; max-width: 280px; font-size: 13px; line-height: 1.5; color: var(--text-3); }
+.scr-ph.small { flex-direction: row; gap: 10px; padding: 10px 4px; text-align: left; justify-content: flex-start; }
+.scr-ph.small .disc { width: 34px; height: 34px; flex: none; }
+.scr-ph.small .disc svg.i { width: 17px; height: 17px; }
+@keyframes scr-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes scr-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes scr-ripple { 0% { transform: scale(1); opacity: 0.5; } 70%, 100% { transform: scale(1.6); opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .sl-list a.new { animation: none; }
+  .sl-kpi:hover { transform: none; }
+  .scr-ph, .scr-ph .disc i, .scr-note, .sl-map-cap, .sl-qps-idle i::after { animation: none; }
+}

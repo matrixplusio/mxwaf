@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/envoy-module", "crates/probe", "crates/rules"]
+
+[workspace.package]
+# Kept equal to VERSION; `make version-check` holds it there.
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

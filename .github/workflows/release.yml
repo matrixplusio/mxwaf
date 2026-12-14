@@ -1,0 +1,224 @@
+# 打 v* 标签时发布镜像：每种架构在自己的机器上构建、按摘要推到 GHCR，合成多架构清单，
+# 用 cosign 无密钥签名并附上签过名的 SBOM，之后才让正式版本号指向它，并写下发布记录
+# （docs/release.md）。
+# Publishes the images on a v* tag: each architecture is built on a machine of
+# its own and pushed to GHCR, the manifests are joined into one, which cosign
+# signs without a key, with signed SBOMs attached; only then does the
+# release's version tag point at it, and a release record is written
+# (docs/release.md).
+#
+# 只有这个流水线有写权限，而且只在推标签时跑，合并请求永远到不了这里。只用官方 action，
+# 按提交钉死；cosign 与 syft 按版本与 SHA-256 钉死。用的凭据只有 GitHub 自动给的
+# GITHUB_TOKEN，签名身份来自本流水线的 OIDC 令牌，没有要保管的私钥。每一步都按
+# 构建时记下的摘要操作，不按标签：标签在两步之间可能被换掉。
+# This is the only workflow with write permissions, and it runs on tag pushes
+# only, which no pull request reaches. Official actions only, pinned by
+# commit; cosign and syft pinned by version and SHA-256. The only credential
+# is the GITHUB_TOKEN GitHub provides; the signing identity is this
+# workflow's OIDC token, so there is no private key to keep. Every step works
+# on the digests the build recorded, never on tags, which could be replaced
+# between steps.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # bash -eo pipefail: a failure inside a pipe fails the step.
+    shell: bash
+
+env:
+  REGISTRY: ghcr.io/matrixplusio
+  COSIGN_VERSION: "v3.1.3"
+  COSIGN_SHA256: "4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71"
+  SYFT_VERSION: "1.54.1"
+  SYFT_SHA256: "c069905b391cc4c20a5ba65ad5c10be2a7ba074f8ea6ad203e24d14e303dad47"
+  # The CI jobs that must have passed on the commit being released.
+  REQUIRED_CHECKS: "rust controlplane chart images scan"
+
+jobs:
+  # The tag must be the version the build stamps in, a release version, on a
+  # commit of main whose CI passed, and not published before. These checks
+  # live in the tagged commit's own workflow, so whoever can push a tag can
+  # also change them: the boundary is who may create v* tags (a ruleset on
+  # the repository), and these catch mistakes.
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      packages: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - id: v
+        env: { TAG: "${{ github.ref_name }}" }
+        run: |
+          v="$(cat VERSION)"
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "VERSION $v is not a release version" >&2; exit 1; }
+          [ "$TAG" = "v$v" ] || { echo "tag $TAG is not v$v from VERSION" >&2; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_SHA is not on main" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: CI passed
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          set -euo pipefail
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" --jq '.check_runs[] | "\(.name) \(.conclusion)"')"
+          for c in $REQUIRED_CHECKS; do
+            grep -qx "$c success" <<< "$runs" || { echo "CI job $c has not passed on $GITHUB_SHA" >&2; exit 1; }
+          done
+      - name: not yet published
+        env:
+          V: ${{ steps.v.outputs.version }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Decided by the registry's status code, never by an error being
+          # taken for absence: 404 is "not published", 200 "published", and
+          # anything else stops the release.
+          for image in mxwaf-gateway mxwaf-controlplane; do
+            bearer="$(curl -fsS -u "$GITHUB_ACTOR:$TOKEN" "https://ghcr.io/token?scope=repository:matrixplusio/$image:pull" | jq -r .token)"
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $bearer" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+              "https://ghcr.io/v2/matrixplusio/$image/manifests/$V")"
+            case "$code" in
+              404) ;;
+              200) echo "$REGISTRY/$image:$V exists already; a version is published once" >&2; exit 1 ;;
+              *) echo "the registry answered $code for $image:$V; cannot tell whether it is published" >&2; exit 1 ;;
+            esac
+          done
+
+  # One job per architecture, not a matrix: a matrix's legs overwrite each
+  # other's outputs, and the digests must come through intact.
+  build-amd64:
+    needs: version
+    uses: ./.github/workflows/release-build.yml
+    with: { version: "${{ needs.version.outputs.version }}", arch: amd64, runner: ubuntu-24.04 }
+    permissions: { contents: read, packages: write }
+
+  build-arm64:
+    needs: version
+    uses: ./.github/workflows/release-build.yml
+    with: { version: "${{ needs.version.outputs.version }}", arch: arm64, runner: ubuntu-24.04-arm }
+    permissions: { contents: read, packages: write }
+
+  publish:
+    needs: [version, build-amd64, build-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      # The signing identity: this workflow at this tag, nothing else.
+      id-token: write
+    outputs:
+      record: ${{ steps.sign.outputs.record }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GATEWAY_AMD64: ${{ needs.build-amd64.outputs.gateway }}
+      GATEWAY_ARM64: ${{ needs.build-arm64.outputs.gateway }}
+      CONTROLPLANE_AMD64: ${{ needs.build-amd64.outputs.controlplane }}
+      CONTROLPLANE_ARM64: ${{ needs.build-arm64.outputs.controlplane }}
+    steps:
+      # The source is read, never run: syft lists the Rust crates from
+      # Cargo.lock, which the gateway's shared library does not record.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: tools
+        run: |
+          curl -fsSLo /tmp/cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum -c -
+          curl -fsSLo /tmp/syft.tgz "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "${SYFT_SHA256}  /tmp/syft.tgz" | sha256sum -c -
+          tar -xzf /tmp/syft.tgz -C /tmp syft
+          sudo install /tmp/cosign /tmp/syft /usr/local/bin/
+      - name: login
+        env: { TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - id: sign
+        name: manifests, signatures and SBOMs
+        env: { TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          set -euo pipefail
+          digest() { [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: '$1'" >&2; exit 1; }; }
+          bearer() { curl -fsS -u "$GITHUB_ACTOR:$TOKEN" "https://ghcr.io/token?scope=repository:matrixplusio/$1:pull,push" | jq -r .token; }
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
+          declare -A index amd arm
+          amd[mxwaf-gateway]="$GATEWAY_AMD64"; arm[mxwaf-gateway]="$GATEWAY_ARM64"
+          amd[mxwaf-controlplane]="$CONTROLPLANE_AMD64"; arm[mxwaf-controlplane]="$CONTROLPLANE_ARM64"
+          images="mxwaf-gateway mxwaf-controlplane"
+
+          # Everything that can fail without signing comes first, so that a
+          # failure leaves nothing signed.
+          syft "dir:." -o spdx-json=source.spdx.json
+          for image in $images; do
+            repo="$REGISTRY/$image"
+            digest "${amd[$image]}"; digest "${arm[$image]}"
+            docker buildx imagetools create --metadata-file "$image.json" -t "$repo:staging-$VERSION" "$repo@${amd[$image]}" "$repo@${arm[$image]}"
+            index[$image]="$(jq -r '."containerimage.digest"' "$image.json")"; digest "${index[$image]}"
+            for d in "${amd[$image]}" "${arm[$image]}"; do
+              syft "registry:$repo@$d" -o "spdx-json=$image-${d#sha256:}.spdx.json"
+            done
+          done
+
+          for image in $images; do
+            repo="$REGISTRY/$image"
+            cosign sign --yes --recursive "$repo@${index[$image]}"
+            for d in "${amd[$image]}" "${arm[$image]}"; do
+              cosign attest --yes --type spdxjson --predicate "$image-${d#sha256:}.spdx.json" "$repo@$d"
+            done
+            cosign attest --yes --type spdxjson --predicate source.spdx.json "$repo@${index[$image]}"
+          done
+
+          # Only now do the version tags point at what was signed: the
+          # manifest's own bytes are put under the tag, so its digest cannot
+          # change, and it is checked anyway. Not published is checked again
+          # right before, by status code.
+          record=""
+          for image in $images; do
+            repo="$REGISTRY/$image"; b="$(bearer "$image")"; api="https://ghcr.io/v2/matrixplusio/$image/manifests"
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $b" -H "Accept: $accept" "$api/$VERSION")"
+            [ "$code" = 404 ] || { echo "the registry answered $code for $image:$VERSION, not 404: not tagging" >&2; exit 1; }
+            curl -fsS -H "Authorization: Bearer $b" -H "Accept: $accept" -D headers -o manifest "$api/${index[$image]}"
+            type="$(grep -i '^content-type:' headers | cut -d' ' -f2- | tr -d '\r')"
+            [ "sha256:$(sha256sum manifest | cut -d' ' -f1)" = "${index[$image]}" ] || { echo "$image: the manifest fetched is not the signed one" >&2; exit 1; }
+            curl -fsS -X PUT -H "Authorization: Bearer $b" -H "Content-Type: $type" --data-binary @manifest "$api/$VERSION" > /dev/null
+            now="$(docker buildx imagetools inspect "$repo:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+            [ "$now" = "${index[$image]}" ] || { echo "$repo:$VERSION is $now, not the signed ${index[$image]}" >&2; exit 1; }
+            record+="- \`$repo:$VERSION\` = \`${index[$image]}\`"$'\n'
+          done
+          record+="- source commit \`$GITHUB_SHA\`"
+          echo "$record" >> "$GITHUB_STEP_SUMMARY"
+          { echo "record<<EOF"; echo "$record"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+      - if: always()
+        run: docker logout ghcr.io
+
+  # The release record lasts as long as the release, unlike the run's logs:
+  # verifying pins the digests and the source commit it gives.
+  record:
+    needs: [version, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.ref_name }}
+      RECORD: ${{ needs.publish.outputs.record }}
+    steps:
+      - run: |
+          set -euo pipefail
+          printf 'Images, by digest, signed by this workflow at this tag (docs/release.md):\n\n%s\n' "$RECORD" > notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md --verify-tag

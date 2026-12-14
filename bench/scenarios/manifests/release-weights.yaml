@@ -1,0 +1,16 @@
+# R2: weighted split, stepped by the scenario.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: release-weights
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true", mxwaf-bench-release: "true" }
+spec:
+  parentRefs:
+  - { group: gateway.networking.k8s.io, kind: Gateway, namespace: ${GW_NS}, name: ${GW_NAME}, sectionName: http }
+  hostnames: [weights.example.com]
+  rules:
+  - matches: [{ path: { type: PathPrefix, value: / } }]
+    backendRefs:
+    - { group: "", kind: Service, name: release-blue, port: 8080, weight: ${W_BLUE} }
+    - { group: "", kind: Service, name: release-green, port: 8080, weight: ${W_GREEN} }

@@ -1,0 +1,31 @@
+[package]
+name = "mxwaf-envoy-module"
+description = "mxwaf as an Envoy dynamic module / 以 Envoy 动态模块形式运行的 mxwaf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Not the workspace lints: those forbid `unsafe`, and this crate is the one
+# place that needs it (see `session.rs`). It is denied everywhere else here.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+mxwaf-engine = { path = "../engine" }
+mxwaf-rules = { path = "../rules" }
+# The SDK is published only inside the Envoy repository. Pinned to the commit
+# of the v1.39.6 tag: the module ABI must match the proxy that loads it, so
+# this moves together with the image in deploy/Dockerfile.
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "aacd0340210b536e99ec44ebe59ab9d16b259552" }
+# Checks challenge passes: HMAC-SHA256 with the library's constant-time
+# comparison. Both pinned exactly; sha2 0.11.1 was two weeks old or less when
+# it was chosen.
+hmac = "=0.13.0"
+sha2 = { version = "=0.11.0", default-features = false }

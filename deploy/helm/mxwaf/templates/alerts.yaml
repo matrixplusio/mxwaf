@@ -1,0 +1,158 @@
+{{- if .Values.alerts.enabled }}
+{{- if not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule") }}
+{{- fail "alerts.enabled needs the PrometheusRule resource of the Prometheus Operator" }}
+{{- end }}
+{{- if and .Values.controlplane.enabled (not .Values.controlplane.metrics.enabled) }}
+{{- fail "alerts.enabled needs controlplane.metrics.enabled: the rules on routes read the control plane's metrics" }}
+{{- end }}
+{{- if not .Values.gateway.metrics.enabled }}
+{{- fail "alerts.enabled needs gateway.metrics.enabled: the rules on requests read the gateway's metrics" }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}-mxwaf-passes
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mxwaf.labels" . | nindent 4 }}
+    {{- with .Values.alerts.labels }}{{ toYaml . | nindent 4 }}{{ end }}
+spec:
+  groups:
+    - name: mxwaf-passes
+      rules:
+        # What could not be judged passes by rule; these are how that is
+        # found out rather than assumed.
+        - alert: MxwafRoutesUninspected
+          expr: max by (gateway) (mxwaf_controlplane_uninspected_routes) > 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "Gateway {{ "{{ $labels.gateway }}" }} serves routes without inspection: no usable WAF configuration"
+        # A route policy left out falls back to the layer above or the defaults,
+        # which pass what the policy may have refused.
+        - alert: MxwafRoutesDegraded
+          expr: max by (gateway) (mxwaf_controlplane_degraded_routes) > 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "Gateway {{ "{{ $labels.gateway }}" }} has routes on less than their policies ask for; settings refusing what cannot be judged may be gone"
+        - alert: MxwafRoutesOverNamespaceQuota
+          expr: max by (gateway, route_namespace) (mxwaf_controlplane_quota_evicted_routes) > 0
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "Gateway {{ "{{ $labels.gateway }}" }}: namespace {{ "{{ $labels.route_namespace }}" }} is over its quota of WAF configuration, and its own routes gave way, uninspected or 503"
+        - alert: MxwafGatewayWAFTotalExceeded
+          expr: max by (gateway, route_namespace) (mxwaf_controlplane_total_evicted_routes) > 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "Gateway {{ "{{ $labels.gateway }}" }}: the namespaces within their quotas still exceed the total, and routes of {{ "{{ $labels.route_namespace }}" }} gave way. This can come of what other namespaces hold; lower the quota"
+        - alert: MxwafWebUINotLoaded
+          expr: min(mxwaf_controlplane_ui_loaded) == 0
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "The web UI could not be read: its pages answer 503; the API, reconciliation and xDS are not affected"
+        # Someone emptied the account table, perhaps to have the first
+        # administrator made again with a password they know.
+        - alert: MxwafUIAccountsEmptied
+          expr: max(mxwaf_controlplane_ui_accounts_emptied) > 0
+          labels: { severity: critical }
+          annotations:
+            summary: "The web UI's account table was emptied after accounts were made; nobody can sign in and no administrator is made again"
+        # The audit log's copy in the account database is bounded in rows:
+        # past it the oldest are deleted. Standard output keeps them all.
+        - alert: MxwafAuditLogTrimmed
+          expr: sum(increase(mxwaf_controlplane_audit_db_trimmed_total[1h])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "The audit log in the account database reached its row bound and its oldest records were deleted; the control plane's standard output still has them"
+        # The page look is left out of a gateway whose WAF configuration
+        # would not be valid with it; the module's defaults are shown.
+        - alert: MxwafAppearanceNotApplied
+          expr: sum(increase(mxwaf_appearance_read_errors_total{what="build"}[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "The installation's page look was left out of a gateway's configuration, which would not be valid with it; visitors see the default pages (the Gateway's status says which)"
+        # IP groups take the control plane's memory whether or not they are
+        # in effect, and nothing bounds them across namespaces: a namespace at
+        # every bound holds 65,536 entries, about 4.6 MiB of objects.
+        - alert: MxwafIPGroupEntriesHigh
+          expr: max(mxwaf_controlplane_ipgroup_entries) > {{ int64 .Values.alerts.ipGroupEntries }}
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "The IP groups in the cluster hold more entries than alerts.ipGroupEntries; the control plane's memory grows with them (raise controlplane.resources.limits.memory, or bound tenants with quota.resourceQuota)"
+        # The installation's defaults could not be read: the last ones read
+        # stay; a replica that never read them builds with the built-in WAF
+        # defaults and does not update Gateways without their own trusted
+        # proxies.
+        - alert: MxwafDefaultsUnreadable
+          expr: sum(increase(mxwaf_controlplane_defaults_errors_total[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "The installation's defaults ConfigMap could not be read (missing or not valid); the last defaults read stay in effect, and Gateways say so in their PlatformDefaults condition"
+        # The processing quotas (docs/design/controlplane.md, quotas): a
+        # namespace, or with object_namespace empty the whole control plane,
+        # at 80% of one, then past it, its newest objects left out (their
+        # status says OverQuota; routes may answer 503).
+        - alert: MxwafQuotaNearLimit
+          expr: max by (kind, object_namespace) (mxwaf_controlplane_quota_used / mxwaf_controlplane_quota_limit) >= 0.8
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ "{{ with $labels.object_namespace }}Namespace {{ . }}{{ else }}The control plane{{ end }}" }} holds 80% or more of its quota of {{ "{{ $labels.kind }}" }}: what is made past it is not applied"
+        - alert: MxwafQuotaExceeded
+          expr: max by (kind, object_namespace) (mxwaf_controlplane_quota_over) > 0
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ "{{ with $labels.object_namespace }}Namespace {{ . }}{{ else }}The control plane{{ end }}" }} is past its quota of {{ "{{ $labels.kind }}" }}: {{ "{{ $value }}" }} left out of the configuration (their status says OverQuota; mxwaf-controlplane check-quota lists them)"
+        - alert: MxwafAuditLogCopyDropped
+          expr: sum(increase(mxwaf_controlplane_audit_db_dropped_total[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "Audit records were left out of the account database's copy (rate bound, queue or database); the control plane's standard output still has them"
+        - alert: MxwafRoutesRefused
+          expr: max by (gateway) (mxwaf_controlplane_rejected_routes) > 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "Gateway {{ "{{ $labels.gateway }}" }} has routes answering 503: set to refuse rather than go unchecked, and they cannot be checked"
+        # The module counts both under one reason: passed or refused goes by
+        # the route's onEngineError.
+        - alert: MxwafEngineErrors
+          expr: sum(rate(envoy_dynamicmodulescustom_mxwaf_uninspected{reason="engine-error"}[5m])) > 0
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "The WAF engine fails on requests; they pass or are refused by each route's onEngineError"
+        # Without events a pass is a bare count: no route, no way to look back.
+        # Security events only: traffic summaries late or unsent, and log
+        # lines, are counted under other types and lose no decision.
+        - alert: MxwafEventsLost
+          expr: sum(rate(envoy_dynamicmodulescustom_mxwaf_events_dropped{type="event"}[5m])) > 0 or sum(rate(envoy_dynamicmodulescustom_mxwaf_uninspected{reason="event-write-failed"}[5m])) > 0
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "Decision events are being lost; what passes leaves only counts"
+        - alert: MxwafContextLayerSkipped
+          expr: max by (gateway) (mxwaf_controlplane_context_skipped_routes) > 0
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Gateway {{ "{{ $labels.gateway }}" }} runs routes without the context layer they ask for"
+        - alert: MxwafRequestsWithoutRoutePolicy
+          expr: sum by (reason) (rate(envoy_dynamicmodulescustom_mxwaf_uninspected{reason=~"no-route-policy|default-route-policy"}[5m])) > 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "Requests without a policy of their route's own: no-route-policy passes uninspected, default-route-policy is judged by the filter's default ({{ "{{ $labels.reason }}" }})"
+        - alert: MxwafRequestsPassedUnjudged
+          expr: sum by (reason) (rate(envoy_dynamicmodulescustom_mxwaf_uninspected{reason=~"body-truncated|body-not-parsed|body-malformed|body-encoded|raw-scan-truncated|semantic-decoding-incomplete|semantic-value-truncated|too-many-arguments|context-unavailable|context-refused|context-not-checked|context-unchecked|budget-memory|budget-exhausted"}[5m])) > {{ .Values.alerts.passedPerSecond }}
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Requests pass without being fully judged: {{ "{{ $labels.reason }}" }}"
+{{- end }}

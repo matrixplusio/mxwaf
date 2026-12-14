@@ -1,0 +1,1018 @@
+{{- if .Values.controlplane.enabled }}
+{{- $metrics := .Values.controlplane.metrics }}
+{{- $api := .Values.controlplane.api }}
+{{- if and $api.ui.enabled (not $api.enabled) }}
+{{- fail "controlplane.api.ui.enabled needs controlplane.api.enabled: the UI is served on the API's port" }}
+{{- end }}
+{{- /* Accounts live in the event store's PostgreSQL: no database, no UI. */}}
+{{- if and $api.ui.enabled (not .Values.eventStore.enabled) }}
+{{- fail "controlplane.api.ui.enabled needs eventStore.enabled: the UI's accounts are kept in its PostgreSQL" }}
+{{- end }}
+{{- if $api.enabled }}
+{{- if not $api.certSecret }}
+{{- fail "controlplane.api.certSecret is required with controlplane.api.enabled" }}
+{{- end }}
+{{- if not (and (or (kindIs "float64" $api.port) (kindIs "int64" $api.port) (kindIs "int" $api.port)) (ge (int $api.port) 1) (le (int $api.port) 65535) (eq (float64 (int $api.port)) (float64 $api.port))) }}
+{{- fail "controlplane.api.port must be a port number" }}
+{{- end }}
+{{- if or (eq (int $api.port) (int .Values.xds.port)) (eq (int $api.port) 8081) (and $metrics.enabled (eq (int $api.port) (int $metrics.port))) }}
+{{- fail "controlplane.api.port is taken by xDS, the probes or the metrics" }}
+{{- end }}
+{{- end }}
+{{- if $metrics.enabled }}
+{{- /* --set gives integers, values files float64: both, if whole. */}}
+{{- if not (and (or (kindIs "float64" $metrics.port) (kindIs "int64" $metrics.port) (kindIs "int" $metrics.port)) (ge (int $metrics.port) 1) (le (int $metrics.port) 65535) (eq (float64 (int $metrics.port)) (float64 $metrics.port))) }}
+{{- fail "controlplane.metrics.port must be a port number" }}
+{{- end }}
+{{- if or (eq (int $metrics.port) (int .Values.xds.port)) (eq (int $metrics.port) 8081) }}
+{{- fail "controlplane.metrics.port is taken by xDS or the probes" }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "mxwaf.cp" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+---
+{{- /* The rules are the generated ones (controlplane/config/rbac), kept in
+files/ and checked against them by the root "make test"; only the name is
+the release's. */}}
+{{- $role := .Files.Get "files/role.yaml" | fromYaml }}
+{{- $_ := set $role "metadata" (dict "name" (include "mxwaf.cp" .) "labels" (fromYaml (include "mxwaf.labels" .))) }}
+{{ toYaml $role }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "mxwaf.cp" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if ne (toString .Values.gateway.backendTLSPolicy) "false" }}
+---
+# BackendTLSPolicy, Gateways' client certificate validation and AuthPolicy
+# name ConfigMaps holding CA certificates or JWT keys in any namespace: read
+# cluster-wide, and nothing else. The control plane's cache keeps their
+# ca.crt and jwks.json alone. Not rendered with gateway.backendTLSPolicy
+# false, which also refuses client certificate validation and keys from
+# ConfigMaps.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mxwaf.cp" . }}-backend-tls-ca
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-backend-tls-ca
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "mxwaf.cp" . }}-backend-tls-ca
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+# Leader election, in the release's namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-election
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-election
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-election
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Each Gateway's proxies (docs/design/provisioning.md), made in this
+# namespace and nowhere else: their Deployment, Service, PodDisruptionBudget,
+# client certificate, NetworkPolicy and HorizontalPodAutoscaler. No Secret: cert-manager writes the certificates'
+# Secrets, and those of removed Gateways are left for an operator to delete
+# (mxwaf_controlplane_orphaned_secrets counts them).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-provision
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Each Gateway's proxies' own policy (docs/design/provisioning.md).
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Always, autoscaling on or off: the control plane watches them, and removes
+  # those left once it is turned off.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-provision
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-provision
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- $classParams := include "mxwaf.classParameterConfigMaps" . | fromJsonArray }}
+{{- if $classParams }}
+---
+# GatewayClass parameters (docs/design/provisioning.md): the listed
+# ConfigMaps and no other. list and watch by name: each is cached alone,
+# with a field selector on metadata.name. The namespace holds others (the
+# database's start-up files, the UI's state) that are not the control
+# plane's to read.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-class-parameters
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: {{- range $classParams }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-class-parameters
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-class-parameters
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if eq (toString .Values.controlplane.behavior.release) "true" }}
+---
+# Behaviour releases (docs/design/behavior.md, section 12): every Gateway's,
+# in this one ConfigMap, made here empty. The control plane writes it after
+# checking the caller, so it may touch this one and no other ConfigMap: the
+# namespace holds others (the database's start-up files, the UI's state)
+# that are not its to change. Its data is the control plane's: Helm leaves
+# it as it is on upgrades, the manifest naming none.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.cp" . }}-behavior-releases
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-releases
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  # list and watch by name: the cache asks for this object alone, with a
+  # field selector on metadata.name.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-behavior-releases" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "list", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-releases
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-releases
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+# Which routes hold a waiting room, per Gateway (docs/design/waiting-room.md),
+# so that they keep it across control plane restarts: made here empty, its
+# data the control plane's, which Helm leaves as it is on upgrades. The
+# control plane may touch this one ConfigMap and no other; tenants cannot
+# write it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.cp" . }}-waiting-rooms
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-waiting-rooms
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  # list and watch by name: its cache asks for this object alone.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-waiting-rooms" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "list", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-waiting-rooms
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-waiting-rooms
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# The visitor pages' look (docs/design/management-api.md, "Settings"): the
+# block page's title and text, colour, site name and footer line, which
+# global administrator accounts change through the management API. Made here
+# empty, its data the control plane's, which Helm leaves as it is on
+# upgrades. The control plane may touch this one ConfigMap and create none:
+# deleted, it is made again by helm upgrade, and the pages keep their
+# defaults meanwhile. The challenge service mounts it to read.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.cp" . }}-appearance
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-appearance
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  # list and watch by name: its cache asks for this object alone.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-appearance" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "list", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-appearance
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-appearance
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# The installation's defaults (docs/design/management-api.md, "Defaults"): the
+# WAF mode, rule level and inspection limit of routes no policy sets them
+# for, and the trusted proxies of Gateways without their own annotation,
+# which global administrator accounts change through the management API.
+# Made here empty, its data the control plane's, which Helm leaves as it is
+# on upgrades, and keeps on uninstall and on a rollback to a chart without
+# it, so that the settings and their history survive both. The control plane
+# may touch this one ConfigMap and create none: deleted, it is made again by
+# helm upgrade, and the last defaults read stay in effect meanwhile.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.cp" . }}-defaults
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-defaults
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  # list and watch by name: its cache asks for this object alone.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-defaults" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "list", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-defaults
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-defaults
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Alert notifications (docs/design/alerting.md): the settings in a ConfigMap,
+# the channels' URLs, signing keys and passwords in a Secret, both made here
+# empty, their data the control plane's, which Helm leaves as it is on
+# upgrades; kept on uninstall, by Helm and by Argo CD. The control plane may
+# read and update these two by name and create neither: deleted, they are
+# made again by helm upgrade. Rendered whether or not alerting.enabled, so
+# that the settings can be made before anything is sent.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.cp" . }}-alerting
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "mxwaf.cp" . }}-alerting
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false
+type: Opaque
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-alerting
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  # list and watch by name: the notifier's cache asks for these objects alone.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-alerting" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ printf "%s-alerting" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "list", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-alerting
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-alerting
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if (dig "auth" "oidcAllowedHosts" (list) .Values.controlplane) }}
+---
+# The OIDC sign-in's master key (docs/design/gateway-api.md), empty: the
+# control plane fills it once, and derives each AuthPolicy's cookie key from
+# it. Kept on uninstall, by Helm and by Argo CD: a new key signs everyone
+# out. The control plane may read and change this Secret only.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "mxwaf.cp" . }}-oidc-key
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false
+type: Opaque
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-oidc-key
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ printf "%s-oidc-key" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-oidc-key
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-oidc-key
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if not (kindIs "bool" .Values.controlplane.traffic.enabled) }}
+{{- fail "controlplane.traffic.enabled is true or false (with --set-string, \"false\" would read as true)" }}
+{{- end }}
+{{- if .Values.controlplane.traffic.enabled }}
+{{- if not .Values.controlplane.events.sidecar }}
+{{- fail "controlplane.traffic.enabled needs controlplane.events.sidecar: summaries go to the event store through the events sidecar" }}
+{{- end }}
+---
+# The traffic statistics' hash key (docs/design/traffic-stats.md, section
+# 3), empty: the control plane fills it once. Kept on uninstall, by Helm and
+# by Argo CD: a new key makes old and new sketches merge too high. The
+# control plane may read and change this Secret only, and create none.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "mxwaf.cp" . }}-traffic-key
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false
+type: Opaque
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-traffic-key
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ printf "%s-traffic-key" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-traffic-key
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-traffic-key
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if or $metrics.enabled $api.enabled }}
+---
+# Checking callers' tokens and permissions: only while the metrics or the
+# management API are on.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mxwaf.cp" . }}-reviews
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-reviews
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "mxwaf.cp" . }}-reviews
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if $api.ui.enabled }}
+---
+# The UI's accounts have no Kubernetes token: once an account is authorised
+# by the API, its write is made as the control plane. The two policies and
+# the IP groups they name (the global ones only for administrators of all
+# namespaces, which the API decides),
+# AuthPolicies' sign-in (never a Secret: the client secret is the
+# installer's, named by the policy), and the routes the add-application
+# wizard creates and edits (never deletes);
+# the control plane already decides what every gateway runs. Routes are
+# checked by the API to one Gateway and Services of their own namespace, but
+# this grant itself is cluster-wide: the API's authorisation, by the path's
+# namespace, is what keeps an account to its namespaces.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mxwaf.cp" . }}-ui-writes
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["mxwaf.matrixplus.io"]
+    resources: ["wafpolicies", "accesspolicies", "authpolicies", "ipgroups"]
+    verbs: ["get", "create", "patch", "delete"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-ui-writes
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "mxwaf.cp" . }}-ui-writes
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Records, outside the account database, that the UI's accounts were made:
+# an emptied table then does not get a new first administrator. The control
+# plane may get and patch this one ConfigMap and nothing else.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.cp" . }}-ui-state
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations: { helm.sh/resource-policy: keep }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-ui-state
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-ui-state" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-ui-state
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-ui-state
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+---
+{{- /* The first administrator's password: generated once, kept across
+upgrades and uninstalls, never in values. Used only while there is no
+account, and changed at the first sign-in. */}}
+{{- $adminSecret := $api.ui.adminSecret | default (printf "%s-ui-admin" (include "mxwaf.cp" .)) }}
+{{- if not $api.ui.adminSecret }}
+{{- if not (lookup "v1" "Namespace" "" "kube-system") }}
+{{- fail "controlplane.api.ui.adminSecret is required when rendering without a cluster: a generated password would change each time and be in the output" }}
+{{- end }}
+{{- $old := lookup "v1" "Secret" .Release.Namespace $adminSecret }}
+{{- /* Without m or M: neither "admin" nor "mxwaf" can turn up in it, which
+the password rules refuse. The control plane takes it either way and asks
+for a change at the first sign-in. */}}
+{{- $password := randAlphaNum 48 | replace "m" "" | replace "M" "" | trunc 32 }}
+{{- if and $old $old.data (hasKey $old.data "password") }}{{- $password = index $old.data "password" | b64dec }}{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $adminSecret }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations: { helm.sh/resource-policy: keep }
+type: Opaque
+stringData:
+  password: {{ $password | quote }}
+{{- end }}
+{{- end }}
+{{- if $metrics.enabled }}
+---
+# For the scraper's service account; bind it yourself.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mxwaf.cp" . }}-metrics-reader
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - nonResourceURLs: ["/metrics"]
+    verbs: ["get"]
+{{- end }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mxwaf.cp" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controlplane
+spec:
+  replicas: {{ .Values.controlplane.replicas }}
+  selector:
+    matchLabels: {{- include "mxwaf.cpSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "mxwaf.labels" . | nindent 8 }}
+        app.kubernetes.io/component: controlplane
+      annotations:
+        # The proxy defaults are read once at start: a change restarts the
+        # control plane, which then rolls the proxies it made.
+        mxwaf.matrixplus.io/gateway-defaults: {{ include "mxwaf.gatewayDefaults" . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "mxwaf.cp" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- if .Values.eventStore.enabled }}
+        fsGroup: 65532
+        {{- end }}
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: controlplane
+          image: {{ .Values.images.controlplane }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args:
+            - --xds-address=:{{ .Values.xds.port }}
+            - --openapi-preflight-dir=/run/mxwaf-preflight
+            - --controlplane-replicas={{ .Values.controlplane.replicas }}
+            - --xds-cert=/etc/mxwaf/xds/tls.crt
+            - --xds-key=/etc/mxwaf/xds/tls.key
+            - --xds-client-ca=/etc/mxwaf/xds/ca.crt
+            - --health-probe-bind-address=:8081
+            - --gateway-defaults=/etc/mxwaf/gateway-defaults/defaults.json
+            - --max-gateways={{ int .Values.controlplane.maxGateways }}
+            - --max-gateways-per-namespace={{ int .Values.controlplane.maxGatewaysPerNamespace }}
+            {{- with .Values.quota }}
+            - --quota-routes={{ int .routes }}
+            - --quota-waf-policies={{ int .wafPolicies }}
+            - --quota-access-policies={{ int .accessPolicies }}
+            - --quota-backend-policies={{ int .backendPolicies }}
+            - --quota-gateway-policies={{ int .gatewayPolicies }}
+            - --quota-auth-policies={{ int .authPolicies }}
+            - --quota-backend-tls-policies={{ int .backendTLSPolicies }}
+            - --max-access-entries={{ int .totalAccessEntries }}
+            {{- end }}
+            {{- range (include "mxwaf.classParameterConfigMaps" . | fromJsonArray) }}
+            - {{ printf "--gateway-class-parameters=%s" . | quote }}
+            {{- end }}
+            {{- if $metrics.enabled }}
+            - --metrics-bind-address=:{{ $metrics.port }}
+            {{- end }}
+            {{- if eq (toString .Values.controlplane.behavior.routeActions) "true" }}
+            - --route-behavior-actions
+            {{- end }}
+            - --behavior-rate={{ eq (toString .Values.controlplane.behavior.rate) "true" }}
+            - --behavior-release={{ eq (toString .Values.controlplane.behavior.release) "true" }}
+            - --backend-endpoints={{ .Values.gateway.backendEndpoints | default "endpointSlice" }}
+            - --unmanaged-endpointslices={{ eq (toString .Values.gateway.unmanagedEndpointSlices) "true" }}
+            - --websocket={{ ne (toString .Values.gateway.webSocket) "false" }}
+            - --backend-tls-policy={{ ne (toString .Values.gateway.backendTLSPolicy) "false" }}
+            {{- if ne (toString .Values.gateway.backendTLSPolicy) "false" }}
+            - --direct-response-configmaps={{ int (dig "directResponse" "configMaps" 256 .Values.controlplane) }}
+            - --direct-response-bytes={{ int64 (dig "directResponse" "bytes" 1048576 .Values.controlplane) }}
+            {{- end }}
+            {{- with (dig "auth" "jwksAllowedHosts" (list) .Values.controlplane) }}
+            - {{ printf "--jwks-allowed-hosts=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- with (dig "auth" "oidcAllowedHosts" (list) .Values.controlplane) }}
+            - {{ printf "--oidc-allowed-hosts=%s" (join "," .) | quote }}
+            - --oidc-key-secret={{ printf "%s/%s-oidc-key" $.Release.Namespace (include "mxwaf.cp" $) }}
+            {{- end }}
+            {{- if eq (toString .Values.controlplane.behavior.release) "true" }}
+            - --behavior-release-configmap={{ include "mxwaf.cp" . }}-behavior-releases
+            {{- end }}
+            - --waiting-room-holds-configmap={{ include "mxwaf.cp" . }}-waiting-rooms
+            - --appearance-configmap={{ include "mxwaf.cp" . }}-appearance
+            - --defaults-configmap={{ include "mxwaf.cp" . }}-defaults
+            - --alerting-configmap={{ include "mxwaf.cp" . }}-alerting
+            - --alerting-secret={{ include "mxwaf.cp" . }}-alerting
+            {{- with .Values.alerting }}
+            {{- if not (kindIs "bool" .enabled) }}
+            {{- fail "alerting.enabled is true or false" }}
+            {{- end }}
+            {{- if .enabled }}
+            - --alerting
+            {{- end }}
+            {{- with .allowedHosts }}
+            - {{ printf "--alerting-allowed-hosts=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- with .allowedCIDRs }}
+            - {{ printf "--alerting-allowed-cidrs=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- with .proxy }}
+            - {{ printf "--alerting-proxy=%s" . | quote }}
+            {{- end }}
+            {{- with .consoleURL }}
+            - {{ printf "--alerting-console-url=%s" . | quote }}
+            {{- end }}
+            {{- if .caConfigMap }}
+            - --alerting-ca-file=/etc/mxwaf/alerting-ca/ca.crt
+            {{- end }}
+            {{- end }}
+            {{- if .Values.challenge.enabled }}
+            - --challenge-service={{ printf "%s-challenge.%s.svc:8080" .Release.Name .Release.Namespace }}
+            {{- if .Values.challenge.tls.enabled }}
+            - --challenge-tls
+            {{- end }}
+            {{- if and (kindIs "map" .Values.challenge.rotation) .Values.challenge.rotation.enabled }}
+            - --challenge-key-secret={{ printf "%s/%s-challenge-keys" .Release.Namespace .Release.Name }}
+            - --challenge-key-rotation={{ .Values.challenge.rotation.every }}
+            {{- end }}
+            {{- with .Values.challenge.gateways }}
+            # These Gateways' proxies mount the key Secret, and their WAF
+            # module is given the file once the keys are there.
+            {{- range . }}
+            - {{ printf "--gateway-challenge-keys-for=%s" . | quote }}
+            {{- end }}
+            - --gateway-challenge-keys-secret={{ printf "%s/%s" $.Release.Namespace ($.Values.challenge.keySecret | default (printf "%s-challenge-keys" $.Release.Name)) }}
+            {{- end }}
+            {{- end }}
+            {{- if $api.enabled }}
+            - --api-bind-address=:{{ $api.port }}
+            - --api-cert=/etc/mxwaf/api/tls.crt
+            - --api-key=/etc/mxwaf/api/tls.key
+            {{- with $api.trustedProxies }}
+            - {{ printf "--api-trusted-proxies=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- if $api.ui.enabled }}
+            - --ui-dir=/usr/share/mxwaf/ui
+            - --ui-account-dsn-file=/etc/mxwaf/ui-db/ui-dsn
+            - --ui-admin-password-file=/etc/mxwaf/ui-admin/password
+            - --ui-state-configmap={{ include "mxwaf.cp" . }}-ui-state
+            - --audit-retention={{ $api.ui.auditRetention | default "4320h" }}
+            - --audit-max-rows={{ int64 ($api.ui.auditMaxRows | default 1000000) }}
+            - --audit-max-refused-rows={{ int64 ($api.ui.auditMaxRefusedRows | default 100000) }}
+            - --audit-max-signin-rows={{ int64 ($api.ui.auditMaxSignInRows | default 100000) }}
+            {{- end }}
+            {{- if .Values.eventStore.enabled }}
+            - --event-store-dsn-file=/etc/mxwaf/eventstore/reader-dsn
+            {{- end }}
+            {{- end }}
+            {{- range .Values.controlplane.rules }}
+            - {{ printf "--rules=%s" . | quote }}
+            {{- end }}
+            - --namespace-waf-quota-bytes={{ int .Values.controlplane.namespaceWAFQuotaBytes }}
+            {{- with .Values.controlplane.events }}
+            {{- if or .stdout .sidecar }}
+            {{- if not (has .detail (list "ids" "full")) }}
+            {{- fail "controlplane.events.detail is ids or full" }}
+            {{- end }}
+            {{- if .sidecar }}
+            - --event-log=unix:{{ include "mxwaf.eventsSocket" $ }}
+            {{- else }}
+            - --event-log=stdout
+            {{- end }}
+            - --event-detail={{ .detail }}
+            {{- if .clean }}
+            - --event-clean
+            {{- end }}
+            {{- else }}
+            - --event-log=
+            {{- end }}
+            {{- end }}
+            {{- with .Values.controlplane.ruleInventory }}
+            - {{ printf "--rule-inventory=%s" . | quote }}
+            {{- end }}
+            {{- if .Values.controlplane.traffic.enabled }}
+            - --traffic-stats
+            - --traffic-key-secret={{ printf "%s/%s-traffic-key" .Release.Namespace (include "mxwaf.cp" .) }}
+            - --traffic-routes-max={{ int .Values.controlplane.traffic.routesMax }}
+            - --traffic-part-bytes={{ int .Values.controlplane.traffic.partBytes }}
+            {{- end }}
+          env:
+            # Tells a second control plane in the cluster which one this is.
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+          ports:
+            - { name: xds, containerPort: {{ .Values.xds.port }} }
+            - { name: probes, containerPort: 8081 }
+            {{- if $metrics.enabled }}
+            - { name: metrics, containerPort: {{ $metrics.port }} }
+            {{- end }}
+            {{- if $api.enabled }}
+            - { name: api, containerPort: {{ $api.port }} }
+            {{- end }}
+          readinessProbe:
+            httpGet: { path: /readyz, port: probes }
+          livenessProbe:
+            httpGet: { path: /healthz, port: probes }
+          resources: {{- toYaml .Values.controlplane.resources | nindent 12 }}
+          securityContext: {{- include "mxwaf.restricted" . | nindent 12 }}
+          volumeMounts:
+            - { name: xds, mountPath: /etc/mxwaf/xds, readOnly: true }
+            - { name: gateway-defaults, mountPath: /etc/mxwaf/gateway-defaults, readOnly: true }
+            - { name: preflight, mountPath: /run/mxwaf-preflight }
+            {{- with .Values.alerting.caConfigMap }}
+            - { name: alerting-ca, mountPath: /etc/mxwaf/alerting-ca, readOnly: true }
+            {{- end }}
+            {{- if $api.enabled }}
+            - { name: api-tls, mountPath: /etc/mxwaf/api, readOnly: true }
+            {{- if .Values.eventStore.enabled }}
+            - { name: eventstore-dsn, mountPath: /etc/mxwaf/eventstore, readOnly: true }
+            - { name: eventstore-db-ca, mountPath: /etc/mxwaf/eventstore-db, readOnly: true }
+            {{- end }}
+            {{- if $api.ui.enabled }}
+            - { name: ui-db, mountPath: /etc/mxwaf/ui-db, readOnly: true }
+            - { name: ui-admin, mountPath: /etc/mxwaf/ui-admin, readOnly: true }
+            {{- end }}
+            {{- end }}
+            {{- with .Values.controlplane.extraVolumeMounts }}{{ toYaml . | nindent 12 }}{{ end }}
+      volumes:
+        # Definitions in the check, one at a time per tool: the module's limit
+        # for two of them.
+        - name: preflight
+          emptyDir: { medium: Memory, sizeLimit: 8Mi }
+        - name: xds
+          secret: { secretName: {{ include "mxwaf.serverSecret" . | quote }} }
+        - name: gateway-defaults
+          configMap: { name: {{ include "mxwaf.cp" . }}-gateway-defaults }
+        {{- with .Values.alerting.caConfigMap }}
+        # Alert destinations' private CA, key ca.crt.
+        - name: alerting-ca
+          configMap: { name: {{ . | quote }}, items: [{ key: ca.crt, path: ca.crt }] }
+        {{- end }}
+        {{- if $api.enabled }}
+        - name: api-tls
+          secret: { secretName: {{ $api.certSecret | quote }} }
+        {{- if .Values.eventStore.enabled }}
+        # The read-only connection string alone, not the store's.
+        - name: eventstore-dsn
+          secret:
+            secretName: {{ include "mxwaf.eventStoreDbSecret" . | quote }}
+            defaultMode: 288
+            items: [{ key: reader-dsn, path: reader-dsn }]
+        {{- include "mxwaf.eventStoreDbCa" . | nindent 8 }}
+        {{- end }}
+        {{- if $api.ui.enabled }}
+        # The account role's connection string: it cannot read events.
+        - name: ui-db
+          secret:
+            secretName: {{ include "mxwaf.eventStoreDbSecret" . | quote }}
+            defaultMode: 288
+            items: [{ key: ui-dsn, path: ui-dsn }]
+        - name: ui-admin
+          secret:
+            secretName: {{ $api.ui.adminSecret | default (printf "%s-ui-admin" (include "mxwaf.cp" .)) | quote }}
+            defaultMode: 288
+            items: [{ key: password, path: password }]
+        {{- end }}
+        {{- end }}
+        {{- with .Values.controlplane.extraVolumes }}{{ toYaml . | nindent 8 }}{{ end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mxwaf.cp" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "mxwaf.cpSelector" . | nindent 4 }}
+  {{- if $api.enabled }}
+  sessionAffinity: ClientIP
+  {{- end }}
+  ports:
+    - { name: xds, port: {{ .Values.xds.port }}, targetPort: xds }
+    {{- if $metrics.enabled }}
+    - { name: metrics, port: {{ $metrics.port }}, targetPort: metrics }
+    {{- end }}
+    {{- if $api.enabled }}
+    - { name: api, port: {{ $api.port }}, targetPort: api }
+    {{- end }}
+{{- if .Values.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "mxwaf.cp" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "mxwaf.cpSelector" . | nindent 6 }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+---
+# The xDS port serves every Gateway's configuration to whoever holds a
+# valid client certificate; the network keeps everyone else off it too.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mxwaf.cp" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "mxwaf.cpSelector" . | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        # Gateway pods, which the control plane makes in this namespace
+        # with these labels, and nothing else; kubelet probes are not
+        # subject to NetworkPolicy.
+        - podSelector:
+            matchLabels: {{- include "mxwaf.gwSelector" . | nindent 14 }}
+      ports:
+        - { port: xds }
+    {{- if $metrics.enabled }}
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ $metrics.scraperNamespace | quote }} }
+      ports:
+        - { port: metrics }
+    {{- end }}
+    {{- if $api.enabled }}
+    - from:
+        {{- if $api.clientNamespaces }}
+        {{- range $api.clientNamespaces }}
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ . | quote }} }
+        {{- end }}
+        {{- else }}
+        - namespaceSelector: {}
+        {{- end }}
+      ports:
+        - { port: api }
+    {{- end }}
+{{- end }}
+{{- end }}

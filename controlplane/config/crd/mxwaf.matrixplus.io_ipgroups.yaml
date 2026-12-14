@@ -1,0 +1,80 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: ipgroups.mxwaf.matrixplus.io
+spec:
+  group: mxwaf.matrixplus.io
+  names:
+    categories:
+    - mxwaf
+    kind: IPGroup
+    listKind: IPGroupList
+    plural: ipgroups
+    singular: ipgroup
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.description
+      name: Description
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          IPGroup is a list of client addresses for access policies to allow or deny
+          by name. A policy may refer to the groups of its own namespace and to the
+          global groups, which live in the control plane's namespace; groups of any
+          other namespace are out of its reach.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              IPGroupSpec is a named list of client addresses that access policies refer
+              to by name, so that one list kept in one place serves many policies.
+
+              Entries are written as in an access policy: an IPv4 or IPv6 address or a
+              CIDR prefix without host bits. The control plane checks them; a policy
+              that refers to a group with a bad entry, or to a group that does not
+              exist, closes the routes it targets rather than being skipped.
+            properties:
+              description:
+                description: Description says what the addresses are, for whoever
+                  reads the group.
+                maxLength: 256
+                type: string
+              entries:
+                description: |-
+                  Entries are the group's addresses. An empty group is accepted: as an
+                  allow group it lets nobody through, as a deny group it refuses no one.
+                items:
+                  maxLength: 64
+                  type: string
+                maxItems: 1024
+                type: array
+                x-kubernetes-list-type: set
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}

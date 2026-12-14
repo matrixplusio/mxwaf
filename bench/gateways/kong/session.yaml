@@ -1,0 +1,13 @@
+# R4: cookie affinity (KongUpstreamPolicy consistent-hashing on a cookie,
+# configuration.konghq.com/v1beta1 as in the operator's CRDs). It attaches by
+# the Service annotation konghq.com/upstream-policy, which gateway.sh sets and
+# removes. Not run yet.
+apiVersion: configuration.konghq.com/v1beta1
+kind: KongUpstreamPolicy
+metadata:
+  name: release-session
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  algorithm: consistent-hashing
+  hashOn: { cookie: bench-session, cookiePath: / }

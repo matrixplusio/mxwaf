@@ -1,0 +1,20 @@
+# Image digests (the manifest list / index, all architectures), read with
+# `docker buildx imagetools inspect` on 2026-11-04. The runner checks each
+# tag still points at its digest before a run and stops if one has moved.
+# Images referenced by full reference in this directory carry the digest
+# too; the others (set by charts from a tag) are covered by this check.
+# The third column names the gateways (as given to run.sh -g) that pull the
+# image, or "all"; a run checks the images of its own gateways and the shared
+# ones. A line without it is checked on every run.
+# reference                                         digest                                                                   used by
+docker.io/istio/pilot:1.31.3                        sha256:6ad1e816c4d4767ba3f30a6286a96d121851ddb23d33e20736758acb5f3f4ea9  istio
+docker.io/istio/proxyv2:1.31.3                      sha256:eb74eacea98d3fb1e239ea84016085155478586a554158676b9b67d960151084  istio
+docker.io/envoyproxy/gateway:v1.9.3                 sha256:192fc9bdadb6d2462e8cf7bd702ce3dd9648f3310c6038787448a1f509b7cd9f  envoy-gateway
+docker.io/envoyproxy/envoy:distroless-v1.39.6       sha256:1cac8b3a2f72d5a0918f54d7b49e68aae0b0ba325c2d50c8a9a3fff7a4d1f994  envoy-gateway
+docker.io/apache/apisix:3.19.0-ubuntu               sha256:bb4958b943949b3543353481eff1333e10b3323c6095dd0af4406de2b8cf738e  apisix
+docker.io/apache/apisix-ingress-controller:2.2.0    sha256:5c5efa4c7f2aa60e21d20fefc0388ad52faaefb71b840ee1e11ece303cd8ed86  apisix
+docker.io/kong/kong-operator:2.3.4                  sha256:8df3fcbf33ae6aed4524df44e6e8018b5d8a32099eac1b45efc7a58a81796cc3  kong
+# kong:3.9.4 re-read 2026-11-14 after an Official Images base rebuild (VERSIONS.md).
+docker.io/library/kong:3.9.4                        sha256:ad6cc0c8cca5b66b3cdab3bde7bc7ca973d4d820dd2c6651a7e3042f5428a76a  kong
+docker.io/fortio/fortio:1.76.0                      sha256:3dd31ddeb4f962a1dae8cc2a0bce62c408ac830c8435bbea51b1e0fd4c8f7181  all
+ghcr.io/corazawaf/coraza-proxy-wasm:0.6.0           sha256:d66f944831428ea27039207fa4019bea55f9ea0a876d7b0dc8cc7c9e385fa4b1  istio,apisix

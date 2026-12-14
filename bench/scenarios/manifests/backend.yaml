@@ -1,0 +1,67 @@
+# The upstream every gateway forwards to. One replica, a fixed CPU and memory
+# allowance (requests = limits, Guaranteed QoS) so that it is the same for
+# every gateway and never the bottleneck it would be with a smaller share.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: bench-demo
+  labels: { app: backend, mxwaf-bench: "true" }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: backend } }
+  template:
+    metadata:
+      labels: { app: backend, mxwaf-bench: "true" }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: backend
+        image: ${BENCH_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/backend", "-size", "128"]
+        ports:
+        - { name: http, containerPort: 8080 }
+        - { name: grpc, containerPort: 9090 }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 2
+        resources:
+          requests: { cpu: "${BACKEND_CPU}", memory: "${BACKEND_MEMORY}" }
+          limits: { cpu: "${BACKEND_CPU}", memory: "${BACKEND_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: bench-demo
+spec:
+  selector: { app: backend }
+  ports:
+  - { name: http, port: 8080, targetPort: 8080, appProtocol: http }
+---
+# The same port declared as cleartext HTTP/2, for the HTTP/2 scenario.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-h2c
+  namespace: bench-demo
+spec:
+  selector: { app: backend }
+  ports:
+  - { name: h2c, port: 8080, targetPort: 8080, appProtocol: kubernetes.io/h2c }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-grpc
+  namespace: bench-demo
+spec:
+  selector: { app: backend }
+  ports:
+  - { name: grpc, port: 9090, targetPort: 9090, appProtocol: kubernetes.io/h2c }

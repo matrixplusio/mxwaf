@@ -1,0 +1,12 @@
+# Chart digests: sha256 of the .tgz `helm pull` fetched from the chart's
+# official repository (2026-11-04, the versions of VERSIONS.md). The runner
+# checks every pull against this file; a chart that changes fails the run.
+# "-" would mean not pinned yet: the runner then prints what it pulled.
+# name                     version  sha256
+istio-base                 1.31.3   3c961f652760a521278bd2bb9e0d2b03c67b3b760e3198b5e65e871c02f15e98
+istio-istiod               1.31.3   7555a8c699f6c3581d6b1e696d0ba01c65c0ae25d1b0e793e1c65e8071bcc8c9
+eg-crds                    v1.9.3   aca98b7c7a77a65f50464c0bf4b25caf22391d7988a33b5e9d8e1cc7a78630ba
+eg                         v1.9.3   1a152513adbcdb0527d7bbe3ea9b090abeb87e4ec9f34b2c18ac8c37f3177541
+apisix                     2.18.2   791823614d046246750c5c29ffa8dea8435cd14be3bc8aa462755c69c984a3cd
+apisix-ingress-controller  1.4.1    5a8dfb49b4f6177cb49712c44833bdf748618b427254da590ac143811411fbf7
+kong-operator              1.4.3    615bc498cbae5520e3eb7a460702ad240de1f01402d22a5183497dd7324ad9ea

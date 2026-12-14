@@ -1,0 +1,15 @@
+# R4: cookie affinity on release-both (DestinationRule consistentHash.httpCookie),
+# which Istio's gateway proxies apply to the Service.
+# Source: https://istio.io/latest/docs/reference/config/networking/destination-rule/
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: release-session
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  host: release-both.bench-demo.svc.cluster.local
+  trafficPolicy:
+    loadBalancer:
+      consistentHash:
+        httpCookie: { name: bench-session, ttl: 3600s }

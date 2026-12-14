@@ -1,0 +1,13 @@
+# envoyproxy/gateway-helm v1.9.3.
+crds:
+  # Off: would install Gateway API v1.6.1 experimental CRDs (see gateway.sh).
+  enabled: false
+topologyInjector:
+  # Off: a cluster-wide mutating webhook the benchmark does not need.
+  enabled: false
+deployment:
+  replicas: 1
+  envoyGateway:
+    resources:
+      requests: { cpu: 500m, memory: 512Mi }
+      limits: { cpu: "1", memory: 1Gi }

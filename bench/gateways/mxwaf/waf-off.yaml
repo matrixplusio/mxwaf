@@ -1,0 +1,11 @@
+# WAF off for the whole Gateway: the module skips its routes (no engine
+# policy), which is what "forwarding only" means here.
+apiVersion: mxwaf.matrixplus.io/v1alpha1
+kind: WAFPolicy
+metadata:
+  name: bench
+  namespace: ${GW_NS}
+  labels: { mxwaf-bench: "true" }
+spec:
+  targetRef: { group: gateway.networking.k8s.io, kind: Gateway, name: ${GW_NAME} }
+  mode: "Off"

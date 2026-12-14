@@ -1,0 +1,20 @@
+ModSecurity
+===========
+
+crates/engine/src/unicode_map.rs is generated from the file unicode.mapping of
+ModSecurity v3.0.17 (commit 1925753989ccce977cdaae417b55c9726c7cf02c),
+https://github.com/owasp-modsecurity/ModSecurity, by scripts/gen-unicode-map.py.
+It holds that file's table for code page 20127 (US-ASCII), unchanged in content
+and rewritten as a Rust array.
+
+crates/engine/src/unicode_map.rs 由 scripts/gen-unicode-map.py 从 ModSecurity
+v3.0.17 的 unicode.mapping 文件生成，内容是其中 20127（US-ASCII）代码页的映射表，
+条目未改动，只改写成 Rust 数组。
+
+ModSecurity is Copyright (c) 2015 - 2021 Trustwave Holdings, Inc.
+(http://www.trustwave.com/) and is licensed under the Apache License,
+Version 2.0. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+No other part of ModSecurity is included in this repository.

@@ -1,0 +1,42 @@
+{{- $o := .Values.gateway.openapi }}
+{{- if $o.configMaps }}
+{{- range $o.configMaps }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" .) }}
+{{- fail (printf "gateway.openapi.configMaps: %q is not a ConfigMap name" .) }}
+{{- end }}
+{{- end }}
+{{- if ne (len $o.configMaps) (len ($o.configMaps | uniq)) }}
+{{- fail "gateway.openapi.configMaps lists a ConfigMap twice" }}
+{{- end }}
+{{- if gt (len $o.configMaps) 64 }}
+{{- fail "gateway.openapi.configMaps lists more than 64 ConfigMaps" }}
+{{- end }}
+---
+{{- /* What the control plane may read, by name: the definitions listed, which
+it mounts into the proxies of the Gateways each one's annotation names.
+Reading any other ConfigMap would expose whatever other configuration it
+holds. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ printf "%s-openapi-reader" .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+    resourceNames: {{- range $o.configMaps | sortAlpha }}
+      - {{ . | quote }}
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ printf "%s-openapi-reader" .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ printf "%s-openapi-reader" .Release.Name }} }
+subjects:
+  - { kind: ServiceAccount, name: {{ include "mxwaf.cp" . }}, namespace: {{ .Release.Namespace }} }
+{{- end }}

@@ -1,0 +1,37 @@
+{{- $kafka := .Values.gateway.events.kafka -}}
+{{- if and $kafka.enabled $kafka.acceptUnseenDrops (not .Values.gateway.metrics.enabled) }}
+WARNING: gateway.events.kafka.acceptUnseenDrops is set and gateway.metrics is
+off. Events the WAF module cannot hand to the sidecar are counted only in the
+proxy's statistics, so this loss cannot be seen.
+{{- end }}
+{{- if and .Values.controlplane.enabled (not .Values.controlplane.events.stdout) (not .Values.controlplane.events.sidecar) }}
+WARNING: no decision events are written: what passes without being judged leaves
+counts only, with no route to look back at (docs/design/events.md).
+{{- end }}
+{{- if and .Values.controlplane.enabled (gt (int .Values.controlplane.replicas) 1) }}
+WARNING: controlplane.replicas is above 1. Each replica builds its own
+configuration: a proxy reconnecting to one that is behind goes back to older
+configuration, possibly a weaker WAF mode, until it catches up
+(docs/design/controlplane.md).
+{{- end }}
+{{- if and $kafka.enabled $kafka.plaintext }}
+WARNING: events go to Kafka in plaintext.
+{{- end }}
+{{- if and $kafka.enabled $kafka.maxDatagramQueue }}
+WARNING: gateway.events.kafka.maxDatagramQueue sets net.unix.max_dgram_qlen, an
+unsafe sysctl. Unless the kubelet allows it (--allowed-unsafe-sysctls), new
+gateway Pods fail with SysctlForbidden and a rolling update stops there.
+{{- end }}
+{{- $es := .Values.eventStore }}
+{{- if and $es.enabled (not $es.maxBytesPerSecond) (gt (trimSuffix "h" (toString $es.retention) | int) 168) }}
+WARNING: eventStore.retention is over 7 days and maxBytesPerSecond is 0, so the
+rate is maxBytes divided by the retention: keeping events longer lets fewer in.
+Raise maxBytes with the storage, or set maxBytesPerSecond.
+{{- end }}
+{{- $gm := .Values.gateway.metrics }}
+{{- $ev := .Values.gateway.events }}
+{{- if and .Values.networkPolicy.enabled (or $gm.enabled $ev.kafka.enabled $ev.store.enabled) }}
+NOTE: the proxies' metrics (statistics and the events sidecar's) are let in
+only from the namespace {{ $gm.scraperNamespace | default "(none: gateway.metrics.scraperNamespace is empty)" }}. Where the network plugin enforces
+NetworkPolicy, a Prometheus elsewhere cannot scrape them, and nothing reports it.
+{{- end }}

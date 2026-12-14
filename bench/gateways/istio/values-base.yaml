@@ -1,0 +1,5 @@
+# istio/base 1.31.3. Defaults otherwise: the CRDs it renders are Istio's own
+# (networking.istio.io, security.istio.io, telemetry.istio.io,
+# extensions.istio.io, ...); the runner refuses the render if any is Gateway
+# API's. defaultRevision empty: no default-revision webhook beyond istiod's.
+defaultRevision: ""

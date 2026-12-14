@@ -1,0 +1,73 @@
+# 发布流水线里一种架构的构建（release.yml 调用，不单独触发）。推的是带架构后缀的
+# 标签，把摘要交回给调用方，之后都按摘要操作。
+# One architecture's build in the release (called by release.yml, never
+# triggered on its own). It pushes under build-<version>-<arch>, a name no
+# version can take, and hands the digests back, which the rest works on.
+name: release-build
+
+on:
+  workflow_call:
+    inputs:
+      version: { type: string, required: true }
+      arch: { type: string, required: true }
+      runner: { type: string, required: true }
+    outputs:
+      gateway:
+        value: ${{ jobs.build.outputs.gateway }}
+      controlplane:
+        value: ${{ jobs.build.outputs.controlplane }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # Callable from this repository's release only: elsewhere it would build
+    # someone else's code (with their token, which cannot write here unless
+    # the packages grant it; they must not).
+    if: github.repository == 'matrixplusio/mxwaf'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io/matrixplusio
+      VERSION: ${{ inputs.version }}
+      ARCH: ${{ inputs.arch }}
+    outputs:
+      gateway: ${{ steps.push.outputs.gateway }}
+      controlplane: ${{ steps.push.outputs.controlplane }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: ./scripts/fetch-crs.sh
+      # A BuildKit builder of its own: with the default docker driver the
+      # recorded digest may be the image configuration's, not the pushed
+      # manifest's that everything after relies on.
+      - run: docker buildx create --use --name release --driver docker-container
+      - name: login
+        env: { TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      # Provenance and SBOMs are left to cosign and syft, so that each pushed
+      # tag is one plain image; its digest is read from the build's own
+      # metadata, not from the registry afterwards.
+      - id: push
+        run: |
+          set -euo pipefail
+          docker buildx build --push --provenance=false --sbom=false --metadata-file gateway.json \
+            -f deploy/Dockerfile --build-arg VERSION="$VERSION" --build-context crs=third_party/coreruleset \
+            -t "$REGISTRY/mxwaf-gateway:build-$VERSION-$ARCH" .
+          docker buildx build --push --provenance=false --sbom=false --metadata-file controlplane.json \
+            --build-context repo=. --build-arg VERSION="$VERSION" -t "$REGISTRY/mxwaf-controlplane:build-$VERSION-$ARCH" controlplane
+          for name in gateway controlplane; do
+            d="$(jq -r '."containerimage.digest"' "$name.json")"
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $name: '$d'" >&2; exit 1; }
+            echo "$name=$d" >> "$GITHUB_OUTPUT"
+          done
+      - if: always()
+        run: docker logout ghcr.io

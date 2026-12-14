@@ -1,0 +1,93 @@
+/*
+ * Isometric basics (iso-core.tsx): face colours are per-theme tokens scoped to
+ * .iso-art / .iso-scene; tone classes pick a top / left / right triple. Loaded
+ * on every page with the empty and loading spots, so only shared rules go here.
+ */
+.iso-art, .iso-scene {
+  --iso-g-t: #f4f7fb; --iso-g-l: #e2e7ef; --iso-g-r: #d3dae5; --iso-seam: rgb(22 93 255 / 0.08);
+  --iso-n-t: #ffffff; --iso-n-l: #e6ebf2; --iso-n-r: #cfd7e3;
+  --iso-s-t: #f8faff; --iso-s-l: #e3e9f3; --iso-s-r: #ccd5e3; --iso-slot: #c5cfdd;
+  --iso-gate-t: #8db0ff; --iso-gate-l: #3f74ff; --iso-gate-r: #2050d8;
+  --iso-bad-t: #ffa39c; --iso-bad-l: #ef5148; --iso-bad-r: #c4302a;
+  --iso-ok-t: #86e6a8; --iso-ok-l: #22b35d; --iso-ok-r: #138645;
+  --iso-warn-t: #ffd27a; --iso-warn-l: #f0a020; --iso-warn-r: #c27c0e;
+  --iso-m-t: #e3e8f0; --iso-m-l: #c3cbd8; --iso-m-r: #a9b3c3;
+  --iso-edge: rgb(255 255 255 / 0.85);
+  --iso-shadow: rgb(30 44 80 / 0.2);
+  --iso-sheen: 0.6; --iso-shade: 0.12;
+  --iso-warm: #ff6a3d; --iso-calm: #22b35d; --iso-brand: #3f74ff;
+  --iso-tile-off: rgb(239 81 72 / 0.07); --iso-tile-on: rgb(63 116 255 / 0.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) :is(.iso-art, .iso-scene) {
+    --iso-g-t: #2c3038; --iso-g-l: #23262d; --iso-g-r: #1b1d22; --iso-seam: rgb(140 170 255 / 0.08);
+    --iso-n-t: #4a4f5a; --iso-n-l: #3a3e47; --iso-n-r: #2e3139;
+    --iso-s-t: #4d5360; --iso-s-l: #3d424c; --iso-s-r: #30343c; --iso-slot: #292c33;
+    --iso-gate-t: #7aa2ff; --iso-gate-l: #3468f0; --iso-gate-r: #2246b4;
+    --iso-bad-t: #ff9a93; --iso-bad-l: #e8524b; --iso-bad-r: #ad3631;
+    --iso-ok-t: #79e5a0; --iso-ok-l: #27b862; --iso-ok-r: #18854a;
+    --iso-warn-t: #ffcf73; --iso-warn-l: #e39a1c; --iso-warn-r: #a86d10;
+    --iso-m-t: #646a76; --iso-m-l: #50555f; --iso-m-r: #41454d;
+    --iso-edge: rgb(255 255 255 / 0.16);
+    --iso-shadow: rgb(0 0 0 / 0.55);
+    --iso-sheen: 0.14; --iso-shade: 0.28;
+    --iso-warm: #ff7a4a; --iso-calm: #27c346; --iso-brand: #4f86ff;
+    --iso-tile-off: rgb(247 105 101 / 0.07); --iso-tile-on: rgb(60 126 255 / 0.09);
+  }
+}
+:root[data-theme="dark"] :is(.iso-art, .iso-scene) {
+  --iso-g-t: #2c3038; --iso-g-l: #23262d; --iso-g-r: #1b1d22; --iso-seam: rgb(140 170 255 / 0.08);
+  --iso-n-t: #4a4f5a; --iso-n-l: #3a3e47; --iso-n-r: #2e3139;
+  --iso-s-t: #4d5360; --iso-s-l: #3d424c; --iso-s-r: #30343c; --iso-slot: #292c33;
+  --iso-gate-t: #7aa2ff; --iso-gate-l: #3468f0; --iso-gate-r: #2246b4;
+  --iso-bad-t: #ff9a93; --iso-bad-l: #e8524b; --iso-bad-r: #ad3631;
+  --iso-ok-t: #79e5a0; --iso-ok-l: #27b862; --iso-ok-r: #18854a;
+  --iso-warn-t: #ffcf73; --iso-warn-l: #e39a1c; --iso-warn-r: #a86d10;
+  --iso-m-t: #646a76; --iso-m-l: #50555f; --iso-m-r: #41454d;
+  --iso-edge: rgb(255 255 255 / 0.16);
+  --iso-shadow: rgb(0 0 0 / 0.55);
+  --iso-sheen: 0.14; --iso-shade: 0.28;
+  --iso-warm: #ff7a4a; --iso-calm: #27c346; --iso-brand: #4f86ff;
+  --iso-tile-off: rgb(247 105 101 / 0.07); --iso-tile-on: rgb(60 126 255 / 0.09);
+}
+
+.iso-scene { display: block; width: 100%; height: auto; overflow: visible; }
+
+/* Faces */
+.tone-ground { --t: var(--iso-g-t); --l: var(--iso-g-l); --r: var(--iso-g-r); }
+.tone-n { --t: var(--iso-n-t); --l: var(--iso-n-l); --r: var(--iso-n-r); }
+.tone-srv { --t: var(--iso-s-t); --l: var(--iso-s-l); --r: var(--iso-s-r); }
+.tone-gate { --t: var(--iso-gate-t); --l: var(--iso-gate-l); --r: var(--iso-gate-r); }
+.tone-bad { --t: var(--iso-bad-t); --l: var(--iso-bad-l); --r: var(--iso-bad-r); }
+.tone-ok { --t: var(--iso-ok-t); --l: var(--iso-ok-l); --r: var(--iso-ok-r); }
+.tone-m { --t: var(--iso-m-t); --l: var(--iso-m-l); --r: var(--iso-m-r); }
+.tone-warn { --t: var(--iso-warn-t); --l: var(--iso-warn-l); --r: var(--iso-warn-r); }
+.iso-box polygon { stroke-linejoin: round; }
+/* Same-colour strokes close the hairline seams antialiasing leaves between faces. */
+.iso-box .l { fill: var(--l); stroke: var(--l); stroke-width: 0.5; }
+.iso-box .r { fill: var(--r); stroke: var(--r); stroke-width: 0.5; }
+.iso-box .t { fill: var(--t); stroke: var(--iso-edge); stroke-width: 0.7; }
+.iso-st-none { stop-color: #fff; stop-opacity: 0; }
+.iso-st-sheen { stop-color: #fff; stop-opacity: var(--iso-sheen); }
+.iso-st-shade { stop-color: #000; stop-opacity: var(--iso-shade); }
+.iso-st-shadow { stop-color: var(--iso-shadow); }
+.iso-st-warm { stop-color: var(--iso-warm); stop-opacity: 0.7; }
+.iso-st-brand { stop-color: var(--iso-brand); stop-opacity: 0.32; }
+.iso-shadow { fill: var(--iso-shadow); }
+.iso-seam { fill: none; stroke: var(--iso-seam); stroke-width: 0.8; }
+
+.iso-badge circle, .iso-okay circle { stroke: #fff; stroke-width: 1.5; }
+.iso-badge.bt-bad circle { fill: var(--iso-warm); }
+.iso-badge.bt-ok circle, .iso-okay circle { fill: var(--iso-calm); }
+.iso-badge.bt-warn circle { fill: var(--iso-warn-l); }
+.iso-badge.bt-gate circle { fill: var(--iso-gate-l); }
+.iso-badge.bt-n circle { fill: var(--text-3); }
+.iso-badge .stem { stroke: var(--text-3); stroke-opacity: 0.5; stroke-width: 1; stroke-dasharray: 1.5 2; }
+.iso-badge .mark, .iso-okay .mark { fill: none; stroke: #fff; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.iso-bob { animation: iso-bob 2.4s ease-in-out infinite; }
+@keyframes iso-bob { 50% { transform: translateY(-2px); } }
+
+/* Reduced motion: no animation; parked packets show the moment that tells the story. */
+@media (prefers-reduced-motion: reduce) {
+  .iso-scene * { animation: none !important; }
+}

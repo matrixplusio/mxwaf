@@ -1,0 +1,35 @@
+/* Passes tab; tokens only. */
+.ps-h { display: inline-flex; gap: 8px; align-items: center; }
+.ps-sw { width: 8px; height: 8px; border-radius: 2px; background: var(--text-3); }
+.ps-sw.warn { background: var(--warn); }
+.ps-empty { font-size: var(--fs-13); margin: 0; }
+.ps-note { display: flex; gap: 6px; align-items: center; margin: 0; font-size: var(--fs-12); color: var(--text-3); }
+.ps-note svg.i { width: 13px; height: 13px; flex: none; }
+.ps-tt { font-size: var(--fs-14, 14px); font-weight: 600; margin-right: var(--sp-2); }
+
+/* Ranked reasons: rank, text, count and share on one line, the bar under them; the darker end is refused. */
+.ps-rank { display: grid; gap: 2px; --ps: var(--warn); }
+.ps-rank.mute { --ps: var(--text-3); }
+.ps-it { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto 40px; column-gap: 8px; row-gap: 5px; align-items: center; width: calc(100% + 16px); margin: 0 -8px; padding: 7px 8px; border: 0; border-radius: var(--r-m); background: none; color: inherit; font: inherit; font-size: var(--fs-13); text-align: left; cursor: pointer; transition: background-color var(--t-fast) var(--ease); }
+.ps-it:hover, .ps-it:focus-visible { background: var(--surface-2); }
+.ps-it.on { background: var(--brand-soft); box-shadow: inset 2px 0 0 var(--brand); }
+.ps-it .ix { width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; font-size: 11px; font-weight: 600; background: var(--mute-bg); color: var(--text-3); }
+.ps-it .ix.lead { background: color-mix(in srgb, var(--ps) 18%, transparent); color: var(--ps); }
+.ps-it .lab { display: grid; min-width: 0; }
+.ps-it .lab .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ps-it .lab small { color: var(--text-3); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ps-it .v { font-weight: 600; }
+.ps-it .pc { color: var(--text-3); text-align: right; font-size: var(--fs-12); }
+.ps-it .tr { grid-column: 2 / -1; height: 5px; border-radius: 3px; background: var(--mute-bg); overflow: hidden; }
+.ps-it .fl { display: flex; justify-content: flex-end; height: 100%; border-radius: 3px; background: var(--ps); transition: width var(--t-slow) var(--ease), filter var(--t-fast) var(--ease); }
+.ps-it:hover .fl { filter: brightness(1.12); }
+.ps-it.on .fl { background: var(--brand); }
+.ps-it .rf { display: block; height: 100%; background: var(--bad); }
+
+/* Reason cell: kind tag, then the sentence and the code. */
+.ps-reason { display: inline-flex; gap: 10px; align-items: center; min-width: 0; }
+.ps-tag { display: inline-flex; gap: 4px; align-items: center; height: 22px; padding: 0 8px; border-radius: 11px; font-size: 11px; font-weight: 600; white-space: nowrap; background: var(--mute-bg); color: var(--text-2); }
+.ps-tag svg.i { width: 12px; height: 12px; }
+.ps-tag.review { background: var(--warn-bg); color: var(--warn); }
+.ps-tag.refused { background: var(--bad-bg); color: var(--bad); }
+.ps-reason .atk-two > span { max-width: 340px; overflow: hidden; text-overflow: ellipsis; }

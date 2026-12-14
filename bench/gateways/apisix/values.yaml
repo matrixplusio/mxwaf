@@ -1,0 +1,55 @@
+# apache/apisix chart 2.18.2 (APISIX 3.19.0): the data plane only, in
+# standalone mode fed by apisix-ingress-controller (no etcd).
+# Sources: https://apisix.apache.org/docs/ingress-controller/install/
+#          https://github.com/apache/apisix-helm-chart/tree/master/charts/apisix
+# Resources and workers are set by the runner (--set), from config.env.
+replicaCount: 1
+image:
+  repository: apache/apisix
+  # The chart joins repository:tag, so the digest rides on the tag.
+  tag: 3.19.0-ubuntu@sha256:bb4958b943949b3543353481eff1333e10b3323c6095dd0af4406de2b8cf738e
+# The controller matches each route on the Gateway listener's port
+# (vars server_port in [80, 443]), and nginx sees the port it listens on, so
+# APISIX must listen on 80 and 443 themselves: on 9080/9443 behind the
+# Service every request answers "404 Route Not Found". The image runs as the
+# unprivileged user apisix; this namespaced safe sysctl lets it bind those
+# ports in its own Pod network only, without root or an added capability.
+podSecurityContext:
+  sysctls:
+  - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
+service:
+  type: ClusterIP
+  http:
+    enabled: true
+    servicePort: 80
+    containerPort: 80
+  tls:
+    servicePort: 443
+etcd:
+  enabled: false
+ingress-controller:
+  enabled: false
+apisix:
+  deployment:
+    role: traditional
+    role_traditional:
+      config_provider: yaml
+  ssl:
+    enabled: true
+    containerPort: 443
+  nginx:
+    enableCPUAffinity: true
+    logs:
+      # Access logs off for every gateway in the comparison.
+      enableAccessLog: false
+  admin:
+    enable_admin_ui: false
+    # The chart's default keys are well-known; the runner puts a key generated
+    # per run into this Secret (keys admin and viewer).
+    credentials:
+      secretName: apisix-admin-key
+    # The controller reaches the Admin API from its own Pod. Private ranges,
+    # not the chart's 0.0.0.0/0 for its bundled controller; the key is still
+    # required.
+    allow:
+      ipList: [127.0.0.1/24, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]

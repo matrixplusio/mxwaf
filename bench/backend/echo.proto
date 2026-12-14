@@ -1,0 +1,12 @@
+// The backend's gRPC echo, for load tools such as ghz:
+//   ghz --proto echo.proto --call mxwaf.bench.v1.Echo/Unary -d '"aGk="' ...
+// The server answers with the request's bytes.
+syntax = "proto3";
+
+package mxwaf.bench.v1;
+
+import "google/protobuf/wrappers.proto";
+
+service Echo {
+  rpc Unary(google.protobuf.BytesValue) returns (google.protobuf.BytesValue);
+}

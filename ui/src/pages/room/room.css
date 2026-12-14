@@ -1,0 +1,23 @@
+/* 等候室 page; tokens only. */
+.wr-scope { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border: 1px solid var(--border-strong); border-radius: var(--r-m); background: var(--surface); color: var(--text-2); font-size: var(--fs-13); cursor: help; }
+.wr-hero { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: var(--sp-6); align-items: center; padding: var(--sp-5) var(--sp-6); border-radius: var(--r-l); border: 1px solid var(--border); background: radial-gradient(120% 140% at 100% 0%, color-mix(in srgb, var(--brand) 10%, transparent), transparent 60%), var(--surface); }
+@media (max-width: 1000px) { .wr-hero { grid-template-columns: minmax(0, 1fr); padding: var(--sp-4); } .wr-art { display: none; } }
+.wr-text h2 { font-size: var(--fs-16); margin-bottom: var(--sp-2); }
+.wr-text > p { font-size: var(--fs-13); line-height: 1.7; }
+.wr-text ul { margin: var(--sp-3) 0; padding-left: 18px; color: var(--text-2); display: grid; gap: 4px; font-size: var(--fs-13); line-height: 1.6; }
+.wr-link { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-13); }
+.wr-art { margin: 0; padding: var(--sp-3); border-radius: var(--r-l); background: var(--surface-2); border: 1px solid var(--border); }
+.wr-two { display: grid; line-height: 1.35; }
+.wr-two small { color: var(--text-3); font-size: var(--fs-12); }
+.wr-on { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.wr-th { display: inline-flex; align-items: center; gap: 4px; cursor: help; }
+.wr-th svg.i { width: 12px; height: 12px; color: var(--text-3); }
+.wr-origin { font-size: var(--fs-12); }
+.wr-note { padding: var(--sp-3) var(--sp-5) 0; font-size: var(--fs-12); }
+.wr-mt { display: inline-flex; align-items: center; gap: 8px; }
+.wr-foot { display: flex; align-items: center; gap: var(--sp-2); }
+.wr-foot > a { margin-right: auto; }
+.wr-form { display: grid; gap: var(--sp-4); }
+.wr-f { display: grid; gap: 6px; font-size: var(--fs-13); font-weight: 500; }
+.wr-help { font-weight: 400; font-size: var(--fs-12); }
+.wr-list { margin: 0; padding-left: 18px; }

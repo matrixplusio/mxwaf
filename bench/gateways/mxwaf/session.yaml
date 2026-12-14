@@ -1,0 +1,14 @@
+# R4: cookie affinity on release-both (BackendPolicy consistentHash.cookie).
+# The client sends the cookie itself, as every gateway is given it the same way.
+apiVersion: mxwaf.matrixplus.io/v1alpha1
+kind: BackendPolicy
+metadata:
+  name: release-session
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  targetRefs: [{ group: "", kind: Service, name: release-both }]
+  loadBalancer:
+    type: ConsistentHash
+    consistentHash:
+      cookie: { name: bench-session, ttl: 1h }

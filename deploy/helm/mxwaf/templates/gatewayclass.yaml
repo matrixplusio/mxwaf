@@ -1,0 +1,101 @@
+{{- $p := .Values.gatewayClass.parameters }}
+{{- /* The chart's own ConfigMaps are not parameters: registering one would
+let a class's parametersRef make the control plane read it. */}}
+{{- $own := list (printf "%s-behavior-releases" (include "mxwaf.cp" .)) (printf "%s-ui-state" (include "mxwaf.cp" .)) (printf "%s-waiting-rooms" (include "mxwaf.cp" .)) (printf "%s-appearance" (include "mxwaf.cp" .)) (printf "%s-defaults" (include "mxwaf.cp" .)) (printf "%s-alerting" (include "mxwaf.cp" .)) (printf "%s-gateway-defaults" (include "mxwaf.cp" .)) (printf "%s-pg" (include "mxwaf.eventStoreName" .)) }}
+{{- $own = concat $own (.Values.gateway.openapi.configMaps | default list) }}
+{{- range .Values.gatewayClass.parameterConfigMaps }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" (toString .)) }}
+{{- fail (printf "gatewayClass.parameterConfigMaps: %q is not a ConfigMap name" (toString .)) }}
+{{- end }}
+{{- if has (toString .) $own }}
+{{- fail (printf "gatewayClass.parameterConfigMaps: %q is one of the chart's own ConfigMaps, not a parameter one" (toString .)) }}
+{{- end }}
+{{- end }}
+{{- if $p }}
+{{- range $k, $_ := $p }}
+{{- if not (has $k (list "serviceType" "loadBalancerIPAnnotation" "replicas" "http" "errorPages" "addresses" "externalBackends")) }}
+{{- fail (printf "gatewayClass.parameters.%s: only serviceType, loadBalancerIPAnnotation, replicas, http, errorPages, addresses and externalBackends" $k) }}
+{{- end }}
+{{- end }}
+{{- /* The control plane checks the values themselves (docs/design/
+gateway-api.md, section 12); the chart only keeps the shape. */}}
+{{- if hasKey $p "http" }}
+{{- range $k, $_ := $p.http }}
+{{- if not (has $k (list "extraMethods" "http10")) }}
+{{- fail (printf "gatewayClass.parameters.http.%s: only extraMethods and http10" $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $k, $_ := ($p.addresses | default dict) }}
+{{- if ne $k "cidrs" }}
+{{- fail (printf "gatewayClass.parameters.addresses.%s: only cidrs" $k) }}
+{{- end }}
+{{- end }}
+{{- range $k, $_ := ($p.externalBackends | default dict) }}
+{{- if not (has $k (list "hosts" "cidrs" "endpointCIDRs")) }}
+{{- fail (printf "gatewayClass.parameters.externalBackends.%s: only hosts, cidrs and endpointCIDRs" $k) }}
+{{- end }}
+{{- end }}
+{{- range $k, $v := ($p.errorPages | default dict) }}
+{{- if not (regexMatch "^(404|502|503|504)[.](html|txt|json)$" $k) }}
+{{- fail (printf "gatewayClass.parameters.errorPages.%s: keys are <404|502|503|504>.<html|txt|json>" $k) }}
+{{- end }}
+{{- if not (kindIs "string" $v) }}
+{{- fail (printf "gatewayClass.parameters.errorPages.%s: the page is a string" $k) }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey $p "serviceType") (not (has (toString $p.serviceType) (list "ClusterIP" "NodePort" "LoadBalancer"))) }}
+{{- fail "gatewayClass.parameters.serviceType is ClusterIP, NodePort or LoadBalancer" }}
+{{- end }}
+{{- if hasKey $p "replicas" }}
+{{- /* --set gives integers, values files float64: both, if whole; a string
+or 1.5 would otherwise be cut to a number silently. */}}
+{{- $r := $p.replicas }}
+{{- if not (and (or (kindIs "float64" $r) (kindIs "int64" $r) (kindIs "int" $r)) (eq (float64 (int $r)) (float64 $r)) (ge (int $r) 1) (le (int $r) 32)) }}
+{{- fail "gatewayClass.parameters.replicas is a whole number from 1 to 32" }}
+{{- end }}
+{{- end }}
+{{- $params := dict }}
+{{- $service := dict }}
+{{- if hasKey $p "serviceType" }}{{- $_ := set $service "type" (toString $p.serviceType) }}{{- end }}
+{{- if hasKey $p "loadBalancerIPAnnotation" }}{{- $_ := set $service "loadBalancerIPAnnotation" (toString $p.loadBalancerIPAnnotation) }}{{- end }}
+{{- if $service }}{{- $_ := set $params "service" $service }}{{- end }}
+{{- if hasKey $p "addresses" }}{{- $_ := set $params "addresses" $p.addresses }}{{- end }}
+{{- if hasKey $p "externalBackends" }}{{- $_ := set $params "externalBackends" $p.externalBackends }}{{- end }}
+{{- if hasKey $p "replicas" }}{{- $_ := set $params "replicas" (int $p.replicas) }}{{- end }}
+{{- if hasKey $p "http" }}{{- $_ := set $params "http" $p.http }}{{- end }}
+# What this class's Gateways' proxies take instead of the defaults
+# (docs/design/provisioning.md, "GatewayClass parameters").
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.classParametersName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+data:
+  parameters.json: {{ $params | toJson | quote }}
+  {{- range $k, $v := ($p.errorPages | default dict) }}
+  errorPage.{{ $k }}: {{ $v | quote }}
+  {{- end }}
+---
+{{- end }}
+{{- if .Values.gatewayClass.create }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: {{ .Values.gatewayClass.name }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    # Other releases' Gateways use it too; uninstalling this release must
+    # not take it away from them.
+    helm.sh/resource-policy: keep
+spec:
+  controllerName: mxwaf.matrixplus.io/gateway-controller
+  {{- if $p }}
+  parametersRef:
+    group: ""
+    kind: ConfigMap
+    name: {{ include "mxwaf.classParametersName" . }}
+    namespace: {{ .Release.Namespace }}
+  {{- end }}
+{{- end }}

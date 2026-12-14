@@ -1,0 +1,4094 @@
+openapi: 3.1.0
+info:
+  title: mxwaf management API
+  version: 0.1.0-draft
+  description: |
+    The management API of the mxwaf control plane, used by the web UI and by
+    scripts. Draft: the contract the UI and the control plane implement
+    against. See management-api.md for the reasoning.
+
+    Every request carries a Kubernetes bearer token. Writes are made with
+    that token, as the caller: the API server authorises them, and the
+    control plane holds no permission to write policies. Reads are
+    authenticated with TokenReview and authorised with SubjectAccessReview;
+    values of policies the caller may not read are masked. In file mode the
+    API is off by default; when on, it is loopback-only, authenticated by a
+    static token, and every write answers 405.
+
+    Order of checks: in file mode 421 for a Host other than localhost,
+    127.0.0.1 or [::1]; then 401 (in Kubernetes mode after a 429 limit per
+    source), 405 (and in file mode 404 for a namespace other than file),
+    403, then 400/413/415, then 422.
+  license:
+    name: AGPL-3.0
+servers:
+  - url: /api/v1
+security:
+  - kubernetesToken: []
+  - uiSession: []
+
+tags:
+  - name: info
+  - name: quota
+  - name: policies
+  - name: gateways
+  - name: routes
+  - name: rules
+  - name: session
+  - name: accounts
+  - name: settings
+    description: |
+      The installation's settings and audit log (section 9), of no namespace.
+      Read by global administrators (an account seeing every namespace, or a
+      token that may list WAF policies cluster-wide); changed by global
+      administrator accounts alone, through a session with its CSRF token.
+      Parameters are checked after authorisation and before any query.
+  - name: traffic
+    description: |
+      Traffic statistics (docs/design/traffic-stats.md). Built in the control plane, unverified on a real cluster; regions are resolved with an mmdb of the user's own, unknown without one (section 6).
+      Every endpoint takes exactly one view: namespaces, gateway or
+      platform. Merging across replicas, gateways, routes, namespaces and
+      hours is done on the server; clients never receive sketches.
+
+paths:
+  /session:
+    post:
+      tags: [session]
+      summary: Sign in with an account (docs/design/ui-accounts.md).
+      description: |
+        Needs no authentication. application/json only; an Origin or
+        Sec-Fetch-Site naming another site answers 403. Limited per source
+        address. Sets the session cookie and returns the CSRF token. Any
+        refusal (no account, wrong password, disabled, locked) is the same 401.
+        After 3 recent failures for the account or from the source, the
+        password is looked at only with a solved challenge: without one, or
+        with a wrong, stale or used one, the answer is 428 with a new
+        challenge; send the sign-in again with it and its nonce (ui-accounts
+        section 6a).
+      operationId: signIn
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, password]
+              properties:
+                name: { type: string }
+                password: { type: string, maxLength: 1024 }
+                challenge: { type: string, maxLength: 512, description: "The challenge of a 428, when one was asked." }
+                nonce: { type: string, maxLength: 64, description: "Its answer." }
+      responses:
+        "200":
+          description: Signed in.
+          headers:
+            Set-Cookie: { schema: { type: string }, description: "__Host-mxwaf_session; Secure; HttpOnly; SameSite=Strict; Path=/" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "415": { $ref: "#/components/responses/BadRequest" }
+        "428": { $ref: "#/components/responses/ChallengeRequired" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    get:
+      tags: [session]
+      summary: The session's account and CSRF token; 404 for a bearer request.
+      description: |
+        Without a live session (no cookie, or one that is not a session)
+        this answers 200 with {"account": null} and nothing else, not 401,
+        so that the sign-in page's question is not a failed request; an id
+        that is not a session counts against the source's limit and the
+        cookie is cleared. Every other path answers 401 without a session.
+      operationId: getSession
+      security: [{ uiSession: [] }, {}]
+      responses:
+        "200":
+          description: The session, or {"account":null} without one. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Session" }
+                  - type: object
+                    additionalProperties: false
+                    required: [account]
+                    properties:
+                      account: { type: "null" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      tags: [session]
+      summary: Sign out; needs the CSRF token.
+      operationId: signOut
+      security: [{ uiSession: [] }]
+      responses:
+        "204": { description: Signed out; the cookie is cleared. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /session/password:
+    put:
+      tags: [session]
+      summary: Change the account's password; ends all its sessions and opens a new one.
+      operationId: changePassword
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current, new]
+              properties:
+                current: { type: string }
+                new: { type: string, minLength: 12, maxLength: 1024, description: "Also passes the pattern rules of ui-accounts section 6b." }
+                challenge: { type: string, maxLength: 512, description: "The challenge of a 428, when one was asked." }
+                nonce: { type: string, maxLength: 64 }
+      responses:
+        "200":
+          description: Changed; a new session cookie is set.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "428": { $ref: "#/components/responses/ChallengeRequired" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /accounts:
+    get:
+      tags: [accounts]
+      summary: List accounts; administrators of all namespaces only.
+      operationId: listAccounts
+      security: [{ uiSession: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Account" } }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [accounts]
+      summary: Create an account; its password must be changed at its first sign-in.
+      operationId: createAccount
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, role, password]
+              properties:
+                name: { type: string, pattern: "^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$" }
+                role: { type: string, enum: [admin, viewer] }
+                allNamespaces: { type: boolean }
+                namespaces: { type: array, maxItems: 256, items: { $ref: "#/components/schemas/DNSLabel" } }
+                password: { type: string, minLength: 12, maxLength: 1024 }
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /accounts/{name}:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [accounts]
+      summary: Change role, namespaces or disabled; ends the account's sessions. 409 when no enabled administrator of all namespaces would be left.
+      operationId: updateAccount
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                role: { type: string, enum: [admin, viewer] }
+                allNamespaces: { type: boolean }
+                namespaces: { type: array, maxItems: 256, items: { $ref: "#/components/schemas/DNSLabel" } }
+                disabled: { type: boolean }
+      responses:
+        "200":
+          description: Changed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [accounts]
+      summary: Delete an account and its sessions; 409 for the last enabled administrator of all namespaces, and for the caller's own account.
+      operationId: deleteAccount
+      security: [{ uiSession: [] }]
+      responses:
+        "204": { description: Deleted. }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /accounts/{name}/password:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [accounts]
+      summary: Reset a password; it must be changed at the next sign-in, and the account's sessions end.
+      operationId: resetPassword
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: { type: string, minLength: 12, maxLength: 1024 }
+      responses:
+        "204": { description: Reset. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /info:
+    get:
+      tags: [info]
+      summary: What this control plane is and what the caller may do here.
+      operationId: getInfo
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Info" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/wafpolicies:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [policies]
+      summary: List the WAF policies of a namespace.
+      description: Authorised as `list wafpolicies.mxwaf.matrixplus.io` in the namespace.
+      operationId: listWAFPolicies
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WAFPolicyList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [policies]
+      summary: Create a WAF policy.
+      description: Authorised as `create wafpolicies.mxwaf.matrixplus.io` in the namespace.
+      operationId: createWAFPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WAFPolicyCreate" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WAFPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/wafpolicies/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [policies]
+      summary: Read a WAF policy, with its status.
+      operationId: getWAFPolicy
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WAFPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [policies]
+      summary: Replace a WAF policy's spec.
+      description: |
+        `metadata.resourceVersion` must be the one last read; a change made
+        in between answers 409, so that two editors cannot overwrite each
+        other unawares.
+      operationId: replaceWAFPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WAFPolicyReplace" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WAFPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      tags: [policies]
+      summary: Delete a WAF policy.
+      operationId: deleteWAFPolicy
+      parameters:
+        - name: resourceVersion
+          in: query
+          required: true
+          description: The version last read; a change made in between answers 409.
+          schema: { type: string, maxLength: 64 }
+        - name: uid
+          in: query
+          required: true
+          description: The uid last read; a re-created object of the same name answers 409.
+          schema: { type: string, maxLength: 64 }
+      responses:
+        "204": { description: Deleted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/ipgroups:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [policies]
+      summary: List the IP groups of a namespace, a page at a time, each summed up.
+      description: "Authorised as list ipgroups in the namespace. The control plane's namespace holds the global groups. Entries are counted and a few shown; GET a group for all of them."
+      operationId: listIPGroups
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IPGroupList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [policies]
+      summary: Create an IP group.
+      description: "In the control plane's namespace (a global group), an account must administer every namespace (403 otherwise); a token is held by Kubernetes RBAC. A namespace holding 64 groups answers 422."
+      operationId: createIPGroup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IPGroupCreate" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IPGroup" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/ipgroups/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [policies]
+      summary: Read an IP group.
+      operationId: getIPGroup
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IPGroup" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [policies]
+      summary: Replace an IP group's spec.
+      description: "Audited as relaxing when it adds addresses to a group some policy allows, or removes addresses from one some policy denies."
+      operationId: replaceIPGroup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IPGroupReplace" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IPGroup" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      tags: [policies]
+      summary: Delete an IP group no access policy refers to; one in use answers 409.
+      operationId: deleteIPGroup
+      parameters:
+        - name: resourceVersion
+          in: query
+          required: true
+          schema: { type: string, maxLength: 64 }
+        - name: uid
+          in: query
+          required: true
+          schema: { type: string, maxLength: 64 }
+      responses:
+        "204": { description: Deleted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /ipgroups/global:
+    get:
+      tags: [policies]
+      summary: The global IP groups, for any signed-in caller to refer to.
+      description: "Names, descriptions and entry counts. The addresses are not listed here, but they are not secret: a policy that names a group sees its addresses in its routes' views and status."
+      operationId: listGlobalIPGroups
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, namespace]
+                properties:
+                  namespace: { type: string, description: "The control plane's namespace; empty when it has none." }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, namespace, entries]
+                      properties:
+                        name: { type: string }
+                        namespace: { type: string }
+                        description: { type: string }
+                        entries: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/accesspolicies:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [policies]
+      summary: List the access policies of a namespace.
+      operationId: listAccessPolicies
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccessPolicyList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [policies]
+      summary: Create an access policy.
+      operationId: createAccessPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AccessPolicyCreate" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccessPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/accesspolicies/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [policies]
+      summary: Read an access policy, with its status.
+      operationId: getAccessPolicy
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccessPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [policies]
+      summary: Replace an access policy's spec.
+      operationId: replaceAccessPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AccessPolicyReplace" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccessPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      tags: [policies]
+      summary: Delete an access policy.
+      operationId: deleteAccessPolicy
+      parameters:
+        - name: resourceVersion
+          in: query
+          required: true
+          schema: { type: string, maxLength: 64 }
+        - name: uid
+          in: query
+          required: true
+          schema: { type: string, maxLength: 64 }
+      responses:
+        "204": { description: Deleted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/authpolicies:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [policies]
+      summary: "List the AuthPolicies of a namespace, sign-in or not. Served when the cluster serves AuthPolicy (/info authPolicies)."
+      operationId: listAuthPolicies
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthPolicyList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [policies]
+      summary: "Create an AuthPolicy with a sign-in (oidc). A spec with jwt or extAuth answers 422: those are written with kubectl. A route another AuthPolicy of the namespace targets answers 409 (of several, the oldest applies, so a new one could take over from it). Secret and ConfigMap names must be DNS-1123 subdomains. The client secret is never sent here: clientSecretRef names a Secret of the namespace, of type mxwaf.matrixplus.io/oidc-client, that the installer makes; the policy's status says whether it is usable."
+      operationId: createAuthPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AuthPolicyCreate" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/authpolicies/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [policies]
+      summary: Read an AuthPolicy, with its status.
+      operationId: getAuthPolicy
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [policies]
+      summary: "Replace an AuthPolicy's spec with a sign-in. A stored policy with jwt or extAuth answers 409 (they would be lost); the targetRef cannot change (409), and any change is audited as relaxing."
+      operationId: replaceAuthPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AuthPolicyReplace" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      tags: [policies]
+      summary: "Delete an AuthPolicy with a sign-in alone; audited as relaxing. A stored policy with jwt or extAuth answers 409, as does a resourceVersion or uid other than the stored one: what the API does not write it does not remove."
+      operationId: deleteAuthPolicy
+      parameters:
+        - name: resourceVersion
+          in: query
+          required: true
+          schema: { type: string, maxLength: 64 }
+        - name: uid
+          in: query
+          required: true
+          schema: { type: string, maxLength: 64 }
+      responses:
+        "204": { description: Deleted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /gateways:
+    get:
+      tags: [gateways]
+      summary: List the Gateways this control plane serves that the caller may read.
+      description: |
+        A caller who may `list gateways` cluster-wide sees them all;
+        otherwise only Gateways in namespaces where the caller may `get
+        gateways` are listed. The others are left out, not reported as forbidden, so the
+        list does not reveal which namespaces exist. A caller without
+        cluster-wide `list gateways` is checked per namespace, at most 100;
+        beyond that the answer is 503 rather than a list with gaps (which
+        tells that more than 100 namespaces have Gateways).
+      operationId: listGateways
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GatewayList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/gateways/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [gateways]
+      summary: A Gateway as served, with its listeners and diagnostics.
+      description: Authorised as `get gateways.gateway.networking.k8s.io`.
+      operationId: getGateway
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Gateway" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/gateways/{name}/rules:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [rules]
+      summary: The rule inventory of the rule set this Gateway runs.
+      description: |
+        The inventory produced by `mxwaf-rules inventory` for this Gateway's
+        rule set, unchanged. It is served only when its sources match the
+        Gateway's rule files exactly (paths, order, number and every
+        digest); otherwise 409 (an exception to 409's usual meaning), because
+        it would describe other rules than those the proxies run. Authorised
+        as `get gateways`.
+      operationId: getGatewayRules
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RuleInventory" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/gateways/{name}/behavior/releases:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [gateways]
+      summary: The Gateway's behaviour releases of the last 24 hours.
+      description: |
+        Authorised as `list wafpolicies.mxwaf.matrixplus.io` in the Gateway's
+        namespace. Oldest first. Kubernetes mode only.
+      operationId: listBehaviorReleases
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items: { type: array, maxItems: 1024, items: { $ref: "#/components/schemas/BehaviorRelease" } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ReleasesConflict" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/ReleasesUnavailable" }
+    post:
+      tags: [gateways]
+      summary: Lift the behaviour layer's bans and challenge demands of a network on this Gateway.
+      description: |
+        Authorised as `create wafpolicies.mxwaf.matrixplus.io` in the
+        Gateway's namespace (docs/design/behavior.md, section 12). The release
+        is dated by the control plane's clock when accepted; the caller gives
+        no time. Every gateway proxy of this Gateway lifts the bans and
+        demands of sources in the network that began before that time, and
+        the counts of those sources, when it loads the configuration that
+        carries it. Bans are kept by /24 and /48, so a narrower network lifts
+        the whole /24 or /48 holding it. The same network again within 24
+        hours updates its time. Every attempt past authorisation is audited.
+        Kubernetes mode only.
+      operationId: createBehaviorRelease
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [network]
+              properties:
+                network:
+                  type: string
+                  maxLength: 64
+                  description: "address/length with no bits set below the length, or one address (taken as /32 or /128); IPv4 written as IPv4; at widest IPv4 /16, IPv6 /32."
+                  example: 203.0.113.0/24
+      responses:
+        "201":
+          description: |
+            Accepted: stored, and sent with the Gateway's next configuration
+            (within about 10 seconds; a burst is sent together). Not yet in
+            effect; the module's release event (type=release) confirms it.
+            Each delivery is a listener update, which may cut open long
+            connections on the Gateway.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BehaviorRelease" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ReleasesConflict" }
+        "413":
+          description: The body is larger than 1 KiB.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/ReleasesUnavailable" }
+  /namespaces:
+    get:
+      tags: [events]
+      summary: The namespaces whose routes or WAF policies the caller may read.
+      operationId: listNamespaces
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NamespaceList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/events:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [events]
+      summary: A namespace's events, from gateways that really serve its routes; needs list httproutes there. `incomplete` in the answer says what it may lack.
+      operationId: listNamespaceEvents
+      parameters:
+        - { name: type, in: query, description: "blocked: decisions that blocked or flagged, no reason filter; uninspected: requests passed or stopped without a judgement; release: bans lifted (no request fields, no namespace, so only in a Gateway's events)", schema: { type: string, enum: [decision, blocked, uninspected, release] } }
+        - { name: reason, in: query, schema: { type: string, maxLength: 64 } }
+        - { name: route, in: query, schema: { type: string, maxLength: 253 } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/events/uninspected-summary:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [events]
+      summary: Requests let through or stopped without a judgement, by reason.
+      operationId: namespaceEventSummary
+      parameters:
+        - { name: reason, in: query, schema: { type: string, maxLength: 64 } }
+        - { name: route, in: query, schema: { type: string, maxLength: 253 } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReasonCountList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/events/counts:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [events]
+      summary: The namespace's events of a range counted by outcome, on the server.
+      description: |
+        The permission and scope of the namespace's events. At most 7 days
+        (a minute to spare), the last 24 hours by default; no type or reason. Counts toward the event
+        queries' concurrency caps.
+      operationId: namespaceEventCounts
+      parameters:
+        - { name: route, in: query, schema: { type: string, maxLength: 253 } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventCounts" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /events/counts:
+    get:
+      tags: [events]
+      summary: Every namespace's events of a range counted by outcome, for global administrators.
+      description: |
+        Authorised as a cluster-wide list of WAF policies, as the traffic
+        statistics' platform view. At most 7 days (a minute to spare); no route, type or reason.
+      operationId: platformEventCounts
+      parameters:
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventCounts" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/quota:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [quota]
+      summary: How one namespace stands against the processing quotas.
+      description: |
+        Authorised as `list wafpolicies` in the namespace (its tenant). One
+        entry per quota, held or not: the per-namespace quotas, `ipgroups`
+        where the cluster has IP groups (their own bound of 64), and
+        `gateways` (Gateways of this control plane's classes in the
+        namespace, against `--max-gateways-per-namespace`). `over` counts
+        those of the namespace a quota leaves out; their status says
+        `OverQuota`. `routes` counts HTTPRoutes, GRPCRoutes, TLSRoutes and
+        TCPRoutes together. Nothing of other namespaces is said, though a Gateway
+        past the total counts in `over` too. Takes no parameters; counts
+        toward the event queries' concurrency caps.
+      operationId: namespaceQuota
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QuotaView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /quota:
+    get:
+      tags: [quota]
+      summary: Every namespace's standing against the processing quotas, and the control plane's totals, for global administrators.
+      description: |
+        Authorised as a cluster-wide `list wafpolicies`, as the platform's
+        views. `namespaces` lists those holding anything of a quota, each as
+        `/namespaces/{namespace}/quota` gives it; `total` adds
+        `gateways_total` (against `--max-gateways`) and, where known,
+        `access_entries_total` (the access-list entries all gateways hold,
+        the total's limit, and in `over` the routes closed for their
+        gateways' budgets). Takes no
+        parameters; counts toward the event queries' concurrency caps.
+      operationId: platformQuota
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QuotaView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/gateways/{name}/routes:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [routes]
+      summary: The routes of every listed kind attached to this Gateway, in any namespace the caller may list them.
+      description: |
+        Authorised as `get gateways` on the Gateway. A route is attached when
+        its status has an entry of this control plane for the Gateway. Of
+        those, a kind the caller may `list` cluster-wide is given whole; a
+        web UI account gets the namespaces of its account; any other caller
+        is checked for `list` of the kind in the first 100 of the cluster's
+        namespaces by name, and `truncated` is true when there are more.
+        Which namespaces are checked never depends on the routes attached:
+        any tenant can point a route at a shared Gateway, and the checks must
+        not tell how many namespaces others have there. Routes the caller may
+        not list are left out without a trace: neither named nor counted.
+        Each item's gateways holds this Gateway's entry only. Sorted by kind,
+        namespace and name. Shares the caller's slots with the event queries
+        (429 when they are taken).
+      operationId: listGatewayRoutes
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/RouteSummaryList" }
+                  - type: object
+                    required: [truncated]
+                    properties:
+                      truncated: { type: boolean, description: Namespaces past the first 100 by name were not checked. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/{routeKind}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - name: routeKind
+        in: path
+        required: true
+        schema: { type: string, enum: [grpcroutes, tlsroutes, tcproutes] }
+    get:
+      tags: [routes]
+      summary: A namespace's GRPCRoutes, TLSRoutes or TCPRoutes, as summaries.
+      description: |
+        Read only; there only for the kinds /info lists in routeKinds (404
+        otherwise). Authorised as `list` of the kind in the namespace.
+      operationId: listKindRoutes
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteSummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/{readOnlyPolicy}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - name: readOnlyPolicy
+        in: path
+        required: true
+        schema: { type: string, enum: [backendpolicies, gatewaypolicies, backendtlspolicies] }
+    get:
+      tags: [policies]
+      summary: A namespace's BackendPolicies, GatewayPolicies or BackendTLSPolicies.
+      description: |
+        Read only, written with kubectl; there only for the resources /info
+        lists in readOnlyPolicies (404 otherwise). Authorised as `list` of the
+        resource in the namespace: group mxwaf.matrixplus.io, or
+        gateway.networking.k8s.io for backendtlspolicies. Paged like the
+        other policy lists.
+      operationId: listReadOnlyPolicies
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadOnlyPolicyList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/{readOnlyPolicy}/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - name: readOnlyPolicy
+        in: path
+        required: true
+        schema: { type: string, enum: [backendpolicies, gatewaypolicies, backendtlspolicies] }
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [policies]
+      summary: One BackendPolicy, GatewayPolicy or BackendTLSPolicy.
+      description: Authorised as `get` of the resource, before looking, so a caller without it learns nothing of whether it exists.
+      operationId: getReadOnlyPolicy
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadOnlyPolicy" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/gateways/{name}/events:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [events]
+      summary: All of a Gateway's events, also those naming no route; needs get on the subresource gateways/events.
+      operationId: listGatewayEvents
+      parameters:
+        - { name: type, in: query, description: "blocked: decisions that blocked or flagged, no reason filter; uninspected: requests passed or stopped without a judgement; release: bans lifted (no request fields, no namespace, so only in a Gateway's events)", schema: { type: string, enum: [decision, blocked, uninspected, release] } }
+        - { name: reason, in: query, schema: { type: string, maxLength: 64 } }
+        - { name: route, in: query, schema: { type: string, maxLength: 253 } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/gateways/{name}/events/uninspected-summary:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [events]
+      summary: As the namespace summary, for all of a Gateway's events.
+      operationId: gatewayEventSummary
+      parameters:
+        - { name: reason, in: query, schema: { type: string, maxLength: 64 } }
+        - { name: route, in: query, schema: { type: string, maxLength: 253 } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReasonCountList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/httproutes:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+    get:
+      tags: [routes]
+      summary: The HTTPRoutes of a namespace, as summaries; effective settings only per route.
+      description: Authorised as `list httproutes.gateway.networking.k8s.io` in the namespace.
+      operationId: listRoutes
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteSummaryList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [routes]
+      summary: Create an HTTPRoute, as the add-application wizard does.
+      description: |
+        Authorised as `create httproutes.gateway.networking.k8s.io` in the
+        namespace; written as the caller (a bearer token) or, for an account,
+        as the control plane. Only the wizard's subset (WizardRouteSpec) is
+        accepted: one Gateway, hostnames, path matches, Services of the
+        route's namespace. Filters, other namespaces' or external backends and
+        timeouts take kubectl. 409 when the hostnames overlap an HTTPRoute or
+        GRPCRoute on the same Gateway, when a backend Service is already
+        served by another route of any namespace (its AuthPolicy and route
+        policies would not follow), or when a WAF or access policy with
+        settings of its own already targets the name.
+        Accounts: 403 for a Gateway in a namespace they do not see, and for
+        kube-* namespaces. Audited as policy writes are; a change of Gateway,
+        listener, hostnames or matches is marked relaxes. Routes are never
+        deleted here.
+      operationId: createRoute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RouteCreate" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WrittenRoute" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /namespaces/{namespace}/httproutes/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [routes]
+      summary: One HTTPRoute as served, with what applies to each of its rules.
+      description: |
+        For every Gateway the route is attached to and every generated
+        rule: its state, why, the effective WAF and access settings, which
+        policy set each field, and every relaxation. Authorised as `get
+        httproutes` in the namespace. What policies of other namespaces (the
+        Gateway owner's) contribute is given in full only where the caller
+        may `get` that policy; otherwise as an outcome without content
+        (masked). Such policies are named by namespace only.
+      operationId: getRoute
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Route" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [routes]
+      summary: Replace an HTTPRoute the wizard can express.
+      description: |
+        Authorised as `patch httproutes` in the namespace. The stored route,
+        at the resourceVersion given, must itself fit WizardRouteSpec (the
+        API server's defaults allowed), or the answer is 409: a replace
+        writes the whole spec, and what the wizard cannot say would be lost.
+        A version this replica has not seen yet answers 409 too, and so does
+        a change of backend Services (kubectl moves those).
+      operationId: replaceRoute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RouteReplace" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WrittenRoute" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "405": { $ref: "#/components/responses/ReadOnly" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /traffic/summary:
+    get:
+      tags: [traffic]
+      summary: Totals for a view and a time range.
+      description: |
+        Counts are exact to the minute within the minute retention (hours
+        beyond it); unique visitors and addresses come from the hour rows
+        covering the range (sketchFrom, sketchTo) and are estimates.
+        Authorisation by view: see TrafficNamespaces, TrafficGateway and
+        TrafficPlatform.
+      operationId: trafficSummary
+      parameters:
+        - $ref: "#/components/parameters/TrafficNamespaces"
+        - $ref: "#/components/parameters/TrafficGateway"
+        - $ref: "#/components/parameters/TrafficPlatform"
+        - $ref: "#/components/parameters/TrafficRoutes"
+        - $ref: "#/components/parameters/TrafficFrom"
+        - $ref: "#/components/parameters/TrafficTo"
+        - $ref: "#/components/parameters/TrafficTz"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficSummary" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/TrafficForbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/TrafficUnavailable" }
+  /traffic/series:
+    get:
+      tags: [traffic]
+      summary: Time series of up to 8 metrics.
+      description: |
+        At most 1500 points. step=minute only within the minute retention
+        (otherwise hours are used and incomplete holds minute-retention).
+        visitors and addresses only with step=hour or day; asked with
+        step=minute, 400. Hour and day buckets align with UTC hours, so in
+        half-hour time zones they are off the local hour by 30 or 15 minutes.
+      operationId: trafficSeries
+      parameters:
+        - $ref: "#/components/parameters/TrafficNamespaces"
+        - $ref: "#/components/parameters/TrafficGateway"
+        - $ref: "#/components/parameters/TrafficPlatform"
+        - $ref: "#/components/parameters/TrafficRoutes"
+        - $ref: "#/components/parameters/TrafficFrom"
+        - $ref: "#/components/parameters/TrafficTo"
+        - $ref: "#/components/parameters/TrafficTz"
+        - { name: step, in: query, required: true, schema: { type: string, enum: [minute, hour, day] } }
+        - name: metrics
+          in: query
+          required: true
+          description: Comma-separated, 1 to 8 of the TrafficMetric values.
+          schema: { type: string, maxLength: 256 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficSeries" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/TrafficForbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/TrafficUnavailable" }
+  /traffic/top:
+    get:
+      tags: [traffic]
+      summary: A top list by one dimension, from hour rows.
+      operationId: trafficTop
+      parameters:
+        - $ref: "#/components/parameters/TrafficNamespaces"
+        - $ref: "#/components/parameters/TrafficGateway"
+        - $ref: "#/components/parameters/TrafficPlatform"
+        - $ref: "#/components/parameters/TrafficRoutes"
+        - $ref: "#/components/parameters/TrafficFrom"
+        - $ref: "#/components/parameters/TrafficTo"
+        - $ref: "#/components/parameters/TrafficTz"
+        - { name: dimension, in: query, required: true, schema: { type: string, enum: [os, browser, status, referrer-host, referrer-page, host, page] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 64, default: 10 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficTop" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/TrafficForbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/TrafficUnavailable" }
+  /traffic/paths:
+    get:
+      tags: [traffic]
+      summary: Requests, blocks and last seen per folded path, from hour rows.
+      description: |
+        Paths are folded as the module folds them ({n}, {id}, no query
+        string). lastSeen is the latest minute in which the path made that
+        minute's top, not a per-request time.
+      operationId: trafficPaths
+      parameters:
+        - $ref: "#/components/parameters/TrafficNamespaces"
+        - $ref: "#/components/parameters/TrafficGateway"
+        - $ref: "#/components/parameters/TrafficPlatform"
+        - $ref: "#/components/parameters/TrafficRoutes"
+        - $ref: "#/components/parameters/TrafficFrom"
+        - $ref: "#/components/parameters/TrafficTo"
+        - $ref: "#/components/parameters/TrafficTz"
+        - { name: sort, in: query, schema: { type: string, enum: [requests, blocked, last-seen], default: requests } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 128, default: 50 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficPaths" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/TrafficForbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/TrafficUnavailable" }
+  /traffic/regions:
+    get:
+      tags: [traffic]
+      summary: Counts by region, from hour rows.
+      description: |
+        scope=world gives countries (ISO 3166-1 alpha-2); scope=country:XX
+        gives that country's first-level subdivisions (ISO 3166-2), as the
+        user's mmdb has them. Without an mmdb, available is false and items
+        is empty. No coordinates are returned.
+      operationId: trafficRegions
+      parameters:
+        - $ref: "#/components/parameters/TrafficNamespaces"
+        - $ref: "#/components/parameters/TrafficGateway"
+        - $ref: "#/components/parameters/TrafficPlatform"
+        - $ref: "#/components/parameters/TrafficRoutes"
+        - $ref: "#/components/parameters/TrafficFrom"
+        - $ref: "#/components/parameters/TrafficTo"
+        - $ref: "#/components/parameters/TrafficTz"
+        - { name: kind, in: query, schema: { type: string, enum: [all, blocked], default: all } }
+        - { name: scope, in: query, schema: { type: string, pattern: "^(world|country:[A-Z]{2})$", default: world } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficRegions" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/TrafficForbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/TrafficUnavailable" }
+  /traffic/rate:
+    get:
+      tags: [traffic]
+      summary: Requests and blocks every 5 seconds, for the last hour at most.
+      description: |
+        Kept an hour in an unlogged table of the event store's database (the
+        API runs in another process); several store replicas add up.
+        Takes no from, to or tz. About 5 to 10 seconds behind.
+      operationId: trafficRate
+      parameters:
+        - $ref: "#/components/parameters/TrafficNamespaces"
+        - $ref: "#/components/parameters/TrafficGateway"
+        - $ref: "#/components/parameters/TrafficPlatform"
+        - $ref: "#/components/parameters/TrafficRoutes"
+        - { name: last, in: query, description: "Seconds, a multiple of 5.", schema: { type: integer, minimum: 60, maximum: 3600, default: 300, multipleOf: 5 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficRate" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/TrafficForbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/TrafficUnavailable" }
+  /traffic/modules:
+    get:
+      tags: [traffic]
+      summary: Access list hits by entry, rate rules by name, behaviour signals and actions, challenges.
+      description: |
+        List entries are masked as in the route view: where the caller may
+        not get the policy an entry comes from, only the policy's namespace
+        and masked=true are given, no network. known=false: no snapshot the
+        control plane built since it started has that id; only the id is
+        given. Per-entry counts are unverified (they rest on the module
+        seeing requests Envoy's RBAC refused) and are built only if verified
+        on a real Envoy; until then items is empty and only the totals
+        (allowMiss, other) are given. At most 64 entries, by hits; the rest in other. Trends of the
+        same counts are series metrics.
+      operationId: trafficModules
+      parameters:
+        - $ref: "#/components/parameters/TrafficNamespaces"
+        - $ref: "#/components/parameters/TrafficGateway"
+        - $ref: "#/components/parameters/TrafficPlatform"
+        - $ref: "#/components/parameters/TrafficRoutes"
+        - $ref: "#/components/parameters/TrafficFrom"
+        - $ref: "#/components/parameters/TrafficTo"
+        - $ref: "#/components/parameters/TrafficTz"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficModules" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/TrafficForbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/TrafficUnavailable" }
+  /traffic/attackers:
+    get:
+      tags: [traffic]
+      summary: Top client addresses of blocked-kind security events.
+      description: |
+        Read from security events, not from summaries, and authorised as
+        events are: list httproutes per namespace for a namespaces view,
+        get gateways/events for a gateway view; the platform view is for
+        global administrators only (a UI account for all namespaces, or
+        cluster-wide list wafpolicies and cluster-wide list httproutes), as
+        it returns addresses. Counts are events stored (blocked, flagged,
+        or answered with a status by the module), subject to the event
+        store's budgets, hence incomplete. The range may not reach past the
+        event retention.
+      operationId: trafficAttackers
+      parameters:
+        - $ref: "#/components/parameters/TrafficNamespaces"
+        - $ref: "#/components/parameters/TrafficGateway"
+        - $ref: "#/components/parameters/TrafficPlatform"
+        - $ref: "#/components/parameters/TrafficRoutes"
+        - $ref: "#/components/parameters/TrafficFrom"
+        - $ref: "#/components/parameters/TrafficTo"
+        - $ref: "#/components/parameters/TrafficTz"
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficAttackers" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/TrafficForbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/TrafficUnavailable" }
+  /audit:
+    get:
+      tags: [settings]
+      summary: The management API's audit records, newest first, for administrators.
+      description: |
+        Administrators alone: an account with the admin role over every
+        namespace, or a token that may update WAF policies cluster-wide
+        (asked by review). A viewer account is refused (403) even when it
+        sees every namespace; so is a token that may only list.
+        From the copy kept in the account database (with the UI on); standard
+        output keeps every record whatever becomes of the copy. At most 31
+        days; the last 7 by default. Shares the caller's slots with the event
+        queries (429 when they are taken). 503 when there is no account
+        database ("not configured") or it is not reached yet (Retry-After).
+      operationId: listAudit
+      parameters:
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+        - { name: actor, in: query, description: "Who acted: an account as mxwaf-account:<name>, a token's user as Kubernetes names it.", schema: { type: string, maxLength: 256 } }
+        - { name: event, in: query, description: "write, write refused, write intent, sign-in, sign-in refused, account create, and the others the records name.", schema: { type: string, pattern: "^[a-z][a-z -]{0,63}$" } }
+        - { name: operation, in: query, schema: { type: string, enum: [create, update, delete] } }
+        - { name: result, in: query, schema: { type: string, enum: [success, refused, unknown, intent] } }
+        - { name: relaxes, in: query, schema: { type: boolean } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
+        - $ref: "#/components/parameters/Continue"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /audit/daily:
+    get:
+      tags: [settings]
+      summary: The last 7 days' audit records, today included, by day and result; authorised as /audit.
+      operationId: auditDaily
+      parameters:
+        - { name: tz, in: query, description: Minutes east of UTC the days start at midnight in., schema: { type: integer, minimum: -720, maximum: 840, default: 0 } }
+      responses:
+        "200":
+          description: Always 7 days, the oldest first; 0 for days with none.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditDaily" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/appearance:
+    get:
+      tags: [settings]
+      summary: The visitor pages' look, for global administrators.
+      operationId: getAppearance
+      responses:
+        "200":
+          description: OK. With problem missing (the ConfigMap is gone) or unreadable (written past the API), settings are empty and the pages show the defaults.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppearanceView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [settings]
+      summary: Replace the visitor pages' look, as a global administrator account.
+      description: |
+        The whole of the settings, over the resourceVersion last read; an
+        empty or absent field is unset and leaves the default. Checked as the
+        WAF module checks them: characters counted, plain text, no control or
+        bidirectional formatting characters, no leading or trailing spaces,
+        the colour #RRGGBB. Recorded in the audit log with before and after;
+        it relaxes nothing. Token callers get 403: the ConfigMap is changed
+        with kubectl. The gateways take it up within about 10 seconds, the
+        challenge service within about a minute.
+      operationId: putAppearance
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/Appearance"
+                - type: object
+                  required: [resourceVersion]
+                  properties:
+                    resourceVersion: { type: string, maxLength: 64 }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AppearanceView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: Changed since it was read; or the ConfigMap is missing (detail says to run helm upgrade again).
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/defaults:
+    get:
+      tags: [settings]
+      summary: The installation's defaults, with their history, for platform readers.
+      operationId: getDefaults
+      responses:
+        "200":
+          description: OK. With problem missing or unreadable, settings are empty; the control plane keeps what it read last.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DefaultsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [settings]
+      summary: Replace the installation's defaults, as a global administrator account.
+      description: |
+        The whole of the settings, over the resourceVersion last read; an
+        absent field is unset and leaves the built-in default. A change that
+        relaxes (see the preview), or one over stored settings that do not
+        read, needs confirmRelax and a reason. Recorded in the audit log with
+        before and after, and kept in the ConfigMap's history of 20. Token
+        callers get 403.
+      operationId: putDefaults
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [settings, resourceVersion]
+              additionalProperties: false
+              properties:
+                settings: { $ref: "#/components/schemas/Defaults" }
+                resourceVersion: { type: string, maxLength: 64 }
+                confirmRelax: { type: boolean }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DefaultsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: Changed since it was read; the ConfigMap is missing; or the change relaxes without confirmRelax and a reason.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/defaults/preview:
+    post:
+      tags: [settings]
+      summary: What the settings sent would change, against those stored; nothing is written or recorded.
+      operationId: previewDefaults
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [settings]
+              additionalProperties: false
+              properties:
+                settings: { $ref: "#/components/schemas/Defaults" }
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DefaultsPreview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/error-pages:
+    get:
+      tags: [settings]
+      summary: The error pages each GatewayClass parameter ConfigMap holds, by status, type and size; never their content.
+      operationId: listErrorPages
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/ErrorPages" } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/alerting:
+    get:
+      tags: [settings]
+      summary: The alert notifications' settings; of each secret only whether it is set (docs/design/alerting.md).
+      operationId: getAlerting
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AlertingView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503":
+          description: The installation has no alerting configured, or its settings cannot be read now.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+    put:
+      tags: [settings]
+      summary: Replace the settings and change secrets, over the versions last read. Global administrator accounts only, with the session's CSRF token.
+      operationId: putAlerting
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [settings, configMapVersion, secretVersion]
+              properties:
+                settings: { $ref: "#/components/schemas/AlertingSettings" }
+                secrets:
+                  type: object
+                  description: Keys "<channel>.<field>" (url, signingKey, password) to set; an empty value clears one. Keys not named stay.
+                  additionalProperties: { type: string, maxLength: 2048 }
+                configMapVersion: { type: string, maxLength: 64 }
+                secretVersion: { type: string, maxLength: 64 }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AlertingView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: Changed since read; the objects are missing; or the settings were stored and the secrets were not (detail says which).
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/alerting/test:
+    post:
+      tags: [settings]
+      summary: Send one test message to a stored channel, now; at most one a channel every 10 seconds. Global administrator accounts only.
+      operationId: testAlerting
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel]
+              properties:
+                channel: { type: string, maxLength: 32 }
+      responses:
+        "200":
+          description: Tried; sent says whether it went, detail why not.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sent]
+                properties:
+                  sent: { type: boolean }
+                  detail: { type: string }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The objects are missing.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/alerting/history:
+    get:
+      tags: [settings]
+      summary: This replica's last 200 deliveries, the latest first; in memory, gone at a restart.
+      operationId: alertingHistory
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, sending, enabled]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/AlertDelivery" } }
+                  sending: { type: boolean, description: This replica is the one sending alerts. }
+                  enabled: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/retention:
+    get:
+      tags: [settings]
+      summary: How long events, traffic summaries and audit records are kept and what they take, for the platform's readers. Read only; retentions are changed with helm upgrade.
+      operationId: getRetention
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RetentionView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/certificates:
+    get:
+      tags: [settings]
+      summary: The certificates in use and when they expire, worst first, for the platform's readers. Never a key.
+      operationId: listCertificates
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CertificateList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/event-output:
+    get:
+      tags: [settings]
+      summary: How events fare in the event store, and what the gateways' sidecars report of their deliveries.
+      description: |
+        From the rows each event store replica writes into its database when
+        it measures its size, read with the read-only role: its own counts
+        (store), and the reports the sidecars carry in every batch's
+        Mxwaf-Ship-Counts header, filed under the Gateway the batch's client
+        certificate proved (forwarding). Counters are each replica's, or
+        each sidecar's, since it started. A Gateway whose sidecar is too old
+        to report is unreported, with no numbers. Nothing is made up: what cannot be had is
+        available false with the reason. Shares the caller's slots with the
+        event queries.
+      operationId: getEventOutput
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [store, forwarding]
+                properties:
+                  store: { $ref: "#/components/schemas/EventOutputPart" }
+                  forwarding: { $ref: "#/components/schemas/EventOutputPart" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+components:
+  securitySchemes:
+    kubernetesToken:
+      type: http
+      scheme: bearer
+      description: |
+        A Kubernetes bearer token the API server accepts (writes are made
+        with it), at most 8 KiB. Short-lived; the UI keeps it in memory only.
+        Never in a URL, a cookie, a log or an audit record. Cookies, Basic
+        credentials and client certificates are not accepted. In file mode,
+        the static token configured for the API. A request with an
+        Authorization header is a bearer request: its cookies are ignored.
+    uiSession:
+      type: apiKey
+      in: cookie
+      name: __Host-mxwaf_session
+      description: |
+        A web UI account's session (docs/design/ui-accounts.md); mxwaf_session
+        in file mode. Every method but GET and HEAD also needs the header
+        X-MXWAF-CSRF with the session's CSRF token. An account that must
+        change its password may only read and end its session and change
+        the password; anything else answers 403.
+
+  parameters:
+    Namespace:
+      name: namespace
+      in: path
+      required: true
+      description: In file mode always `file`.
+      schema: { $ref: "#/components/schemas/DNSLabel" }
+    Name:
+      name: name
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/ObjectName" }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+    Continue:
+      name: continue
+      in: query
+      description: The `continue` token of the previous page, opaque.
+      schema: { type: string, maxLength: 1024 }
+    TrafficNamespaces:
+      name: namespaces
+      in: query
+      description: |
+        The namespaces view: 1 to 20 comma-separated namespaces. Rows of these
+        namespaces from gateways serving one of their routes right now.
+        Needs list httproutes in every one (a UI account: each in its list);
+        if any fails, 403 naming each such namespace, no partial result.
+        Exactly one of namespaces, gateway and platform.
+      schema: { type: string, maxLength: 1279 }
+    TrafficGateway:
+      name: gateway
+      in: query
+      description: |
+        The gateway view, `namespace/name`: all of that Gateway's rows,
+        including those without a route's identity, since the Gateway was
+        made (a predecessor's rows under the same names are not in it).
+        Needs get on the subresource gateways/events (a UI account: all
+        namespaces); 404 when no such Gateway exists now. Routes the control
+        plane names by namespace alone (GRPCRoutes) are counted here, as the
+        gateway's own, and in no namespace view.
+      schema: { type: string, maxLength: 317 }
+    TrafficPlatform:
+      name: platform
+      in: query
+      description: |
+        The platform view, every gateway's rows. Global administrators only:
+        cluster-wide list wafpolicies.mxwaf.matrixplus.io (a
+        SubjectAccessReview without a namespace) or a UI account for all
+        namespaces. Ordinary tenants use the namespaces view.
+      schema: { type: boolean, enum: [true] }
+    TrafficRoutes:
+      name: routes
+      in: query
+      description: |
+        Optional, 1 to 20 comma-separated `namespace/name`, narrowing the
+        view; a route outside the view answers 400.
+      schema: { type: string, maxLength: 6359 }
+    TrafficFrom:
+      name: from
+      in: query
+      description: RFC 3339 on a whole minute. The last hour by default; at most 31 days before `to`, not before the hour retention.
+      schema: { type: string, format: date-time }
+    TrafficTo:
+      name: to
+      in: query
+      description: RFC 3339 on a whole minute, after `from`. The current minute by default.
+      schema: { type: string, format: date-time }
+    TrafficTz:
+      name: tz
+      in: query
+      description: Offset from UTC in minutes; sets day boundaries for step=day and how times are written back. Hour rows are UTC hours, so series with step hour or day (or minutes falling back to hours) answers 400 for an offset that is not whole hours.
+      schema: { type: integer, minimum: -720, maximum: 840, default: 0 }
+
+  responses:
+    BadRequest:
+      description: "Not valid JSON, or: unknown or case-variant fields, repeated keys, explicit null, metadata other than name/namespace/resourceVersion or differing from the path, a status in the body, or (delete) missing preconditions."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Unauthenticated:
+      description: No token, or the token was not accepted.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Forbidden:
+      description: The caller may not do this. The resource's existence is not revealed.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: No such object, and the caller may read it if it existed.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ReadOnly:
+      description: The control plane runs in file mode; changes are made in the file.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Conflict:
+      description: The object changed since it was read, or already exists, or (rules) the inventory does not match the Gateway's rules.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    TooLarge:
+      description: The body is larger than 1 MiB.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    UnsupportedMediaType:
+      description: The body is not application/json.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    TooMany:
+      description: Over the caller's rate limit.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ChallengeRequired:
+      description: |
+        A solved proof-of-work challenge is due first: find a nonce such that
+        SHA-256(challenge + ":" + nonce) starts with `difficulty` zero bits,
+        then send the request again with both. Valid 2 minutes, once. Cache-Control is no-store.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [type, title, challenge, difficulty]
+            properties:
+              type: { type: string, enum: [challenge-required] }
+              title: { type: string }
+              challenge: { type: string, maxLength: 512 }
+              difficulty: { type: integer, minimum: 16, maximum: 22 }
+    Misdirected:
+      description: File mode only, for a Host other than localhost, 127.0.0.1 or [::1] (against DNS rebinding). Answered before authentication.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ReleasesConflict:
+      description: |
+        The Gateway holds as many releases as it can take (1024, and their
+        lines within 48 KiB; each is kept 24 hours), or all Gateways' releases
+        together fill their ConfigMap, or the Gateway's stored releases
+        cannot all be read (the Gateway's status says why), or other writers
+        kept changing them. Nothing was stored.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ReleasesUnavailable:
+      description: |
+        This installation does not send releases to its gateways
+        (controlplane.behavior.release, --behavior-release; /info says
+        behaviorRelease false), or the ConfigMap that holds releases does not
+        exist, or the store could not be reached. The detail says which.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    TrafficForbidden:
+      description: |
+        The caller may not use this view. For a namespaces view, `problems`
+        has one entry per requested namespace the caller may not read
+        ("may not read namespace x"), only repeating names the caller gave;
+        whether they exist is not revealed.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    TrafficUnavailable:
+      description: No event store is configured, the database cannot be reached, or the query passed its 10-second limit.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Unavailable:
+      description: The control plane has not finished reading the cluster, or the API server cannot be reached.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Invalid:
+      description: |
+        The policy is well-formed but not acceptable: the control plane's
+        own validation, the same as for a resource applied with kubectl, or
+        the API server's admission. Nothing was changed.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    AlertingSettings:
+      type: object
+      properties:
+        channels:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            required: [id, type, enabled]
+            properties:
+              id: { type: string, pattern: "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" }
+              type: { type: string, enum: [webhook, feishu, wecom, email] }
+              name: { type: string, maxLength: 64 }
+              enabled: { type: boolean }
+              categories: { type: array, items: { type: string, enum: [gateway, certificate, events, attack] } }
+              minSeverity: { type: string, enum: ["", warning, critical] }
+              email:
+                type: object
+                required: [host, port, from, to]
+                properties:
+                  host: { type: string }
+                  port: { type: integer, enum: [465, 587] }
+                  username: { type: string, maxLength: 256 }
+                  from: { type: string }
+                  to: { type: array, maxItems: 20, items: { type: string } }
+        rules:
+          type: object
+          properties:
+            attack: { type: object, properties: { disabled: { type: boolean }, min: { type: integer }, factor: { type: integer } } }
+            gateway: { type: object, properties: { disabled: { type: boolean } } }
+            certificate: { type: object, properties: { disabled: { type: boolean }, warnDays: { type: integer }, criticalDays: { type: integer } } }
+            events: { type: object, properties: { disabled: { type: boolean } } }
+    AlertingView:
+      type: object
+      required: [settings, secrets, urls, configMapVersion, secretVersion, defaults, configMap, secret, enabled, allowedHosts, types, unavailable]
+      properties:
+        settings: { $ref: "#/components/schemas/AlertingSettings" }
+        secrets:
+          type: object
+          additionalProperties:
+            type: object
+            required: [set]
+            properties:
+              set: { type: boolean }
+              updated: { type: string, format: date-time }
+        urls: { type: object, description: Each channel's URL as scheme and host., additionalProperties: { type: string } }
+        configMapVersion: { type: string }
+        secretVersion: { type: string }
+        unreadable: { type: boolean }
+        defaults: { type: object }
+        configMap: { type: string }
+        secret: { type: string }
+        enabled: { type: boolean }
+        allowedHosts: { type: array, items: { type: string } }
+        types: { type: array, items: { type: string } }
+        unavailable: { type: array, description: Categories that cannot be looked at (no event store)., items: { type: string } }
+        problem: { type: string, enum: [missing] }
+    AlertDelivery:
+      type: object
+      required: [time, channel, type, category, alerts, attempt, result]
+      properties:
+        time: { type: string, format: date-time }
+        channel: { type: string }
+        type: { type: string }
+        category: { type: string }
+        alerts: { type: integer }
+        test: { type: boolean }
+        digest: { type: boolean }
+        attempt: { type: integer }
+        result: { type: string, enum: [sent, retrying, failed, dropped] }
+        code: { type: string }
+        detail: { type: string }
+    NamespaceList:
+      type: object
+      required: [items, truncated]
+      properties:
+        items: { type: array, items: { type: string } }
+        truncated: { type: boolean, description: More namespaces exist than were checked. }
+    EventList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Event" } }
+        continue: { type: string }
+        incomplete:
+          type: array
+          description: In a namespace's view, what the answer may lack. events-without-route-identity, gateway-not-ready, not-served-now.
+          items: { type: string }
+    Event:
+      type: object
+      description: As docs/design/events.md; never what signals quote from a request. gateway is returned only with the Gateway's view.
+      required: [time, type, request_id, config_version, client, method, host, path]
+      properties:
+        time: { type: string, format: date-time }
+        gateway: { type: string }
+        namespace: { type: string }
+        route: { type: string }
+        type: { type: string, enum: [decision, uninspected, release], description: "release: bans lifted as a configuration loaded; its request fields are empty strings and client is null." }
+        phase: { type: string }
+        outcome: { type: string, enum: [allowed, flagged, blocked] }
+        verdict_status: { type: integer }
+        status: { type: integer }
+        cause: { type: string }
+        reason: { type: string }
+        request_id: { type: string }
+        config_version: { type: string }
+        client: { type: string, nullable: true }
+        method: { type: string }
+        host: { type: string }
+        path: { type: string }
+        signals:
+          type: array
+          items:
+            type: object
+            required: [id, layer]
+            properties:
+              id: { type: string }
+              layer: { type: string }
+              category: { type: string }
+              severity: {}
+              confidence: { type: string, nullable: true }
+              location: { type: string }
+        signals_left_out: { type: integer }
+        shortened: { type: boolean }
+        pass_reasons: { type: array, items: { type: string } }
+        rate:
+          type: array
+          maxItems: 16
+          description: Rate rule reports (docs/design/behavior.md, section 13), present only on events that report one.
+          items:
+            type: object
+            required: [rule, window, threshold, count, state, limited]
+            properties:
+              rule: { type: string }
+              window: { type: integer, format: int64, description: Seconds. }
+              threshold: { type: integer, format: int64 }
+              count: { type: integer, format: int64, description: The count observed, this request included. }
+              state: { type: string, description: "over, still-over or released." }
+              limited: { type: integer, format: int64, description: Requests over the threshold since the last report. }
+        region:
+          description: "Where the client address is, from the user's mmdb; absent without one (docs/design/traffic-stats.md, section 6). This version reads no mmdb, so it is always absent."
+          $ref: "#/components/schemas/Region"
+        release:
+          type: object
+          description: Present only on release events (docs/design/events.md).
+          required: [network, before, bans, challenges]
+          properties:
+            network: { type: string }
+            before: { type: integer, format: int64, description: Unix seconds; bans and demands begun before it were lifted. }
+            bans: { type: integer, format: int64 }
+            challenges: { type: integer, format: int64 }
+    ReasonCountList:
+      type: object
+      required: [items]
+      properties:
+        incomplete:
+          type: array
+          description: In a namespace's view, what the answer may lack. events-without-route-identity, gateway-not-ready, not-served-now.
+          items: { type: string }
+        items:
+          type: array
+          items:
+            type: object
+            required: [reason, passed, refused]
+            properties:
+              reason: { type: string }
+              passed: { type: integer, format: int64 }
+              refused: { type: integer, format: int64 }
+    DNSLabel:
+      type: string
+      maxLength: 63
+      pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    ObjectName:
+      description: A DNS subdomain, as Kubernetes object names are.
+      type: string
+      maxLength: 253
+      pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+
+    Problem:
+      description: |
+        RFC 9457 problem details. `detail` and `problems` say what is wrong
+        with the request, never how the server works inside: no stack
+        traces, internal addresses, or Kubernetes error bodies, and no
+        content of other namespaces' policies.
+      type: object
+      required: [type, title, status, instance]
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer }
+        instance: { type: string, description: The request id, also in the audit record. }
+        detail: { type: string, maxLength: 1024 }
+        problems:
+          description: One entry per problem found, as the policy's status would list it.
+          type: array
+          maxItems: 50
+          items: { type: string, maxLength: 1024 }
+
+    Info:
+      type: object
+      additionalProperties: false
+      required: [mode, writable, eventStore, accounts, routeActions, behaviorRate, behaviorRelease, authPolicies, signIn, routeKinds, readOnlyPolicies, auditLog, appearance]
+      properties:
+        mode: { type: string, enum: [kubernetes, file] }
+        writable: { type: boolean, description: False in file mode. }
+        eventStore: { type: boolean, description: Event queries have a store to answer from. }
+        accounts: { type: boolean, description: The UI's accounts can sign in. }
+        routeActions: { type: boolean, description: "Policies on namespaces and HTTPRoutes may use the behavior actions Ban and Challenge (the control plane's --route-behavior-actions). False in file mode." }
+        behaviorRate: { type: boolean, description: "Rate rules reach the gateways (the control plane's --behavior-rate, controlplane.behavior.rate). Off, they are kept but not applied. False in file mode." }
+        behaviorRelease: { type: boolean, description: "Bans can be lifted through /behavior/releases and reach the gateways (the control plane's --behavior-release, controlplane.behavior.release). Off, those requests answer 503. False in file mode." }
+        authPolicies: { type: boolean, description: "The cluster serves AuthPolicy and the /authpolicies paths are there. False in file mode." }
+        signIn: { type: boolean, description: "The installation allows sign-in providers (controlplane.auth.oidcAllowedHosts set): without it every sign-in policy is refused in its status." }
+        routeKinds:
+          type: array
+          description: "The route kinds listed: HTTPRoute always, and of GRPCRoute, TLSRoute and TCPRoute those the cluster serves, each with its /namespaces/{namespace}/<kind>s path. HTTPRoute only in file mode."
+          items: { type: string, enum: [HTTPRoute, GRPCRoute, TLSRoute, TCPRoute] }
+        readOnlyPolicies:
+          type: array
+          description: "Of backendpolicies, gatewaypolicies and backendtlspolicies, those the cluster serves, each with its read-only /namespaces/{namespace}/<resource> paths. Empty in file mode."
+          items: { type: string, enum: [backendpolicies, gatewaypolicies, backendtlspolicies] }
+        auditLog: { type: boolean, description: "/audit answers from the account database's copy (the UI is on). False in file mode." }
+        appearance: { type: boolean, description: "The installation keeps the visitor pages' look and PUT /settings/appearance is there. False in file mode." }
+        defaults: { type: boolean, description: "The installation keeps its defaults under /settings/defaults. False in file mode." }
+        ipGroups: { type: boolean, description: "The cluster serves IP groups and /namespaces/{namespace}/ipgroups is there (writable when writes are). False in file mode." }
+        traffic:
+          type: object
+          additionalProperties: false
+          description: Traffic statistics (docs/design/traffic-stats.md).
+          required: [enabled, regions]
+          properties:
+            enabled: { type: boolean, description: "The installation switch --traffic-stats (Helm controlplane.traffic.enabled), false by default until load tested. False: gateways send no summaries and the /traffic endpoints have nothing new to answer." }
+            regions: { type: boolean, description: The event store has a usable mmdb loaded. }
+
+    AuditRecord:
+      type: object
+      required: [time, event, result, class, relaxes, record]
+      properties:
+        time: { type: string, format: date-time }
+        event: { type: string }
+        actor: { type: string, description: "Who acted, as authenticated: a token's user as Kubernetes names it, an account as mxwaf-account:<name> (its sign-ins, sign-outs and password changes too). Absent for a refused sign-in." }
+        target: { type: string, description: "The account a record is about: signed into, or managed; for a refused sign-in the name given only when such an account exists; never for a sign-in challenge, which comes before the name is looked up." }
+        class: { type: string, enum: [normal, refused, signin], description: "What the record's rate and row bound count it in: normal (done with the permission to), refused (an authenticated caller refused), signin (refused sign-ins and their challenges). Each class is trimmed within itself alone." }
+        source: { type: string, description: The client address as the API counts it. }
+        operation: { type: string }
+        resource: { type: string }
+        namespace: { type: string }
+        name: { type: string }
+        result: { type: string, enum: [success, refused, unknown, intent] }
+        status: { type: integer }
+        relaxes: { type: boolean }
+        request: { type: string, description: The request id; a write's intent and outcome share it. }
+        record: { type: object, nullable: true, description: The record as written to standard output, specs before and after included (or their size and SHA-256 when long). Never a password, session, CSRF or bearer token. }
+    AuditList:
+      type: object
+      required: [since, until, items]
+      properties:
+        since: { type: string, format: date-time }
+        until: { type: string, format: date-time }
+        items: { type: array, items: { $ref: "#/components/schemas/AuditRecord" } }
+        continue: { type: string }
+    AuditDaily:
+      type: object
+      required: [tz, since, until, days]
+      properties:
+        tz: { type: integer }
+        since: { type: string, format: date-time }
+        until: { type: string, format: date-time }
+        days:
+          type: array
+          minItems: 7
+          maxItems: 7
+          items:
+            type: object
+            required: [date, success, refused, unknown, intent]
+            properties:
+              date: { type: string, format: date }
+              success: { type: integer }
+              refused: { type: integer }
+              unknown: { type: integer }
+              intent: { type: integer }
+    Appearance:
+      type: object
+      additionalProperties: false
+      properties:
+        title: { type: string, maxLength: 320, description: "The block page's title, at most 80 characters, one line." }
+        description: { type: string, maxLength: 1600, description: "The block page's text, at most 400 characters; line breaks allowed." }
+        brandColor: { type: string, pattern: "^#[0-9A-Fa-f]{6}$", description: The main colour of every visitor page. }
+        siteName: { type: string, maxLength: 320, description: "Shown at the top of every visitor page, at most 80 characters, one line; empty shows none." }
+        poweredBy: { type: boolean, description: "The footer line naming MXWAF; absent is on." }
+    AppearanceView:
+      type: object
+      required: [settings, defaults, resourceVersion, configMap]
+      properties:
+        settings: { $ref: "#/components/schemas/Appearance" }
+        defaults: { $ref: "#/components/schemas/Appearance" }
+        resourceVersion: { type: string, description: What a write names; empty when the ConfigMap is missing. }
+        configMap: { type: string, description: namespace/name of the ConfigMap. }
+        problem: { type: string, enum: [missing, unreadable] }
+    Defaults:
+      type: object
+      additionalProperties: false
+      properties:
+        mode: { type: string, enum: [Observe, Block] }
+        level: { type: string, enum: [Relaxed, Balanced, Strict] }
+        inspectBodyBytes: { type: integer, minimum: 65536, maximum: 16777216 }
+        trustedProxies:
+          type: array
+          maxItems: 64
+          description: Addresses or canonical prefixes of the proxies in front of Gateways without the trusted-proxies annotation; never /0, loopback, link-local, multicast or unspecified.
+          items: { type: string }
+    DefaultsRevision:
+      type: object
+      required: [time, by, before, after, relaxes]
+      properties:
+        time: { type: string, format: date-time }
+        by: { type: string }
+        before: { $ref: "#/components/schemas/Defaults" }
+        after: { $ref: "#/components/schemas/Defaults" }
+        relaxes: { type: boolean }
+    DefaultsView:
+      type: object
+      required: [settings, builtIn, warnings, limits, resourceVersion, configMap, history]
+      properties:
+        settings: { $ref: "#/components/schemas/Defaults" }
+        builtIn: { $ref: "#/components/schemas/Defaults" }
+        warnings: { type: array, items: { type: string } }
+        limits:
+          type: object
+          required: [minInspectBodyBytes, maxInspectBodyBytes, maxTrustedProxies]
+          properties:
+            minInspectBodyBytes: { type: integer }
+            maxInspectBodyBytes: { type: integer }
+            maxTrustedProxies: { type: integer }
+        resourceVersion: { type: string, description: What a write names; empty when the ConfigMap is missing. }
+        configMap: { type: string }
+        problem: { type: string, enum: [missing, unreadable] }
+        history: { type: array, maxItems: 20, items: { $ref: "#/components/schemas/DefaultsRevision" }, description: Newest first; empty unless the caller is a global administrator account. }
+    DefaultsPreview:
+      type: object
+      required: [changes, warnings, relaxes, affected, partial, reconnects]
+      properties:
+        changes:
+          type: array
+          items:
+            type: object
+            required: [field, from, to, kind]
+            properties:
+              field: { type: string, enum: [mode, level, inspectBodyBytes, trustedProxies] }
+              from: { type: string }
+              to: { type: string }
+              kind: { type: string, enum: [relaxes, tightens, availability] }
+              note: { type: string }
+        warnings: { type: array, items: { type: string } }
+        relaxes: { type: boolean }
+        affected:
+          type: object
+          description: By field changed, the routes (Gateways for trustedProxies) that end up with another value.
+          additionalProperties:
+            type: object
+            required: [count, sample]
+            properties:
+              count: { type: integer }
+              sample: { type: array, maxItems: 20, items: { type: string } }
+        flagged:
+          type: object
+          description: When the mode goes to Block, the requests of the last 24 hours those routes flagged and let through; absent without an event store.
+          required: [requests, complete]
+          properties:
+            requests: { type: integer }
+            complete: { type: boolean }
+        partial: { type: boolean, description: Some Gateway is not built yet; counts may be short. }
+        reconnects: { type: boolean, description: Listeners of the Gateways counted under trustedProxies are rebuilt, their connections drained. }
+    RetentionView:
+      type: object
+      properties:
+        events:
+          type: object
+          required: [retentionSeconds, maxBytes, bytes, full, passesStopped]
+          properties:
+            measured: { type: string, format: date-time }
+            retentionSeconds: { type: integer }
+            maxBytes: { type: integer }
+            bytes: { type: [integer, "null"], description: Null when not measured. }
+            passesStopAt: { type: number }
+            full: { type: boolean }
+            passesStopped: { type: boolean }
+            traffic:
+              type: object
+              required: [minuteRetentionSeconds, hourRetentionSeconds, maxBytes, bytes, full]
+              properties:
+                minuteRetentionSeconds: { type: integer }
+                hourRetentionSeconds: { type: integer }
+                maxBytes: { type: integer }
+                bytes: { type: [integer, "null"] }
+                full: { type: boolean }
+                oldestHour: { type: string, format: date-time }
+        eventsProblem: { type: string, enum: [off, unknown] }
+        audit:
+          type: object
+          required: [retentionSeconds, classes]
+          properties:
+            retentionSeconds: { type: integer }
+            classes:
+              type: array
+              items:
+                type: object
+                required: [class, rows, limit]
+                properties:
+                  class: { type: string, enum: [normal, refused, signin] }
+                  rows: { type: [integer, "null"] }
+                  limit: { type: integer }
+                  oldest: { type: string, format: date-time }
+            problem: { type: string, enum: [not-reached, unreadable] }
+    Certificate:
+      type: object
+      required: [platform, state]
+      properties:
+        namespace: { type: string }
+        name: { type: string }
+        file: { type: string, description: The control plane's own certificate, xDS or management API, instead of a Secret. }
+        gateways: { type: array, items: { type: string }, description: namespace/name of the Gateways naming it; not in a Gateway's own view. }
+        notAfter: { type: string, format: date-time }
+        dnsNames: { type: array, maxItems: 10, items: { type: string } }
+        problem: { type: string, enum: [missing, unreadable] }
+        platform: { type: boolean }
+        state: { type: string, enum: [expired, critical, missing, unreadable, warning, ok] }
+        daysLeft: { type: integer }
+    CertificateList:
+      type: object
+      required: [items, warnDays, criticalDays]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Certificate" } }
+        warnDays: { type: integer }
+        criticalDays: { type: integer }
+        truncated: { type: boolean }
+    ErrorPages:
+      type: object
+      required: [configMap, classes, pages, usable]
+      properties:
+        configMap: { type: string }
+        classes: { type: array, items: { type: string } }
+        pages:
+          type: array
+          items:
+            type: object
+            required: [status, contentType, bytes]
+            properties:
+              status: { type: integer }
+              contentType: { type: string, enum: [text/html, text/plain, application/json] }
+              bytes: { type: integer }
+        usable: { type: boolean, description: False when the ConfigMap holds something the control plane refuses; none of it is then in effect. }
+        problem: { type: string, enum: [missing, unreadable] }
+    EventOutputPart:
+      type: object
+      required: [available]
+      properties:
+        available: { type: boolean }
+        reason: { type: string, description: Why it is not available. }
+        health: { type: string, enum: [ok, degraded, down, unknown], description: "store: ok, degraded or down. forwarding: ok, degraded (a live sidecar dropped events since it started, or one does not report) or unknown (none reported for 10 minutes)." }
+        truncated: { type: boolean, description: forwarding only; more reports were there than read. }
+        gateways:
+          type: array
+          description: forwarding only, by Gateway.
+          items:
+            type: object
+            required: [gateway, instances, unreported]
+            properties:
+              gateway: { type: string, description: The Gateway's key, namespace.name, as its certificate proved it. }
+              unreported: { type: boolean, description: 'Batches came within 10 minutes from a sidecar of a version that does not report; older ones, left by a rollout, only set unreportedSeen.' }
+              unreportedSeen: { type: string, format: date-time }
+              instances:
+                type: array
+                items:
+                  type: object
+                  required: [instance, started, updated, kafka, counts, stale, stopped]
+                  properties:
+                    instance: { type: string, description: "The pod's name, the sidecar's own word: it tells the Gateway's pods apart and nothing more." }
+                    started: { type: string, format: date-time }
+                    updated: { type: string, format: date-time }
+                    kafka: { type: boolean }
+                    stale: { type: boolean, description: "No batch for 10 minutes: idle, or not reaching the store." }
+                    stopped: { type: boolean, description: "A sidecar that does not report has sent since this one last did: the gateway went back to an older version. Its last numbers, left out of health; gone after a day without a report." }
+                    counts:
+                      type: object
+                      description: Since the sidecar started.
+                      additionalProperties: false
+                      properties:
+                        received: { type: integer }
+                        invalid: { type: integer }
+                        store_delivered: { type: integer }
+                        store_buffer_full: { type: integer }
+                        store_failed: { type: integer }
+                        store_skipped: { type: integer }
+                        kafka_delivered: { type: integer }
+                        kafka_buffer_full: { type: integer }
+                        kafka_failed: { type: integer }
+        problems: { type: array, items: { type: string } }
+        codes:
+          type: array
+          description: One code for each of problems, in the same order, for clients to word in their own language. store-full, store-nearly-full, store-size-unknown, store-no-database, store-down; ship-unreported, ship-dropped, ship-silent.
+          items: { type: string }
+        reasonCode: { type: string, description: 'The code of reason, when not available: no-event-store, no-status or unreadable.' }
+        replicas:
+          type: array
+          items:
+            type: object
+            required: [replica, started, updated, counts, stale]
+            properties:
+              replica: { type: string }
+              started: { type: string, format: date-time }
+              updated: { type: string, format: date-time }
+              stale: { type: boolean, description: Not updated for a minute. }
+              counts:
+                type: object
+                properties:
+                  received: { type: number }
+                  ordinary: { type: number, description: Not kept as nothing was found; not a loss. }
+                  written: { type: object, additionalProperties: { type: number }, description: by kind }
+                  dropped: { type: object, additionalProperties: { type: object, additionalProperties: { type: number } }, description: by reason, then kind }
+                  refusedBatches: { type: object, additionalProperties: { type: number }, description: by reason }
+                  queued: { type: number }
+                  bytes: { type: number }
+                  full: { type: boolean }
+                  passesStopped: { type: boolean }
+                  sizeUnknown: { type: boolean }
+                  databaseConnected: { type: boolean }
+
+    Region:
+      type: object
+      additionalProperties: false
+      required: [country]
+      properties:
+        country: { type: string, pattern: "^[A-Z]{2}$", description: ISO 3166-1 alpha-2. }
+        subdivision: { type: string, pattern: "^[A-Z]{2}-[A-Z0-9]{1,3}$", description: "ISO 3166-2, absent when the mmdb has none." }
+
+    TrafficCoverage:
+      type: object
+      additionalProperties: false
+      description: |
+        How much arrived, in instance-minutes over the gateways of the view:
+        expected counts every minute from each instance's first summary in
+        the range to its last; received, those with a summary. received
+        below expected means partial: show counts as "at least".
+      required: [expected, received, partsMissing, settledTo]
+      properties:
+        expected: { type: integer, format: int64 }
+        received: { type: integer, format: int64 }
+        partsMissing: { type: integer, format: int64, description: Summaries whose counts arrived but some sketch parts did not. }
+        settledTo: { type: string, format: date-time, description: The latest minute taken as complete; later ones are not expected. }
+    TrafficIncomplete:
+      type: array
+      maxItems: 16
+      description: "What the answer may lack: the event values (events-without-route-identity, gateway-not-ready, not-served-now), hash-key-changed, evicted (deleted early when summary storage was full), minute-retention, folded (routes past a gateway's bound were folded into its other routes, which a namespace or route view cannot see)."
+      items: { type: string, maxLength: 64 }
+    TrafficStatusGroup:
+      type: object
+      additionalProperties: false
+      required: ["1xx", "2xx", "3xx", "4xx", "5xx", none]
+      properties:
+        "1xx": { type: integer, format: int64 }
+        "2xx": { type: integer, format: int64 }
+        "3xx": { type: integer, format: int64 }
+        "4xx": { type: integer, format: int64 }
+        "5xx": { type: integer, format: int64 }
+        none: { type: integer, format: int64, description: The stream ended without a response. }
+    TrafficEstimate:
+      type: object
+      additionalProperties: false
+      required: [value, estimate]
+      properties:
+        value: { type: integer, format: int64 }
+        estimate: { type: boolean, enum: [true] }
+    TrafficSummary:
+      type: object
+      additionalProperties: false
+      required: [from, to, tz, alignment, sketchFrom, sketchTo, requests, pageViews, visitors, addresses, outcomes, status, wafLatency, coverage, incomplete]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        tz: { type: integer }
+        alignment: { type: string, enum: [utc-hour] }
+        sketchFrom: { type: string, format: date-time, description: The start of the whole hours the sketches cover. }
+        sketchTo: { type: string, format: date-time }
+        requests: { type: integer, format: int64 }
+        pageViews: { type: integer, format: int64, description: GET answered 2xx with text/html. }
+        visitors: { $ref: "#/components/schemas/TrafficEstimate" }
+        addresses: { $ref: "#/components/schemas/TrafficEstimate" }
+        outcomes:
+          type: object
+          additionalProperties: false
+          required: [blocked, recorded, unjudged]
+          properties:
+            blocked: { type: integer, format: int64 }
+            recorded: { type: integer, format: int64 }
+            unjudged: { type: integer, format: int64 }
+        status:
+          type: object
+          additionalProperties: false
+          required: [waf, upstream]
+          properties:
+            waf: { description: Replies the module or the access list made., $ref: "#/components/schemas/TrafficStatusGroup" }
+            upstream: { description: "Every other response, including the proxy's 502/503/504 for a backend it cannot reach.", $ref: "#/components/schemas/TrafficStatusGroup" }
+        wafLatency:
+          type: object
+          additionalProperties: false
+          description: Time in the module's callbacks; each value is the upper bound of the bucket reaching that share.
+          required: [p50Micros, p95Micros, p99Micros, overflow, estimate]
+          properties:
+            p50Micros: { type: integer, format: int64 }
+            p95Micros: { type: integer, format: int64 }
+            p99Micros: { type: integer, format: int64 }
+            overflow: { type: boolean, description: A percentile fell beyond the last finite bound (500000 µs) and is given as that bound. }
+            estimate: { type: boolean, enum: [true] }
+        coverage: { $ref: "#/components/schemas/TrafficCoverage" }
+        incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
+    TrafficMetric:
+      type: string
+      enum: [requests, pageViews, blocked, recorded, unjudged, waf.3xx, waf.4xx, waf.5xx, upstream.2xx, upstream.3xx, upstream.4xx, upstream.5xx, upstream.none, wafP50, wafP95, wafP99, listHits, rateLimited, rateStarted, challengeAsked, challengePassed, challengeInvalid, bans, visitors, addresses]
+    TrafficSeries:
+      type: object
+      additionalProperties: false
+      required: [from, to, tz, step, alignment, times, series, estimate, coverage, incomplete]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        tz: { type: integer }
+        step: { type: string, enum: [minute, hour, day] }
+        alignment: { type: string, enum: [utc-hour] }
+        times: { type: array, maxItems: 1500, description: "Bucket starts, written with tz.", items: { type: string, format: date-time } }
+        series:
+          type: object
+          description: One array per metric asked, aligned with times. Percentiles are in microseconds.
+          additionalProperties: { type: array, maxItems: 1500, items: { type: integer, format: int64 } }
+        estimate:
+          type: object
+          description: true for each metric that is an estimate (visitors, addresses, wafP50, wafP95, wafP99).
+          additionalProperties: { type: boolean }
+        coverage:
+          type: object
+          additionalProperties: false
+          required: [expected, received, partsMissing, settledTo]
+          properties:
+            expected: { type: array, maxItems: 1500, items: { type: integer, format: int64 } }
+            received: { type: array, maxItems: 1500, items: { type: integer, format: int64 } }
+            partsMissing: { type: array, maxItems: 1500, items: { type: integer, format: int64 } }
+            settledTo: { type: string, format: date-time }
+        incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
+    TrafficTop:
+      type: object
+      additionalProperties: false
+      required: [dimension, sketchFrom, sketchTo, estimate, items, other, total, coverage, incomplete]
+      properties:
+        dimension: { type: string }
+        sketchFrom: { type: string, format: date-time }
+        sketchTo: { type: string, format: date-time }
+        estimate: { type: boolean, enum: [true] }
+        items:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            additionalProperties: false
+            required: [key, count]
+            properties:
+              key: { type: string, maxLength: 1536, description: "Folded as the module folds it; printable ASCII, escaped as in events. For status, the code as a string." }
+              group: { type: string, enum: [waf, upstream], description: status only. }
+              count: { type: integer, format: int64 }
+        other: { type: integer, format: int64, description: Requests not in the items. }
+        total: { type: integer, format: int64 }
+        coverage: { $ref: "#/components/schemas/TrafficCoverage" }
+        incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
+    TrafficPaths:
+      type: object
+      additionalProperties: false
+      required: [sketchFrom, sketchTo, estimate, items, coverage, incomplete]
+      properties:
+        sketchFrom: { type: string, format: date-time }
+        sketchTo: { type: string, format: date-time }
+        estimate: { type: boolean, enum: [true] }
+        items:
+          type: array
+          maxItems: 128
+          items:
+            type: object
+            additionalProperties: false
+            required: [namespace, route, path, requests, blocked, lastSeen]
+            properties:
+              namespace: { type: string }
+              route: { type: string }
+              path: { type: string, maxLength: 768 }
+              requests: { type: integer, format: int64 }
+              blocked: { type: integer, format: int64 }
+              lastSeen: { type: string, format: date-time, description: The latest minute the path made that minute's top. }
+        coverage: { $ref: "#/components/schemas/TrafficCoverage" }
+        incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
+    TrafficRegions:
+      type: object
+      additionalProperties: false
+      required: [kind, scope, available, sketchFrom, sketchTo, estimate, items, unknown, unresolved, coverage, incomplete]
+      properties:
+        kind: { type: string, enum: [all, blocked] }
+        scope: { type: string }
+        available: { type: boolean, description: An mmdb is loaded. }
+        sketchFrom: { type: string, format: date-time }
+        sketchTo: { type: string, format: date-time }
+        estimate: { type: boolean, enum: [true] }
+        items:
+          type: array
+          maxItems: 512
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, count]
+            properties:
+              code: { type: string, pattern: "^[A-Z]{2}(-[A-Z0-9]{1,3})?$", description: "ISO 3166-1 for scope=world, ISO 3166-2 for scope=country:XX." }
+              count: { type: integer, format: int64 }
+        unknown: { type: integer, format: int64, description: Requests the mmdb could not place (or, for a country scope, placed at country level only). }
+        unresolved: { type: integer, format: int64, description: Requests outside each minute's top 64 networks, never looked up. }
+        coverage: { $ref: "#/components/schemas/TrafficCoverage" }
+        incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
+    TrafficRate:
+      type: object
+      additionalProperties: false
+      required: [step, times, requests, blocked, instances, expectedInstances, incomplete]
+      properties:
+        step: { type: integer, enum: [5] }
+        times: { type: array, maxItems: 720, items: { type: string, format: date-time } }
+        requests: { type: array, maxItems: 720, items: { type: integer, format: int64 } }
+        blocked: { type: array, maxItems: 720, items: { type: integer, format: int64 } }
+        instances: { type: array, maxItems: 720, description: Instances whose rate arrived for each slot., items: { type: integer } }
+        expectedInstances: { type: integer, description: Instances seen in the last minute. }
+        incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
+    TrafficModules:
+      type: object
+      additionalProperties: false
+      required: [lists, rate, behavior, challenge, coverage, incomplete]
+      properties:
+        lists:
+          type: object
+          additionalProperties: false
+          required: [items, allowMiss, other]
+          properties:
+            items:
+              type: array
+              maxItems: 64
+              items:
+                type: object
+                additionalProperties: false
+                required: [id, hits]
+                properties:
+                  id: { type: string, pattern: "^[0-9a-f]{16}$" }
+                  list: { type: string, enum: [deny] }
+                  network: { type: string, description: Absent when masked or not known. }
+                  policy:
+                    type: object
+                    additionalProperties: false
+                    required: [namespace]
+                    properties:
+                      namespace: { type: string }
+                      name: { type: string, description: Absent when masked. }
+                  masked: { type: boolean }
+                  known: { type: boolean, description: "false: no snapshot since the control plane started has this id." }
+                  hits: { type: integer, format: int64 }
+            allowMiss: { type: integer, format: int64, description: Refused for not being in an allow list. }
+            other: { type: integer, format: int64 }
+        rate:
+          type: object
+          additionalProperties: false
+          required: [items]
+          properties:
+            items:
+              type: array
+              maxItems: 1024
+              items:
+                type: object
+                additionalProperties: false
+                required: [namespace, route, rule, limited, started]
+                properties:
+                  namespace: { type: string }
+                  route: { type: string }
+                  rule: { type: string, maxLength: 63 }
+                  limited: { type: integer, format: int64, description: Requests answered 429 by this rule. }
+                  started: { type: integer, format: int64, description: Times a source began to exceed the threshold (reports of over). }
+        behavior:
+          type: object
+          additionalProperties: false
+          required: [signals, actions]
+          properties:
+            signals: { type: object, maxProperties: 32, additionalProperties: { type: integer, format: int64 } }
+            actions:
+              type: object
+              additionalProperties: false
+              required: [record, challenge, ban]
+              properties:
+                record: { type: integer, format: int64 }
+                challenge: { type: integer, format: int64 }
+                ban: { type: integer, format: int64 }
+        challenge:
+          type: object
+          additionalProperties: false
+          required: [asked, passed, invalid]
+          properties:
+            asked: { type: integer, format: int64 }
+            passed: { type: integer, format: int64 }
+            invalid: { type: integer, format: int64, description: Invalid or expired passes. }
+        coverage: { $ref: "#/components/schemas/TrafficCoverage" }
+        incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
+    TrafficAttackers:
+      type: object
+      additionalProperties: false
+      required: [items, incomplete]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [address, events, lastSeen]
+            properties:
+              address: { type: string }
+              events: { type: integer, format: int64, description: Blocked-kind security events stored, not requests. }
+              lastSeen: { type: string, format: date-time }
+              region: { $ref: "#/components/schemas/Region" }
+        incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
+
+    BehaviorRelease:
+      type: object
+      additionalProperties: false
+      required: [network, time, expires]
+      properties:
+        network: { type: string, description: "As stored: address/length, one address as /32 or /128." }
+        time: { type: string, format: date-time, description: "When the control plane accepted it: bans and demands begun before this are lifted." }
+        expires: { type: string, format: date-time, description: "24 hours later, when it is no longer sent." }
+
+    Account:
+      type: object
+      additionalProperties: false
+      required: [name, role, allNamespaces, namespaces, disabled, mustChangePassword, created, updated]
+      properties:
+        name: { type: string }
+        role: { type: string, enum: [admin, viewer] }
+        allNamespaces: { type: boolean }
+        namespaces: { type: array, items: { type: string } }
+        disabled: { type: boolean }
+        mustChangePassword: { type: boolean }
+        created: { type: string, format: date-time }
+        updated: { type: string, format: date-time }
+
+    Session:
+      type: object
+      additionalProperties: false
+      required: [account, csrfToken]
+      properties:
+        account: { $ref: "#/components/schemas/Account" }
+        csrfToken: { type: string, description: "Sent back as X-MXWAF-CSRF on every method but GET and HEAD." }
+
+    CreateMeta:
+      description: Only these fields; labels, annotations, finalizers and the rest answer 400. Must equal the path.
+      type: object
+      additionalProperties: false
+      required: [namespace, name]
+      properties:
+        namespace: { $ref: "#/components/schemas/DNSLabel" }
+        name: { $ref: "#/components/schemas/ObjectName" }
+    ReplaceMeta:
+      type: object
+      additionalProperties: false
+      required: [namespace, name, resourceVersion]
+      properties:
+        namespace: { $ref: "#/components/schemas/DNSLabel" }
+        name: { $ref: "#/components/schemas/ObjectName" }
+        resourceVersion: { type: string, maxLength: 64 }
+    AuditNote:
+      description: >-
+        Carried into the write's audit record as callerReason and callerEvent,
+        never into the object. The caller's word: the event is not looked up.
+      type: object
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500, description: "Letters, digits, punctuation, symbols and the plain space, at most three marks on a letter; not blank. Given way before the specs when a record runs too long, kept when the specs are digested anyway." }
+        event: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", description: The request id of the event that prompted the write. }
+    ObjectMeta:
+      description: As returned.
+      type: object
+      readOnly: true
+      required: [namespace, name]
+      properties:
+        namespace: { $ref: "#/components/schemas/DNSLabel" }
+        name: { $ref: "#/components/schemas/ObjectName" }
+        uid: { type: string }
+        resourceVersion: { type: string }
+        creationTimestamp: { type: string, format: date-time }
+
+    ObjectRef:
+      description: Namespace and name only, as in parentRefs.
+      type: object
+      additionalProperties: false
+      properties:
+        namespace: { type: string }
+        name: { type: string }
+
+    TargetRef:
+      description: As in the CRDs.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: { const: Namespace }
+        - type: object
+          additionalProperties: false
+          required: [group, kind, name]
+          properties:
+            group: { const: gateway.networking.k8s.io }
+            kind: { enum: [Gateway, HTTPRoute] }
+            name: { $ref: "#/components/schemas/ObjectName" }
+
+
+    WAFPolicySpec:
+      description: |
+        The WAFPolicy CRD's spec, field for field; an absent field is
+        inherited from the next less specific policy; `null` answers 400.
+        inspectBodyBytes must not exceed maxBodyBytes (checked on the server).
+      type: object
+      additionalProperties: false
+      required: [targetRef]
+      properties:
+        targetRef: { $ref: "#/components/schemas/TargetRef" }
+        mode: { type: string, enum: [Off, Observe, Block] }
+        level: { type: string, enum: [Relaxed, Balanced, Strict] }
+        onEngineError: { type: string, enum: [Allow, Deny] }
+        maxBodyBytes: { type: integer, minimum: 1, maximum: 1073741824 }
+        inspectBodyBytes: { type: integer, minimum: 1, maximum: 16777216 }
+        overInspectLimit: { type: string, enum: [Reject, InspectPrefix] }
+        semantic: { type: string, enum: [Off, Record, Combine, Block] }
+        unparsedBody: { type: string, enum: [Record, Block] }
+        malformedBody: { type: string, enum: [Scan, Block] }
+        ambiguousContentType: { type: string, enum: [Scan, Block] }
+        tooManyArguments: { type: string, enum: [Scan, Block] }
+        encodedBody: { type: string, enum: [Scan, Block] }
+        rawScan: { type: string, enum: [Off, Semantic] }
+        excludedRules:
+          type: array
+          maxItems: 1024
+          uniqueItems: true
+          items: { type: integer, minimum: 910000, maximum: 944999 }
+        excludedTargets:
+          type: array
+          maxItems: 1024
+          items:
+            type: object
+            additionalProperties: false
+            required: [rule, target]
+            properties:
+              rule: { type: integer, minimum: 910000, maximum: 944999 }
+              target:
+                type: string
+                maxLength: 256
+                pattern: '^(ARGS|ARGS_NAMES|REQUEST_COOKIES|REQUEST_COOKIES_NAMES|REQUEST_HEADERS):[A-Za-z0-9_.\-\[\]$@~:]+$'
+        excludedSemantic:
+          type: array
+          maxItems: 1024
+          items:
+            type: object
+            additionalProperties: false
+            required: [kind, target]
+            properties:
+              kind: { type: string, enum: [sqli, xss, path-traversal, file-inclusion, command-injection, template-injection] }
+              target:
+                type: string
+                maxLength: 256
+                pattern: '^(ARGS|ARGS_NAMES|REQUEST_COOKIES):[A-Za-z0-9_.\-\[\]$@~:]+$'
+        context:
+          description: The context layer (context.md). The definition is a ConfigMap the Gateway's installation mounts, in the proxies' namespace.
+          type: object
+          additionalProperties: false
+          properties:
+            mode: { type: string, enum: [Off, Record, Block] }
+            unknownParameters: { type: string, enum: [Allow, Record, Block] }
+            onFailure: { type: string, enum: [Skip, Reject] }
+            definition:
+              type: object
+              additionalProperties: false
+              required: [configMap, key]
+              properties:
+                configMap: { type: string, minLength: 1, maxLength: 253, pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$' }
+                key: { type: string, minLength: 1, maxLength: 253, pattern: '^[-._a-zA-Z0-9]+$' }
+                base: { type: string, maxLength: 256, pattern: '^(/[-._~a-zA-Z0-9]+)+$' }
+        behavior:
+          description: |
+            The behaviour layer (behavior.md). Taken whole from the most specific
+            policy that sets it. With mode On at least one of score, scan,
+            enumeration, login and rate is required (checked on the server).
+            Ban and Challenge hold for a source on every route of the gateway, so
+            a policy whose targetRef is a Namespace or an HTTPRoute may use them
+            only where the installation allows it (controlplane.behavior.routeActions);
+            otherwise the write is refused, and the audit marks any write that
+            sets them with affectsOtherRoutes.
+            Relaxing, for interfaces deciding when to ask for confirmation, is any
+            of: mode On to Off or the object removed; a threshold removed or
+            raised; an action weakened (Ban > Challenge > Record); a ban made
+            shorter; another login method or path, or fewer failure statuses; an
+            exempt network added; a rate rule removed (or renamed), its threshold
+            raised, its window shortened, its path narrowed (Prefix to Exact, a
+            longer prefix, another path), its methods narrowed or changed, its
+            action weakened (Ban > Challenge > Limit > Record), its ban made
+            shorter, or per changed from Network to Address. A behaviour object set
+            on top of a less specific one replaces it whole, rate rules included
+            (never merged by name), so any behaviour object may relax what it
+            replaces.
+            Rate rules reach the gateways only where the installation sets
+            controlplane.behavior.rate (the WAF module must take them); otherwise
+            they are accepted, reported on the route as not applied, and the
+            effective view gives rateApplied false. Limit holds on its own rule's
+            requests only, so any policy may use it; Challenge and Ban follow the
+            rule above.
+          type: object
+          additionalProperties: false
+          required: [mode]
+          properties:
+            mode: { type: string, enum: [Off, On] }
+            score: { $ref: "#/components/schemas/BehaviorThreshold" }
+            scan:
+              allOf: [{ $ref: "#/components/schemas/BehaviorThreshold" }]
+              description: threshold at most 32 (checked on the server).
+            enumeration: { $ref: "#/components/schemas/BehaviorThreshold" }
+            login:
+              type: object
+              additionalProperties: false
+              required: [threshold, action, method, path, failureStatuses]
+              properties:
+                threshold: { type: integer, minimum: 1, maximum: 4294967295 }
+                action: { type: string, enum: [Record, Challenge, Ban] }
+                banSeconds: { type: integer, minimum: 1, maximum: 86400, description: With Ban, and only with it. }
+                method: { type: string, pattern: '^[A-Z]{1,16}$' }
+                path: { type: string, maxLength: 1024, pattern: '^/[!"$-/0-9:->@-~]*$' }
+                failureStatuses:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  items: { type: integer, minimum: 300, maximum: 599 }
+            rate:
+              description: Request rate rules (behavior.md, section 13), at most 16, names unique.
+              type: array
+              maxItems: 16
+              items: { $ref: "#/components/schemas/BehaviorRate" }
+            exempt:
+              description: Networks as address/length, IPv4 written as IPv4, no bits set below the length, none wider than IPv4 /8 or IPv6 /32 (checked on the server).
+              type: array
+              maxItems: 256
+              uniqueItems: true
+              items: { type: string, maxLength: 43 }
+
+    BehaviorThreshold:
+      type: object
+      additionalProperties: false
+      required: [threshold, action]
+      properties:
+        threshold: { type: integer, minimum: 1, maximum: 4294967295 }
+        action: { type: string, enum: [Record, Challenge, Ban] }
+        banSeconds: { type: integer, minimum: 1, maximum: 86400, description: With Ban, and only with it. }
+
+    BehaviorRate:
+      type: object
+      additionalProperties: false
+      required: [name, path, threshold, windowSeconds, action]
+      properties:
+        name: { type: string, pattern: '^[a-z0-9-]{1,63}$' }
+        per: { type: string, enum: [Address, Network], default: Address, description: "Address counts a single address (an IPv6 /64); Network an IPv4 /24 or IPv6 /48." }
+        pathMatch: { type: string, enum: [Prefix, Exact], default: Prefix }
+        path: { type: string, maxLength: 1024, pattern: '^/[!"$-/0-9:->@-~]*$', description: Compared with the normalised path without its query. }
+        methods: { type: array, maxItems: 16, uniqueItems: true, items: { type: string, pattern: '^[A-Z]{1,16}$' }, description: All methods when unset. }
+        threshold: { type: integer, minimum: 1, maximum: 1000000 }
+        windowSeconds: { type: integer, minimum: 1, maximum: 3600 }
+        action: { type: string, enum: [Record, Limit, Challenge, Ban] }
+        banSeconds: { type: integer, minimum: 1, maximum: 86400, description: With Ban, and only with it. }
+
+    AccessPolicySpec:
+      description: The AccessPolicy CRD's spec, field for field; `null` answers 400.
+      type: object
+      additionalProperties: false
+      required: [targetRef]
+      properties:
+        targetRef: { $ref: "#/components/schemas/TargetRef" }
+        allow:
+          description: Absent means not set here; an empty list is refused (by the API server, which receives it as sent).
+          type: array
+          minItems: 1
+          maxItems: 1024
+          uniqueItems: true
+          items: { type: string, maxLength: 64 }
+        deny:
+          type: array
+          maxItems: 1024
+          uniqueItems: true
+          items: { type: string, maxLength: 64 }
+        allowGroups:
+          description: "IP groups whose entries join allow; set, it sets allow, even when the groups are empty (nobody). Each must be within reach (own namespace, or namespace empty; or the control plane's for a global group), exist, be sound and be named once, or the write answers 422; so does a 65th policy of a namespace naming groups."
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/IPGroupRef" }
+        denyGroups:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/IPGroupRef" }
+    IPGroupRef:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 253 }
+        namespace: { type: string, maxLength: 63, description: "Empty for the policy's own namespace, or the control plane's for a global group." }
+
+    IPGroupSpec:
+      type: object
+      additionalProperties: false
+      properties:
+        description: { type: string, maxLength: 256, description: Printable characters on one line. }
+        entries:
+          description: Addresses or prefixes without host bits, as in an access list.
+          type: array
+          maxItems: 1024
+          uniqueItems: true
+          items: { type: string, maxLength: 64 }
+    IPGroupCreate:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/CreateMeta" }
+        spec: { $ref: "#/components/schemas/IPGroupSpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    IPGroupReplace:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/ReplaceMeta" }
+        spec: { $ref: "#/components/schemas/IPGroupSpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    IPGroupUsage:
+      type: object
+      required: [usedBy, usedByCount, global]
+      properties:
+        usedBy:
+          description: "The access policies within reach that refer to the group (its own namespace's; any namespace's for a global one), and from which list; only those in namespaces where the caller may list access policies."
+          type: array
+          items:
+            type: object
+            required: [namespace, name, list]
+            properties:
+              namespace: { type: string }
+              name: { type: string }
+              list: { type: string, enum: [allow, deny] }
+        usedByCount: { type: integer, description: The references in usedBy, those the caller may list; the others are neither named nor counted. }
+        global: { type: boolean, description: The group is in the control plane's namespace. }
+        leftOut: { type: boolean, description: "Past the namespace's 64 groups (the newest are): not read, and policies naming it are invalid." }
+    IPGroup:
+      readOnly: true
+      allOf:
+        - { $ref: "#/components/schemas/IPGroupUsage" }
+        - type: object
+          required: [metadata, spec]
+          properties:
+            metadata: { $ref: "#/components/schemas/ObjectMeta" }
+            spec: { $ref: "#/components/schemas/IPGroupSpec" }
+    IPGroupSummary:
+      readOnly: true
+      allOf:
+        - { $ref: "#/components/schemas/IPGroupUsage" }
+        - type: object
+          required: [metadata, entries, sample]
+          properties:
+            metadata: { $ref: "#/components/schemas/ObjectMeta" }
+            description: { type: string }
+            entries: { type: integer }
+            sample: { type: array, maxItems: 3, items: { type: string }, description: "In canonical form. Reading the group gives the entries as written." }
+            entriesUnknown:
+              type: boolean
+              description: The group is past its namespace's 64 whose entries the control plane caches; entries and sample are not at hand here, reading the group gives them.
+    IPGroupList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/IPGroupSummary" } }
+        continue: { type: string }
+
+    Condition:
+      type: object
+      required: [type, status, reason]
+      properties:
+        type: { type: string }
+        status: { type: string, enum: ["True", "False", "Unknown"] }
+        reason: { type: string }
+        message: { type: string, maxLength: 1024 }
+
+    PolicyStatus:
+      type: object
+      readOnly: true
+      properties:
+        conditions:
+          type: array
+          items: { $ref: "#/components/schemas/Condition" }
+        targets:
+          description: "BackendPolicy: one entry per targetRef (target is kind/name or kind/name:section). BackendTLSPolicy: one per Gateway this control plane wrote status for (target is namespace/name); other implementations' entries are left out."
+          type: array
+          items:
+            type: object
+            properties:
+              target: { type: string }
+              conditions: { type: array, items: { $ref: "#/components/schemas/Condition" } }
+
+    ReadOnlyPolicy:
+      description: "A BackendPolicy, GatewayPolicy or BackendTLSPolicy as stored: the spec field for field as its CRD has it (it names Services and CA ConfigMaps, never their contents)."
+      type: object
+      readOnly: true
+      properties:
+        metadata: { $ref: "#/components/schemas/ObjectMeta" }
+        spec: { type: object }
+        status: { $ref: "#/components/schemas/PolicyStatus" }
+    ReadOnlyPolicyList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ReadOnlyPolicy" } }
+        continue: { type: string }
+
+    WAFPolicyCreate:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/CreateMeta" }
+        spec: { $ref: "#/components/schemas/WAFPolicySpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    WAFPolicyReplace:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/ReplaceMeta" }
+        spec: { $ref: "#/components/schemas/WAFPolicySpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    WAFPolicy:
+      type: object
+      readOnly: true
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/ObjectMeta" }
+        spec: { $ref: "#/components/schemas/WAFPolicySpec" }
+        status: { $ref: "#/components/schemas/PolicyStatus" }
+
+    AccessPolicyCreate:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/CreateMeta" }
+        spec: { $ref: "#/components/schemas/AccessPolicySpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    AccessPolicyReplace:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/ReplaceMeta" }
+        spec: { $ref: "#/components/schemas/AccessPolicySpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    AccessPolicy:
+      type: object
+      readOnly: true
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/ObjectMeta" }
+        spec: { $ref: "#/components/schemas/AccessPolicySpec" }
+        status: { $ref: "#/components/schemas/PolicyStatus" }
+
+    AuthPolicySpec:
+      description: |
+        The AuthPolicy CRD's spec. Read as stored, jwt and extAuth included;
+        written with oidc alone (docs/design/gateway-api.md, section 11a).
+      type: object
+      required: [targetRef]
+      properties:
+        targetRef:
+          type: object
+          additionalProperties: false
+          required: [group, kind, name]
+          properties:
+            group: { type: string, enum: [gateway.networking.k8s.io] }
+            kind: { type: string, enum: [HTTPRoute] }
+            name: { type: string, maxLength: 253 }
+        oidc: { type: object, description: "The CRD's oidc, field for field. No secret value is in it: clientSecretRef is a name." }
+        jwt: { type: object, readOnly: true }
+        extAuth: { type: object, readOnly: true }
+    AuthPolicyCreate:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/CreateMeta" }
+        spec: { $ref: "#/components/schemas/AuthPolicySpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    AuthPolicyReplace:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/ReplaceMeta" }
+        spec: { $ref: "#/components/schemas/AuthPolicySpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    AuthPolicy:
+      type: object
+      readOnly: true
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/ObjectMeta" }
+        spec: { $ref: "#/components/schemas/AuthPolicySpec" }
+        status: { $ref: "#/components/schemas/PolicyStatus" }
+    AuthPolicyList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AuthPolicy" } }
+        continue: { type: string }
+
+    WAFPolicyList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/WAFPolicy" } }
+        continue: { type: string, description: Signed by the server, bound to the caller and the query. }
+    AccessPolicyList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AccessPolicy" } }
+        continue: { type: string }
+
+    Listener:
+      type: object
+      properties:
+        name: { type: string }
+        port: { type: integer }
+        protocol: { type: string, description: "As written on the Gateway." }
+        hostname: { type: string }
+        served:
+          type: boolean
+          description: |
+            From the Gateway's status when its listener conditions are of the
+            current generation: Accepted, and Programmed true or only pending.
+            Until the status catches up, by protocol: HTTP, HTTPS and TCP, and
+            TLS in Passthrough mode, are served.
+        programmed: { type: boolean, description: "The listener's Programmed condition; absent while the status is of an older generation or has no entry for the listener." }
+        tlsMode: { type: string, enum: [Terminate, Passthrough], description: "HTTPS and TLS listeners only; Terminate when unset." }
+        clientValidation:
+          type: object
+          description: "HTTPS listeners only: the client certificate check spec.tls.frontend asks of the listener's port (its perPort entry, or the default), as written. Absent when none is asked."
+          properties:
+            mode: { type: string, description: "AllowValidOnly when unset; any other mode refuses the listener (see its conditions)." }
+            caCertificates: { type: array, items: { type: string }, description: "The CA ConfigMaps by name, namespace/name when in another namespace; never their contents." }
+        certificates: { type: array, items: { type: string }, description: "Names of the Secrets a terminating listener serves, namespace/name when in another namespace; never their contents." }
+        certificateExpiry: { type: array, items: { $ref: "#/components/schemas/Certificate" }, description: "In a single Gateway's view: when each certificate named expires. Never a key." }
+        routesFrom: { type: string, enum: [Same, All, Selector], description: "allowedRoutes.namespaces.from, Same when unset." }
+
+    RouteCreate:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/CreateMeta" }
+        spec: { $ref: "#/components/schemas/WizardRouteSpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    RouteReplace:
+      type: object
+      additionalProperties: false
+      required: [metadata, spec]
+      properties:
+        metadata: { $ref: "#/components/schemas/ReplaceMeta" }
+        spec: { $ref: "#/components/schemas/WizardRouteSpec" }
+        audit: { $ref: "#/components/schemas/AuditNote" }
+    WrittenRoute:
+      type: object
+      readOnly: true
+      properties:
+        metadata: { $ref: "#/components/schemas/ObjectMeta" }
+        spec: { type: object, description: The HTTPRoute spec as stored. }
+    WizardRouteSpec:
+      description: A subset of the HTTPRoute spec. Where the API server fills in a default, only that default is accepted.
+      type: object
+      additionalProperties: false
+      required: [parentRefs, rules]
+      properties:
+        parentRefs:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [name]
+            properties:
+              group: { type: string, enum: [gateway.networking.k8s.io] }
+              kind: { type: string, enum: [Gateway] }
+              namespace: { $ref: "#/components/schemas/DNSLabel" }
+              name: { $ref: "#/components/schemas/ObjectName" }
+              sectionName: { type: string, maxLength: 253 }
+              port: { type: integer, minimum: 1, maximum: 65535 }
+        hostnames: { type: array, maxItems: 16, items: { type: string, maxLength: 253, description: "A DNS name, perhaps *.-prefixed; not an address." } }
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: object
+            additionalProperties: false
+            required: [backendRefs]
+            properties:
+              matches:
+                type: array
+                maxItems: 8
+                items:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    path:
+                      type: object
+                      additionalProperties: false
+                      properties:
+                        type: { type: string, enum: [PathPrefix, Exact] }
+                        value: { type: string, maxLength: 1024, description: "Absolute; no ?, #, %, \\, spaces or //." }
+              backendRefs:
+                type: array
+                minItems: 1
+                maxItems: 4
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [name, port]
+                  properties:
+                    group: { type: string, enum: [""] }
+                    kind: { type: string, enum: [Service] }
+                    name: { $ref: "#/components/schemas/DNSLabel" }
+                    port: { type: integer, minimum: 1, maximum: 65535 }
+                    weight: { type: integer, minimum: 0, maximum: 1000000 }
+
+    Gateway:
+      type: object
+      readOnly: true
+      properties:
+        metadata: { $ref: "#/components/schemas/ObjectMeta" }
+        listeners: { type: array, items: { $ref: "#/components/schemas/Listener" } }
+        conditions:
+          description: As in Gateway status, nothing more.
+          type: array
+          items: { $ref: "#/components/schemas/Condition" }
+        configVersion: { type: string, description: This Gateway's own snapshot version; equal versions mean equal configuration. }
+        trustedProxies: { type: array, items: { type: string } }
+        trustedProxiesFrom: { type: string, enum: [gateway, platform], description: "gateway: its trusted-proxies annotation (empty trusts none); platform: the installation's defaults; absent: none trusted." }
+        proxies:
+          type: object
+          description: The replicas of the proxy Deployment this control plane made for the Gateway; absent when it made none or it could not be read.
+          required: [desired, ready]
+          properties:
+            desired: { type: integer, format: int32 }
+            ready: { type: integer, format: int32 }
+        pageLookLeftOut:
+          type: boolean
+          description: "True when the Gateway serves the module's default visitor pages because the installation's look would make its WAF configuration not valid (too long beside the rule files). Taken from the Gateway condition of type mxwaf.matrixplus.io/PageLook with status False and reason LeftOut, which is there only while that holds; absent otherwise. Judge by this field or that condition's type and reason, never by a message's words."
+    QuotaUse:
+      type: object
+      required: [kind, used, limit, over]
+      properties:
+        kind:
+          type: string
+          description: "routes (HTTPRoutes, GRPCRoutes, TLSRoutes and TCPRoutes together), wafpolicies, accesspolicies, backendpolicies, gatewaypolicies, authpolicies, backendtlspolicies, ipgroups, gateways; in total, gateways_total and access_entries_total. Others may be added: show what is not known by its name."
+        used: { type: integer, description: "Objects held, in effect or not; for access_entries_total, entries held." }
+        limit: { type: integer, description: "0 is no limit." }
+        over: { type: integer, description: "Objects left out (status OverQuota); for access_entries_total, routes closed (503) for their gateways' access budgets. A Gateway that cannot be served is not counted." }
+    QuotaView:
+      type: object
+      required: [namespaces]
+      properties:
+        namespaces:
+          type: array
+          items:
+            type: object
+            required: [namespace, quotas]
+            properties:
+              namespace: { type: string }
+              quotas: { type: array, items: { $ref: "#/components/schemas/QuotaUse" } }
+        total:
+          type: array
+          description: "Of the whole control plane: /quota alone."
+          items: { $ref: "#/components/schemas/QuotaUse" }
+    EventCounts:
+      type: object
+      required: [since, until, counts, partial]
+      properties:
+        since: { type: string, format: date-time }
+        until: { type: string, format: date-time }
+        counts:
+          type: object
+          required: [blocked, flagged, unjudged, total]
+          properties:
+            blocked: { type: integer, format: int64 }
+            flagged: { type: integer, format: int64, description: Would have blocked (observe mode). }
+            unjudged: { type: integer, format: int64, description: Events carrying a reason to pass or refuse without a judgement. }
+            total: { type: integer, format: int64 }
+        partial: { type: boolean, description: Some may be missing; see incomplete. }
+        incomplete: { type: array, items: { type: string } }
+    GatewayList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Gateway" } }
+        continue: { type: string }
+
+    Relaxation:
+      description: Where the effective setting is weaker than a less specific layer or the built-in default.
+      type: object
+      properties:
+        field: { type: string }
+        from: { type: string, description: "The setting it is weaker than, as text (numbers in decimal), or \"masked\" when that is a policy the caller may not read." }
+        to: { type: string, description: "The effective setting, as text; a list (rule ids, targets, classes, addresses) is \"masked\" when any policy it was merged from is one the caller may not read." }
+        against: { type: string, description: The less specific policy, by namespace only when the caller may not read it, or "defaults". }
+
+    EffectiveWAF:
+      description: The effective WAF settings of a rule, defaults applied. Parts from policies the caller may not read are masked.
+      type: object
+      properties:
+        mode: { type: string, enum: [Off, Observe, Block] }
+        level: { type: string, enum: [Relaxed, Balanced, Strict] }
+        onEngineError: { type: string, enum: [Allow, Deny] }
+        maxBodyBytes: { type: integer, description: 0 is no limit. }
+        inspectBodyBytes: { type: integer }
+        overInspectLimit: { type: string, enum: [Reject, InspectPrefix] }
+        semantic: { type: string, enum: [Off, Record, Combine, Block] }
+        unparsedBody: { type: string, enum: [Record, Block] }
+        malformedBody: { type: string, enum: [Scan, Block] }
+        ambiguousContentType: { type: string, enum: [Scan, Block] }
+        tooManyArguments: { type: string, enum: [Scan, Block] }
+        encodedBody: { type: string, enum: [Scan, Block] }
+        rawScan: { type: string, enum: [Off, Semantic] }
+        excludedRules:
+          description: Those the caller may see.
+          type: array
+          items: { type: integer }
+        excludedTargets:
+          description: Those the caller may see.
+          type: array
+          items:
+            type: object
+            required: [rule, target]
+            properties:
+              rule: { type: integer }
+              target: { type: string }
+        excludedSemantic:
+          description: Those the caller may see.
+          type: array
+          items:
+            type: object
+            required: [kind, target]
+            properties:
+              kind: { type: string }
+              target: { type: string }
+        excludedElsewhere: { type: boolean, description: Further rules, targets or semantic exclusions come from a policy the caller may not read. }
+        context:
+          type: object
+          properties:
+            mode: { type: string, enum: [Off, Record, Block] }
+            unknownParameters: { type: string, enum: [Allow, Record, Block] }
+            onFailure: { type: string, enum: [Skip, Reject] }
+            definition:
+              description: 'The definition, or "masked" when the policy that set it is one the caller may not read (its ConfigMap''s name says something of the platform).'
+              oneOf:
+                - { type: string, enum: [masked] }
+                - type: object
+                  properties:
+                    configMap: { type: string }
+                    key: { type: string }
+                    base: { type: string }
+        behavior:
+          description: The behaviour layer. Thresholds and exempt networks are given only when the policy that set them may be read; otherwise settings is "masked".
+          type: object
+          required: [mode]
+          properties:
+            mode: { type: string, enum: [Off, On] }
+            settings: { type: string, enum: [masked] }
+            score: { $ref: "#/components/schemas/BehaviorThreshold" }
+            scan: { $ref: "#/components/schemas/BehaviorThreshold" }
+            enumeration: { $ref: "#/components/schemas/BehaviorThreshold" }
+            login:
+              type: object
+              properties:
+                threshold: { type: integer }
+                action: { type: string, enum: [Record, Challenge, Ban] }
+                banSeconds: { type: integer }
+                method: { type: string }
+                path: { type: string }
+                failureStatuses: { type: array, items: { type: integer } }
+            rate: { type: array, items: { $ref: "#/components/schemas/BehaviorRate" } }
+            rateApplied: { type: boolean, description: Whether rate rules reach the gateways (controlplane.behavior.rate) on a route that is inspected. }
+            notInEffect: { type: string, description: "Set, with mode Off, when the policy switches the layer on with rate rules only and the data plane does not take them yet: the layer, the thresholds of less specific policies included, does not hold on the route." }
+            exempt: { type: array, items: { type: string } }
+
+    EffectiveAccess:
+      description: The effective access lists of a rule.
+      type: object
+      required: [allow]
+      properties:
+        allow:
+          description: "unset: everyone may pass the allow list; nobody: an empty list (file mode); listed: allowEntries; masked: restricted by a policy the caller may not read."
+          type: string
+          enum: [unset, nobody, listed, masked]
+        allowEntries: { type: array, items: { type: string }, description: Present exactly when allow is listed. }
+        deny: { type: array, items: { type: string }, description: Those the caller may see. }
+        deniedElsewhere: { type: boolean, description: Further addresses are denied by a policy the caller may not read. }
+
+    EffectiveRule:
+      description: One generated rule of a route on one Gateway.
+      type: object
+      readOnly: true
+      properties:
+        name: { type: string, description: "The generated rule, e.g. ns.route.r0-m0." }
+        state: { type: string, enum: [applied, degraded, unavailable, uninspected] }
+        reasons: { type: array, items: { type: string }, description: As in route status. }
+        waf: { $ref: "#/components/schemas/EffectiveWAF", description: Absent when state is unavailable or uninspected. }
+        access: { $ref: "#/components/schemas/EffectiveAccess", description: Absent when state is unavailable. }
+        origins:
+          description: For each field set by some policy, which one (by namespace only when the caller may not read it).
+          type: object
+          additionalProperties: { type: string }
+        relaxations: { type: array, items: { $ref: "#/components/schemas/Relaxation" } }
+
+    RouteAttachment:
+      type: object
+      properties:
+        gateway: { $ref: "#/components/schemas/ObjectRef" }
+        accepted: { type: boolean }
+        message: { type: string, description: As in route status. }
+        served: { type: boolean, description: "false when this replica has no configuration for the Gateway yet; rules are then left out, as unknown." }
+        sectionNames: { type: array, items: { type: string }, description: "The listeners the route names on this Gateway, sorted; absent when some parent entry names none (the route then attaches to every listener it fits)." }
+        rules: { type: array, items: { $ref: "#/components/schemas/EffectiveRule" }, description: Present exactly when served. }
+
+    Route:
+      type: object
+      readOnly: true
+      properties:
+        metadata: { $ref: "#/components/schemas/ObjectMeta" }
+        hostnames: { type: array, items: { type: string } }
+        attachments: { type: array, items: { $ref: "#/components/schemas/RouteAttachment" } }
+        spec: { $ref: "#/components/schemas/RouteSpecView" }
+        edit:
+          type: object
+          description: |
+            Whether the UI may change the route, by the same test a replace is
+            held to (the stored route fits WizardRouteSpec, the API server's
+            defaults allowed), so the editor never offers what the write
+            would refuse. Always false when the API serves reads only.
+          required: [editable]
+          properties:
+            editable: { type: boolean }
+            reason: { type: string, description: Why not, when not. }
+            wizardSpec: { $ref: "#/components/schemas/WizardRouteSpec", description: "When editable: the stored spec in the form a replace takes, to start the editor from." }
+
+    RouteSpecView:
+      description: |
+        What the HTTPRoute asks for, as the application pages show it. Header
+        and query parameter values, in matches and in header filters, are
+        left out: they may carry tokens, and the pages need only the names.
+        Retry and session persistence say only that a rule sets them.
+      type: object
+      readOnly: true
+      required: [rules]
+      properties:
+        rules:
+          type: array
+          items:
+            type: object
+            required: [matches, backends]
+            properties:
+              name: { type: string }
+              matches:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    path: { $ref: "#/components/schemas/RoutePathView" }
+                    method: { type: string }
+                    headers: { type: array, items: { type: string }, description: Names only. }
+                    queryParams: { type: array, items: { type: string }, description: Names only. }
+              backends: { type: array, items: { $ref: "#/components/schemas/RouteBackendView" } }
+              filters: { type: array, items: { $ref: "#/components/schemas/RouteFilterView" } }
+              timeouts:
+                type: object
+                properties:
+                  request: { type: string }
+                  backendRequest: { type: string }
+              retry: { type: boolean }
+              sessionPersistence: { type: boolean }
+    RoutePathView:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, description: "A match's type (PathPrefix when unset), or a path modifier's (ReplaceFullPath, ReplacePrefixMatch)." }
+        value: { type: string }
+    RouteBackendView:
+      type: object
+      required: [name]
+      properties:
+        group: { type: string, description: Absent for the core group. }
+        kind: { type: string, description: Absent for a Service. }
+        namespace: { type: string, description: Absent for the route's own namespace. }
+        name: { type: string }
+        port: { type: integer }
+        weight: { type: integer, description: As written; absent means the API server's default of 1. }
+        filters: { type: array, items: { type: string }, description: The backend's own filters, by type. }
+    RouteFilterView:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, description: "RequestRedirect, URLRewrite, RequestHeaderModifier, ResponseHeaderModifier, RequestMirror, CORS, ExternalAuth or ExtensionRef." }
+        scheme: { type: string, description: RequestRedirect. }
+        hostname: { type: string, description: RequestRedirect and URLRewrite. }
+        port: { type: integer, description: RequestRedirect. }
+        path: { $ref: "#/components/schemas/RoutePathView" }
+        statusCode: { type: integer, description: RequestRedirect. }
+        set: { type: array, items: { type: string }, description: "Header modifiers: the names set, never the values." }
+        add: { type: array, items: { type: string }, description: "Header modifiers: the names added, never the values." }
+        remove: { type: array, items: { type: string } }
+        backend: { $ref: "#/components/schemas/RouteBackendView" }
+        percent: { type: integer, description: RequestMirror. }
+        allowOrigins: { type: array, items: { type: string }, description: CORS. }
+        allowCredentials: { type: boolean, description: CORS. }
+        extension:
+          type: object
+          description: ExtensionRef.
+          properties:
+            group: { type: string }
+            kind: { type: string }
+            name: { type: string }
+
+    RouteSummary:
+      type: object
+      readOnly: true
+      properties:
+        kind: { type: string, enum: [GRPCRoute, TLSRoute, TCPRoute], description: Absent for an HTTPRoute. }
+        metadata: { $ref: "#/components/schemas/ObjectMeta" }
+        hostnames: { type: array, items: { type: string } }
+        gateways:
+          type: array
+          items:
+            type: object
+            properties:
+              gateway: { $ref: "#/components/schemas/ObjectRef" }
+              accepted: { type: boolean }
+              served: { type: boolean, description: "false when this replica has no configuration for the Gateway yet; the counts are then left out, as unknown." }
+              unavailableRules: { type: integer, description: Present exactly when served. }
+              degradedRules: { type: integer, description: Present exactly when served. }
+              uninspectedRules: { type: integer, description: "Present exactly when served; never for TLS and TCP routes, which forward without rules (served then says that the Gateway accepted the route and this replica has a configuration for it)." }
+              sectionNames: { type: array, items: { type: string }, description: "The listeners the route names, sorted; absent when some parent entry names none." }
+              wafModes: { type: array, items: { type: string }, description: "The WAF modes in effect over the route's rules that are neither unavailable nor uninspected, sorted, once each. HTTP and gRPC routes only, when served; absent when no rule is inspected." }
+    RouteSummaryList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/RouteSummary" } }
+        continue: { type: string }
+
+    RuleInventory:
+      description: Version 1 of the rule inventory; see rule-inventory.md. Passed through unchanged.
+      type: object
+      required: [version, sources, rules]
+      properties:
+        version: { type: integer, const: 1 }
+        sources:
+          type: array
+          items:
+            type: object
+            properties:
+              path: { type: string }
+              sha256: { type: string }
+        rules:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer }
+              phase: { type: integer }
+              tags: { type: array, items: { type: string } }
+              severity: { type: [integer, "null"] }
+              blocks: { type: boolean }
+              control: { type: boolean }
+              steers: { type: boolean }
+              removed: { type: boolean }
+              releases: { type: array, items: { type: string } }
+              agrees: { type: array, items: { type: string } }
+        not_running:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer }
+              reason: { type: string }

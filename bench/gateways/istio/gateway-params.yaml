@@ -1,0 +1,27 @@
+# What istiod applies to the Deployment and Service it makes for the Gateway
+# (spec.infrastructure.parametersRef): one replica, the benchmark's resources
+# on istio-proxy, a ClusterIP Service, no autoscaler.
+# Source: https://istio.io/latest/docs/tasks/traffic-management/ingress/gateway-api/
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bench-gateway-params
+  namespace: ${GW_NS}
+  labels: { mxwaf-bench: "true" }
+data:
+  deployment: |
+    spec:
+      replicas: 1
+      template:
+        metadata:
+          annotations:
+            proxy.istio.io/config: '{"concurrency": ${WORKERS}}'
+        spec:
+          containers:
+          - name: istio-proxy
+            resources:
+              requests: { cpu: "${DATAPLANE_CPU}", memory: "${DATAPLANE_MEMORY}" }
+              limits: { cpu: "${DATAPLANE_CPU}", memory: "${DATAPLANE_MEMORY}" }
+  service: |
+    spec:
+      type: ClusterIP

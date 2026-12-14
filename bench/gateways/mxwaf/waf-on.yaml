@@ -1,0 +1,14 @@
+# WAF on, blocking, with the installation's default rule set (OWASP CRS
+# v4.30.0 as shipped in the gateway image) at level Balanced, written out:
+# paranoia level 1, inbound threshold 5, the settings gateways/coraza/setup.conf
+# gives Coraza.
+apiVersion: mxwaf.matrixplus.io/v1alpha1
+kind: WAFPolicy
+metadata:
+  name: bench
+  namespace: ${GW_NS}
+  labels: { mxwaf-bench: "true" }
+spec:
+  targetRef: { group: gateway.networking.k8s.io, kind: Gateway, name: ${GW_NAME} }
+  mode: Block
+  level: Balanced

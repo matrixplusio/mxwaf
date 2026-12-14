@@ -1,0 +1,45 @@
+# The data plane: one replica of the OSS image, the benchmark's resources and
+# workers, access logs off, ClusterIP. Settings from Kong's performance guide:
+# explicit worker count matching the CPU limit, proxy_access_log off.
+# Sources: https://developer.konghq.com/gateway/performance/optimize/
+#          https://developer.konghq.com/operator/dataplanes/how-to/set-dataplane-image/
+# GatewayConfiguration v2beta1 is the storage version in the chart's CRD, and
+# these fields are in its schema; not run yet.
+apiVersion: gateway-operator.konghq.com/v2beta1
+kind: GatewayConfiguration
+metadata:
+  name: bench
+  namespace: ${GW_NS}
+  labels: { mxwaf-bench: "true" }
+spec:
+  dataPlaneOptions:
+    deployment:
+      replicas: 1
+      podTemplateSpec:
+        spec:
+          containers:
+          - name: proxy
+            image: ${KONG_IMAGE}
+            env:
+            - { name: KONG_NGINX_WORKER_PROCESSES, value: "${WORKERS}" }
+            - { name: KONG_PROXY_ACCESS_LOG, value: "off" }
+            resources:
+              requests: { cpu: "${DATAPLANE_CPU}", memory: "${DATAPLANE_MEMORY}" }
+              limits: { cpu: "${DATAPLANE_CPU}", memory: "${DATAPLANE_MEMORY}" }
+    network:
+      services:
+        ingress:
+          type: ClusterIP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: bench-kong
+  labels: { mxwaf-bench: "true" }
+spec:
+  controllerName: konghq.com/gateway-operator
+  parametersRef:
+    group: gateway-operator.konghq.com
+    kind: GatewayConfiguration
+    name: bench
+    namespace: ${GW_NS}

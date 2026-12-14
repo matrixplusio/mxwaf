@@ -1,0 +1,16 @@
+# apache/apisix-ingress-controller chart 1.4.1 (controller 2.2.0).
+crds:
+  gatewayAPI:
+    # Off: would render Gateway API v1.6.0 standard CRDs over ours.
+    enabled: false
+config:
+  provider:
+    type: apisix-standalone
+gatewayProxy:
+  # The GatewayProxy is ours (class.yaml), with the per-run admin key.
+  createDefault: false
+deployment:
+  replicas: 1
+  resources:
+    requests: { cpu: 500m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }

@@ -1,0 +1,737 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: wafpolicies.mxwaf.matrixplus.io
+spec:
+  group: mxwaf.matrixplus.io
+  names:
+    categories:
+    - mxwaf
+    kind: WAFPolicy
+    listKind: WAFPolicyList
+    plural: wafpolicies
+    singular: wafpolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetRef.kind
+      name: Target
+      type: string
+    - jsonPath: .spec.mode
+      name: Mode
+      type: string
+    - jsonPath: .spec.level
+      name: Level
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: WAFPolicy attaches WAF behaviour to a Gateway, a namespace or
+          an HTTPRoute.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              WAFPolicySpec is the desired WAF behaviour for the target. An omitted
+              field is inherited from the next less specific policy and finally from the
+              built-in defaults.
+            properties:
+              ambiguousContentType:
+                description: |-
+                  AmbiguousContentType is the same for an unknown, repeated or missing
+                  Content-Type.
+                enum:
+                - Scan
+                - Block
+                type: string
+              behavior:
+                description: |-
+                  Behavior counts what each source does over a window and acts at a
+                  threshold (docs/design/behavior.md). It is taken whole from the most
+                  specific policy that sets it: thresholds from different layers would
+                  make a set nobody wrote.
+                properties:
+                  enumeration:
+                    description: |-
+                      BehaviorThreshold is a count within the window and what reaching it does.
+                      The scan threshold is at most 32, the distinct rules the module keeps per
+                      source.
+                    properties:
+                      action:
+                        description: |-
+                          BehaviorAction is what a threshold does when a source reaches it: Record
+                          only reports, Challenge asks for a proof-of-work pass, Ban refuses the
+                          source for banSeconds.
+                        enum:
+                        - Record
+                        - Challenge
+                        - Ban
+                        type: string
+                      banSeconds:
+                        description: BanSeconds is set with Ban, and only with it.
+                        format: int64
+                        maximum: 86400
+                        minimum: 1
+                        type: integer
+                      threshold:
+                        format: int64
+                        maximum: 4294967295
+                        minimum: 1
+                        type: integer
+                    required:
+                    - action
+                    - threshold
+                    type: object
+                    x-kubernetes-validations:
+                    - message: banSeconds goes with Ban, and only with it
+                      rule: 'self.action == ''Ban'' ? has(self.banSeconds) : !has(self.banSeconds)'
+                  exempt:
+                    description: |-
+                      Exempt networks are neither counted nor acted on; their requests are
+                      still inspected.
+                    items:
+                      maxLength: 43
+                      type: string
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-type: set
+                  login:
+                    description: |-
+                      BehaviorLogin counts a route's failed logins: requests with this method
+                      and path answered with one of the failure statuses.
+                    properties:
+                      action:
+                        description: |-
+                          BehaviorAction is what a threshold does when a source reaches it: Record
+                          only reports, Challenge asks for a proof-of-work pass, Ban refuses the
+                          source for banSeconds.
+                        enum:
+                        - Record
+                        - Challenge
+                        - Ban
+                        type: string
+                      banSeconds:
+                        format: int64
+                        maximum: 86400
+                        minimum: 1
+                        type: integer
+                      failureStatuses:
+                        items:
+                          format: int32
+                          maximum: 599
+                          minimum: 300
+                          type: integer
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                      method:
+                        pattern: ^[A-Z]{1,16}$
+                        type: string
+                      path:
+                        description: |-
+                          Path is matched as written: printable, without spaces, a query or a
+                          fragment.
+                        maxLength: 1024
+                        pattern: ^/[!"$-/0-9:->@-~]*$
+                        type: string
+                      threshold:
+                        format: int64
+                        maximum: 4294967295
+                        minimum: 1
+                        type: integer
+                    required:
+                    - action
+                    - failureStatuses
+                    - method
+                    - path
+                    - threshold
+                    type: object
+                    x-kubernetes-validations:
+                    - message: banSeconds goes with Ban, and only with it
+                      rule: 'self.action == ''Ban'' ? has(self.banSeconds) : !has(self.banSeconds)'
+                  mode:
+                    description: BehaviorMode switches the behaviour layer on a route.
+                    enum:
+                    - "Off"
+                    - "On"
+                    type: string
+                  rate:
+                    description: |-
+                      Rate rules count every request; the list is taken whole with the rest
+                      of the layer, never merged by name across policies.
+                    items:
+                      description: |-
+                        BehaviorRate counts every request a source sends to some paths within a
+                        window, clean ones included (docs/design/behavior.md, section 13).
+                      properties:
+                        action:
+                          description: |-
+                            RateAction is what a rate rule does to a source over its threshold:
+                            Record only reports, Limit answers 429 on this rule's requests while the
+                            count is over, Challenge and Ban are those of the thresholds.
+                          enum:
+                          - Record
+                          - Limit
+                          - Challenge
+                          - Ban
+                          type: string
+                        banSeconds:
+                          format: int64
+                          maximum: 86400
+                          minimum: 1
+                          type: integer
+                        methods:
+                          description: Methods are those counted; all when unset.
+                          items:
+                            pattern: ^[A-Z]{1,16}$
+                            type: string
+                          maxItems: 16
+                          type: array
+                          x-kubernetes-list-type: set
+                        name:
+                          description: Name keeps a rule's counts across changes of
+                            its threshold or window.
+                          pattern: ^[a-z0-9-]{1,63}$
+                          type: string
+                        path:
+                          description: |-
+                            Path is compared with the normalised path without its query:
+                            printable, without spaces, a query or a fragment.
+                          maxLength: 1024
+                          pattern: ^/[!"$-/0-9:->@-~]*$
+                          type: string
+                        pathMatch:
+                          default: Prefix
+                          description: PathMatch is how a rate rule's path is compared.
+                          enum:
+                          - Prefix
+                          - Exact
+                          type: string
+                        per:
+                          default: Address
+                          description: |-
+                            Per is Address unless set: counting by network would hold back the
+                            ordinary users behind one carrier NAT or company egress too.
+                          enum:
+                          - Address
+                          - Network
+                          type: string
+                        threshold:
+                          format: int64
+                          maximum: 1000000
+                          minimum: 1
+                          type: integer
+                        windowSeconds:
+                          format: int64
+                          maximum: 3600
+                          minimum: 1
+                          type: integer
+                      required:
+                      - action
+                      - name
+                      - path
+                      - threshold
+                      - windowSeconds
+                      type: object
+                      x-kubernetes-validations:
+                      - message: banSeconds goes with Ban, and only with it
+                        rule: 'self.action == ''Ban'' ? has(self.banSeconds) : !has(self.banSeconds)'
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  scan:
+                    description: |-
+                      BehaviorThreshold is a count within the window and what reaching it does.
+                      The scan threshold is at most 32, the distinct rules the module keeps per
+                      source.
+                    properties:
+                      action:
+                        description: |-
+                          BehaviorAction is what a threshold does when a source reaches it: Record
+                          only reports, Challenge asks for a proof-of-work pass, Ban refuses the
+                          source for banSeconds.
+                        enum:
+                        - Record
+                        - Challenge
+                        - Ban
+                        type: string
+                      banSeconds:
+                        description: BanSeconds is set with Ban, and only with it.
+                        format: int64
+                        maximum: 86400
+                        minimum: 1
+                        type: integer
+                      threshold:
+                        format: int64
+                        maximum: 4294967295
+                        minimum: 1
+                        type: integer
+                    required:
+                    - action
+                    - threshold
+                    type: object
+                    x-kubernetes-validations:
+                    - message: banSeconds goes with Ban, and only with it
+                      rule: 'self.action == ''Ban'' ? has(self.banSeconds) : !has(self.banSeconds)'
+                  score:
+                    description: |-
+                      BehaviorThreshold is a count within the window and what reaching it does.
+                      The scan threshold is at most 32, the distinct rules the module keeps per
+                      source.
+                    properties:
+                      action:
+                        description: |-
+                          BehaviorAction is what a threshold does when a source reaches it: Record
+                          only reports, Challenge asks for a proof-of-work pass, Ban refuses the
+                          source for banSeconds.
+                        enum:
+                        - Record
+                        - Challenge
+                        - Ban
+                        type: string
+                      banSeconds:
+                        description: BanSeconds is set with Ban, and only with it.
+                        format: int64
+                        maximum: 86400
+                        minimum: 1
+                        type: integer
+                      threshold:
+                        format: int64
+                        maximum: 4294967295
+                        minimum: 1
+                        type: integer
+                    required:
+                    - action
+                    - threshold
+                    type: object
+                    x-kubernetes-validations:
+                    - message: banSeconds goes with Ban, and only with it
+                      rule: 'self.action == ''Ban'' ? has(self.banSeconds) : !has(self.banSeconds)'
+                required:
+                - mode
+                type: object
+                x-kubernetes-validations:
+                - message: mode On needs at least one of score, scan, enumeration,
+                    login and rate
+                  rule: self.mode != 'On' || has(self.score) || has(self.scan) ||
+                    has(self.enumeration) || has(self.login) || (has(self.rate) &&
+                    size(self.rate) > 0)
+                - message: the scan threshold is at most 32
+                  rule: '!has(self.scan) || self.scan.threshold <= 32'
+              context:
+                description: |-
+                  Context checks requests against an interface definition
+                  (docs/design/context.md).
+                properties:
+                  definition:
+                    description: |-
+                      DefinitionRef names an OpenAPI 3.0 or 3.1 definition, as JSON, in a
+                      ConfigMap of the Gateway's namespace. The platform provides these: the
+                      ConfigMap must be immutable and one the Gateway's installation mounts.
+                    properties:
+                      base:
+                        description: Base is the prefix before the definition's paths,
+                          such as /api.
+                        maxLength: 256
+                        pattern: ^(/[-._~a-zA-Z0-9]+)+$
+                        type: string
+                      configMap:
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                        type: string
+                      key:
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[-._a-zA-Z0-9]+$
+                        type: string
+                    required:
+                    - configMap
+                    - key
+                    type: object
+                  mode:
+                    description: |-
+                      ContextMode is what the context layer does with a request that does not
+                      fit the definition: Off does not check, Record reports it, Block refuses
+                      it.
+                    enum:
+                    - "Off"
+                    - Record
+                    - Block
+                    type: string
+                  onFailure:
+                    description: |-
+                      OnFailure is what the route does when its definition cannot be had, is
+                      refused or cannot be checked, as the control plane sees it: Skip, the
+                      default, goes without the layer and reports it; Reject answers 503, and
+                      also when the route has no usable WAF configuration at all. Reject does
+                      not reach a definition only a proxy cannot read, whose route still goes
+                      without the layer, counted as context-unavailable; nor a policy that is
+                      itself rejected, even over another field, whose setting is then unknown.
+                      It inherits: set on a Gateway or namespace, it closes every route below
+                      that goes unchecked, not only those that named it.
+                    enum:
+                    - Skip
+                    - Reject
+                    type: string
+                  unknownParameters:
+                    description: |-
+                      UnknownParameters applies under Block; Record by default, since many
+                      definitions are incomplete.
+                    enum:
+                    - Allow
+                    - Record
+                    - Block
+                    type: string
+                type: object
+              encodedBody:
+                description: |-
+                  EncodedBody is the same for a body with a Content-Encoding, which is
+                  not decompressed.
+                enum:
+                - Scan
+                - Block
+                type: string
+              excludedRules:
+                description: |-
+                  ExcludedRules are ids of detection rules that are not evaluated. They
+                  add up with those of less specific policies.
+                items:
+                  format: int64
+                  maximum: 944999
+                  minimum: 910000
+                  type: integer
+                maxItems: 1024
+                type: array
+                x-kubernetes-list-type: set
+              excludedSemantic:
+                description: |-
+                  ExcludedSemantic keep semantic findings of one attack kind on one
+                  named parameter or cookie from blocking, for a value the semantic
+                  layer misjudges; they are still reported. They add up with those of
+                  less specific policies.
+                items:
+                  description: SemanticExclusion names an attack kind and the value
+                    it is not blocked on.
+                  properties:
+                    kind:
+                      enum:
+                      - sqli
+                      - xss
+                      - path-traversal
+                      - file-inclusion
+                      - command-injection
+                      - template-injection
+                      type: string
+                    target:
+                      description: |-
+                        Target is COLLECTION:name with COLLECTION one of ARGS, ARGS_NAMES and
+                        REQUEST_COOKIES, the values the semantic layer reads, and the name
+                        written out; or RAW_BODY:all, the scan of bodies that cannot be read, as a
+                        whole. ARGS:name reaches that scan only on a body declared as a form.
+                        Names match without regard to case.
+                      maxLength: 256
+                      pattern: ^(RAW_BODY:all|(ARGS|ARGS_NAMES|REQUEST_COOKIES):[A-Za-z0-9_.\-\[\]$@~:]+)$
+                      type: string
+                  required:
+                  - kind
+                  - target
+                  type: object
+                maxItems: 1024
+                type: array
+                x-kubernetes-list-map-keys:
+                - kind
+                - target
+                x-kubernetes-list-type: map
+              excludedTargets:
+                description: |-
+                  ExcludedTargets keep one rule from reading one named parameter,
+                  cookie or header, for a value the rule misjudges. They add up with
+                  those of less specific policies. A target excluded from a rule of an
+                  attack class also keeps that class's semantic findings on the value
+                  from blocking.
+                items:
+                  description: ExcludedTarget names a rule and the value it no longer
+                    reads.
+                  properties:
+                    rule:
+                      description: Rule is the id of a detection rule.
+                      format: int64
+                      maximum: 944999
+                      minimum: 910000
+                      type: integer
+                    target:
+                      description: |-
+                        Target is COLLECTION:name with COLLECTION one of ARGS, ARGS_NAMES,
+                        REQUEST_COOKIES, REQUEST_COOKIES_NAMES and REQUEST_HEADERS, and the
+                        name written out; patterns are not accepted. Names match without
+                        regard to case, as the engine compares them.
+                      maxLength: 256
+                      pattern: ^(ARGS|ARGS_NAMES|REQUEST_COOKIES|REQUEST_COOKIES_NAMES|REQUEST_HEADERS):[A-Za-z0-9_.\-\[\]$@~:]+$
+                      type: string
+                  required:
+                  - rule
+                  - target
+                  type: object
+                maxItems: 1024
+                type: array
+                x-kubernetes-list-map-keys:
+                - rule
+                - target
+                x-kubernetes-list-type: map
+              inspectBodyBytes:
+                description: 'InspectBodyBytes: at most this much of the body is inspected.'
+                format: int64
+                maximum: 16777216
+                minimum: 1
+                type: integer
+              level:
+                description: Level is the protection level.
+                enum:
+                - Relaxed
+                - Balanced
+                - Strict
+                type: string
+              malformedBody:
+                description: |-
+                  MalformedBody is what happens to a body its Content-Type's parser
+                  cannot read: Scan, the default, checks its raw content and blocks only
+                  on a finding; Block refuses it.
+                enum:
+                - Scan
+                - Block
+                type: string
+              maxBodyBytes:
+                description: |-
+                  MaxBodyBytes: a longer request body is rejected outright. Without it,
+                  on any layer, there is no limit: what is past inspectBodyBytes is
+                  forwarded unbuffered.
+                format: int64
+                maximum: 1073741824
+                minimum: 1
+                type: integer
+              mode:
+                description: Mode is how a WAF policy acts on what it detects.
+                enum:
+                - "Off"
+                - Observe
+                - Block
+                type: string
+              onEngineError:
+                description: FailureMode is what happens to a request the engine failed
+                  on.
+                enum:
+                - Allow
+                - Deny
+                type: string
+              overInspectLimit:
+                description: |-
+                  OverInspectLimit is what happens to a body over inspectBodyBytes:
+                  InspectPrefix, the default, inspects the start and forwards the rest
+                  unseen; Reject treats the excess as a hit of a dedicated rule.
+                enum:
+                - Reject
+                - InspectPrefix
+                type: string
+              rawScan:
+                description: |-
+                  RawScan is what scans raw content under Scan: Semantic, the default,
+                  has the semantic analysers do so; Off leaves it unscanned.
+                enum:
+                - "Off"
+                - Semantic
+                type: string
+              semantic:
+                description: |-
+                  Semantic is what the analysers that parse SQL, script, shell, path
+                  and template syntax in request values do: Off does not run them,
+                  Record reports what they find and leaves the decision to the rules,
+                  Combine blocks when they and a rule of the same attack class agree,
+                  Block lets a high-confidence finding block on its own. Excluding any
+                  one rule of an attack class keeps all of that class's semantic
+                  findings from blocking, on the routes the exclusion applies to.
+                enum:
+                - "Off"
+                - Record
+                - Combine
+                - Block
+                type: string
+              targetRef:
+                description: |-
+                  TargetRef names what a policy is attached to. It has no namespace: a
+                  policy only reaches objects in its own namespace.
+
+                  The rule avoids an empty string literal on purpose: gofmt rewrites two
+                  adjacent quotes in a comment into one typographic quote, which breaks it.
+                properties:
+                  group:
+                    description: |-
+                      Group is "gateway.networking.k8s.io" for a Gateway or HTTPRoute and
+                      empty for a Namespace.
+                    maxLength: 253
+                    type: string
+                  kind:
+                    enum:
+                    - Gateway
+                    - HTTPRoute
+                    - Namespace
+                    type: string
+                  name:
+                    description: |-
+                      Name of the Gateway or HTTPRoute. Must be empty for a Namespace, which
+                      always means the policy's own namespace.
+                    maxLength: 253
+                    type: string
+                required:
+                - kind
+                type: object
+                x-kubernetes-validations:
+                - message: a Namespace target takes no group and no name; a Gateway
+                    or HTTPRoute target needs group gateway.networking.k8s.io and
+                    a name
+                  rule: 'self.kind == ''Namespace'' ? (!has(self.group) || size(self.group)
+                    == 0) && (!has(self.name) || size(self.name) == 0) : (has(self.group)
+                    && self.group == ''gateway.networking.k8s.io'' && has(self.name)
+                    && size(self.name) > 0)'
+              tooManyArguments:
+                description: |-
+                  TooManyArguments is the same for more arguments, or deeper nesting,
+                  than are read.
+                enum:
+                - Scan
+                - Block
+                type: string
+              unparsedBody:
+                description: |-
+                  UnparsedBody is what happens to a body in a format no parser reads:
+                  Record, the default, lets it through and records it.
+                enum:
+                - Record
+                - Block
+                type: string
+              waitingRoom:
+                description: |-
+                  WaitingRoom limits how many people are on the route at once and lets
+                  the others in first come, first served (docs/design/waiting-room.md).
+                  Taken whole from the most specific policy that sets it.
+                properties:
+                  activeUsers:
+                    description: |-
+                      ActiveUsers is how many may be on the route at once, across all of
+                      the Gateway's proxies, each counting its share. 0 turns off a waiting
+                      room set on a broader layer.
+                    format: int64
+                    maximum: 1000000
+                    minimum: 0
+                    type: integer
+                  idleTimeout:
+                    description: |-
+                      IdleTimeout is how long without a request before someone counts as
+                      gone and frees a place: 1m to 1h, 5m by default.
+                    pattern: ^([0-9]{1,5}(h|m|s|ms)){1,4}$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: idleTimeout is 1m to 1h
+                      rule: duration(self) >= duration('1m') && duration(self) <=
+                        duration('1h')
+                required:
+                - activeUsers
+                type: object
+            required:
+            - targetRef
+            type: object
+            x-kubernetes-validations:
+            - message: inspectBodyBytes must not exceed maxBodyBytes
+              rule: '!has(self.inspectBodyBytes) || !has(self.maxBodyBytes) || self.inspectBodyBytes
+                <= self.maxBodyBytes'
+          status:
+            description: WAFPolicyStatus reports whether the policy is in effect.
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

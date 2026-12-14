@@ -1,0 +1,13 @@
+# Measures the semantic layer alone by calling the engine directly. Outside
+# the workspace on purpose: an evaluation tool, nothing the product builds.
+[package]
+name = "semantic-eval"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+mxwaf-engine = { path = "../../../../crates/engine" }
+mxwaf-rules = { path = "../../../../crates/rules" }

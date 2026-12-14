@@ -1,0 +1,100 @@
+# One pod: the gateway, the Core Rule Set's test backend and the regression
+# tool, sharing the gateway's log. Everything lives in its own namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mxwaf-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e
+  namespace: mxwaf-test
+  labels:
+    app.kubernetes.io/name: mxwaf-e2e
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  volumes:
+    - name: logs
+      emptyDir: {}
+  containers:
+    - name: gateway
+      image: mxwaf-gateway-e2e:local
+      imagePullPolicy: Never
+      # The tool reads a test's log lines right after the test, and counts a
+      # line it had to wait for as part of the next test. Envoy writes its
+      # standard error at once but flushes a log file on a timer, so the file
+      # is filled from standard error. One worker keeps the lines in order.
+      # This also bypasses the image's entrypoint script, which wants root.
+      command: ["/bin/sh", "-c"]
+      args:
+        - exec envoy --config-path /etc/mxwaf/envoy.yaml --concurrency 1 2>>/logs/envoy.log
+      ports:
+        - containerPort: 8080
+      readinessProbe:
+        tcpSocket:
+          port: 8080
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { memory: 1Gi }
+      securityContext: &locked
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: logs
+          mountPath: /logs
+    - name: backend
+      image: ghcr.io/coreruleset/albedo:0.3.0@sha256:843ed01d28f48b594dcc0278ea9403175a0bf40ec065432040b796f589e89507
+      args: ["--port", "8081"]
+      resources:
+        requests: { cpu: 50m, memory: 32Mi }
+        limits: { memory: 128Mi }
+      securityContext: *locked
+    # Runs the regression once and exits; its report is this container's log.
+    - name: runner
+      image: mxwaf-ftw-e2e:local
+      imagePullPolicy: Never
+      command: ["/bin/sh", "-c"]
+      args:
+        - >-
+          exec ftw run --dir /e2e/tests --config /e2e/.ftw.yaml
+          --overrides /e2e/overrides.yaml
+          --wait-for-host http://127.0.0.1:8080/ --wait-for-timeout 60s
+          $FTW_ARGS
+      env:
+        - name: FTW_ARGS
+          valueFrom:
+            configMapKeyRef:
+              name: ftw-args
+              key: args
+              optional: true
+      resources:
+        requests: { cpu: 100m, memory: 64Mi }
+        limits: { memory: 512Mi }
+      securityContext: *locked
+      volumeMounts:
+        - name: logs
+          mountPath: /logs
+    # Makes the gateway's log file readable with `kubectl logs`.
+    - name: gateway-log
+      image: mxwaf-gateway-e2e:local
+      imagePullPolicy: Never
+      command: ["tail", "-n", "+1", "-F", "/logs/envoy.log", "/logs/events.jsonl"]
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { memory: 64Mi }
+      securityContext: *locked
+      volumeMounts:
+        - name: logs
+          mountPath: /logs
+          readOnly: true

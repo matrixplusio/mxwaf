@@ -1,0 +1,35 @@
+{{- with .Values.ipGroups.admission }}
+{{- if .enabled }}
+{{- if not ($.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy") }}
+{{- fail "ipGroups.admission.enabled needs ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1, Kubernetes 1.30 or later)" }}
+{{- end }}
+---
+# An IP group entry is an address or prefix: at most this many characters,
+# so that no spelling of one takes several times its room.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "mxwaf.cp" $ }}-ipgroup-entries
+  labels: {{- include "mxwaf.labels" $ | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["mxwaf.matrixplus.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["ipgroups"]
+  validations:
+    - expression: "!has(object.spec.entries) || object.spec.entries.all(e, size(e) <= {{ int .maxEntryLength }})"
+      message: "an IP group entry is at most {{ int .maxEntryLength }} characters"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "mxwaf.cp" $ }}-ipgroup-entries
+  labels: {{- include "mxwaf.labels" $ | nindent 4 }}
+spec:
+  policyName: {{ include "mxwaf.cp" $ }}-ipgroup-entries
+  validationActions: [Deny]
+{{- end }}
+{{- end }}

@@ -1,0 +1,45 @@
+static_resources:
+  listeners:
+    - name: ingress
+      address: {socket_address: {address: 0.0.0.0, port_value: 8080}}
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress
+                use_remote_address: true
+                route_config:
+                  virtual_hosts:
+                    - name: all
+                      domains: ["*"]
+                      routes:
+                        - match: {prefix: "/"}
+                          route: {cluster: backend}
+                http_filters:
+                  - name: mxwaf
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+                      dynamic_module_config: {name: mxwaf, do_not_close: true}
+                      filter_name: mxwaf
+                      filter_config:
+                        "@type": type.googleapis.com/google.protobuf.StringValue
+                        value: |
+                          version 1
+                          rules /etc/mxwaf/crs/crs-setup.conf
+                          rules /etc/mxwaf/crs/rules
+                          mode block
+                          inspect_body_bytes 131072
+                          max_body_bytes 1048576
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: backend
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint: {address: {socket_address: {address: mxwaf-bench-backend, port_value: 80}}}

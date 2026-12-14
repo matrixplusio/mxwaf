@@ -1,0 +1,4 @@
+/* The mark's two inks, set per theme in tokens.css. */
+.mx-logo { display: block; flex: none; }
+.mx-logo .ink { fill: var(--logo-ink); }
+.mx-logo .red { fill: var(--logo-red); }

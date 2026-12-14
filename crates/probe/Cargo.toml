@@ -1,0 +1,17 @@
+[package]
+name = "mxwaf-probe"
+description = "The gateway's readiness probe over the admin socket / 经 admin socket 检查网关是否就绪"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mxwaf-probe"
+path = "src/main.rs"
+
+# None: it runs in the gateway image, next to Envoy, and asks one question.
+[dependencies]

@@ -1,0 +1,75 @@
+# The routes every gateway gets, in bench-demo, attached to the Gateway
+# ${GW_NS}/${GW_NAME}. Only documentation host names are used.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: bench
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  parentRefs:
+  - { group: gateway.networking.k8s.io, kind: Gateway, namespace: ${GW_NS}, name: ${GW_NAME} }
+  hostnames: [bench.example.com, ws.example.com]
+  rules:
+  - matches: [{ path: { type: PathPrefix, value: / } }]
+    backendRefs: [{ group: "", kind: Service, name: backend, port: 8080, weight: 1 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: bench-h2
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  parentRefs:
+  - { group: gateway.networking.k8s.io, kind: Gateway, namespace: ${GW_NS}, name: ${GW_NAME}, sectionName: https }
+  hostnames: [h2.example.com]
+  rules:
+  - matches: [{ path: { type: PathPrefix, value: / } }]
+    backendRefs: [{ group: "", kind: Service, name: backend-h2c, port: 8080, weight: 1 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: bench-grpc
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  parentRefs:
+  - { group: gateway.networking.k8s.io, kind: Gateway, namespace: ${GW_NS}, name: ${GW_NAME}, sectionName: https }
+  hostnames: [grpc.example.com]
+  rules:
+  - backendRefs: [{ group: "", kind: Service, name: backend-grpc, port: 9090, weight: 1 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  parentRefs:
+  - { group: gateway.networking.k8s.io, kind: Gateway, namespace: ${GW_NS}, name: ${GW_NAME} }
+  hostnames: [shop.example.com]
+  rules:
+  - matches: [{ path: { type: PathPrefix, value: /api/login } }]
+    backendRefs: [{ group: "", kind: Service, name: demo-auth, port: 8080, weight: 1 }]
+  - matches: [{ path: { type: PathPrefix, value: /api/items } }, { path: { type: PathPrefix, value: /static } }]
+    backendRefs: [{ group: "", kind: Service, name: demo-catalog, port: 8080, weight: 1 }]
+  - matches: [{ path: { type: PathPrefix, value: /api/upload } }]
+    backendRefs: [{ group: "", kind: Service, name: demo-upload, port: 8080, weight: 1 }]
+  - matches: [{ path: { type: PathPrefix, value: /ws/chat } }]
+    backendRefs: [{ group: "", kind: Service, name: demo-realtime, port: 8080, weight: 1 }]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: shop-orders
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  parentRefs:
+  - { group: gateway.networking.k8s.io, kind: Gateway, namespace: ${GW_NS}, name: ${GW_NAME}, sectionName: https }
+  hostnames: [orders.example.com]
+  rules:
+  - backendRefs: [{ group: "", kind: Service, name: demo-orders, port: 9090, weight: 1 }]

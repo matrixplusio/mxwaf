@@ -1,0 +1,6 @@
+# Gateway API conformance tests only, on top of an installation's own values:
+# registers the parameter ConfigMap the test script makes (with release name
+# mxwaf), so that its GatewayClass may name it. The chart does not make it.
+# 只在一致性测试时叠加使用：登记测试脚本自己建的参数 ConfigMap。
+gatewayClass:
+  parameterConfigMaps: [mxwaf-conformance-parameters]

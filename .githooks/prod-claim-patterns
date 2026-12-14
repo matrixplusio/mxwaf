@@ -1,0 +1,23 @@
+# 生产来源标记：一行一个正则（grep -E），大小写不敏感。
+# Production-source markers: one extended regular expression per line, case-insensitive.
+#
+# 一行文字命中这里任一条并且含具体数字，就视为「取自生产环境的运行数据」。
+# A line that matches any of these and also contains a concrete figure is treated
+# as data taken from a production environment.
+#
+# 这些词是通用措辞，不含任何环境信息。真实主机名、地址、项目名放在不入库的
+# .production-identifiers 里。
+# These are generic phrases and carry no environment information. Real host
+# names, addresses and project names belong in the untracked .production-identifiers.
+
+prod ?实测
+实测 ?prod
+prod ?(上|里|中|环境|实例|巡检)
+生产(环境)?(上|里|中)?(实测|实例|表现|巡检|观测)
+生产上
+线上(实测|实例|表现|环境)
+现网
+live fleet
+in production
+on prod([^a-z]|$)
+our (prod|production|fleet|cluster)

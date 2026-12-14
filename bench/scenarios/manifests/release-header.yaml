@@ -1,0 +1,16 @@
+# R3: x-canary: true goes to green, everything else to blue.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: release-header
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true", mxwaf-bench-release: "true" }
+spec:
+  parentRefs:
+  - { group: gateway.networking.k8s.io, kind: Gateway, namespace: ${GW_NS}, name: ${GW_NAME}, sectionName: http }
+  hostnames: [canary.example.com]
+  rules:
+  - matches: [{ path: { type: PathPrefix, value: / }, headers: [{ type: Exact, name: x-canary, value: "true" }] }]
+    backendRefs: [{ group: "", kind: Service, name: release-green, port: 8080, weight: 1 }]
+  - matches: [{ path: { type: PathPrefix, value: / } }]
+    backendRefs: [{ group: "", kind: Service, name: release-blue, port: 8080, weight: 1 }]

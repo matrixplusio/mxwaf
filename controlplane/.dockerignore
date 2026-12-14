@@ -1,0 +1,10 @@
+# 只把构建需要的东西送进构建：源码与依赖清单。
+# Only what the build needs goes into the context: sources and module files.
+*
+!go.mod
+!go.sum
+!**/*.go
+# Embedded into the binary (go:embed); the build fails without it.
+!inventory/default.json
+!challenge/page/*
+**/*_test.go

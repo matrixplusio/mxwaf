@@ -1,0 +1,38 @@
+# 本地规矩与内部文档，不入库 / local-only notes, never committed
+docs/internal/
+local-reports/
+.production-identifiers
+local.mk
+*.local.*
+
+# 构建产物 / build outputs
+/target/
+/bin/
+/dist/
+*.test
+*.out
+
+# 凭据 / credentials
+*.secret
+*.pem
+*.key
+.env
+.env.*
+
+# 编辑器与系统 / editor and OS
+.DS_Store
+.idea/
+.vscode/
+
+# 测试语料，由 scripts/fetch-crs.sh 取回 / test corpus fetched by scripts/fetch-crs.sh
+/third_party/
+
+# Go build outputs left in a package directory by "go build".
+/controlplane/mxwaf-controlplane
+/controlplane/mxwaf-controlplane-file
+/controlplane/mxwaf-render
+/controlplane/mxwaf-tune
+
+# Python bytecode caches
+__pycache__/
+*.pyc

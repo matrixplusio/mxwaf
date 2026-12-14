@@ -1,0 +1,26 @@
+{
+  "comment": "Traffic mix for the demo shop. share is the percent of the total request rate; the runner starts one fixed-rate load per entry. expect is what a WAF in block mode should do: pass (2xx/4xx from the app) or block (403 or the gateway's deny code). Attack samples are textbook payloads of the kinds the OWASP CRS regression tests use. Only documentation hosts are used. @LOGIN_BODY and @UPLOAD_BODY are rendered by the runner at run time (the password is generated per run).",
+  "host": "shop.example.com",
+  "headers": {
+    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.5",
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/130.0"
+  },
+  "http": [
+    {"name": "list",          "share": 47,  "method": "GET",  "path": "/api/items?page=3&size=20", "expect": "pass"},
+    {"name": "search",        "share": 6,   "method": "GET",  "path": "/api/items?q=lamp&page=1&size=20", "expect": "pass"},
+    {"name": "item",          "share": 14,  "method": "GET",  "path": "/api/items/42", "expect": "pass"},
+    {"name": "static",        "share": 15,  "method": "GET",  "path": "/static/app.js", "expect": "pass"},
+    {"name": "login-ok",      "share": 4,   "method": "POST", "path": "/api/login", "body": "@LOGIN_BODY", "contentType": "application/json", "expect": "pass"},
+    {"name": "login-fail",    "share": 1,   "method": "POST", "path": "/api/login", "body": "{\"username\":\"demo\",\"password\":\"not-the-password\"}", "contentType": "application/json", "expect": "pass"},
+    {"name": "upload",        "share": 2,   "method": "POST", "path": "/api/upload", "body": "@UPLOAD_BODY", "contentType": "multipart/form-data; boundary=benchboundary", "expect": "pass"},
+    {"name": "attack-sqli",   "share": 0.8, "method": "GET",  "path": "/api/items?q=1%27%20UNION%20SELECT%20username%2C%20password%20FROM%20users--", "expect": "block"},
+    {"name": "attack-sqli-body", "share": 0.4, "method": "POST", "path": "/api/login", "body": "{\"username\":\"admin' OR '1'='1' -- \",\"password\":\"x\"}", "contentType": "application/json", "expect": "block"},
+    {"name": "attack-xss",    "share": 1,   "method": "GET",  "path": "/api/items?q=%3Cscript%3Ealert(document.cookie)%3C%2Fscript%3E", "expect": "block"},
+    {"name": "attack-traversal", "share": 0.8, "method": "GET", "path": "/static/..%2F..%2F..%2Fetc%2Fpasswd", "expect": "block"}
+  ],
+  "grpc": [
+    {"name": "orders", "share": 8, "call": "mxwaf.demo.v1.Orders/Get", "proto": "orders.proto", "data": "b3JkLTEwMDE=", "expect": "pass"}
+  ],
+  "websocket": {"name": "chat", "path": "/ws/chat", "connectionsPer1kRPS": 50, "messageEvery": "5s", "expect": "pass"}
+}

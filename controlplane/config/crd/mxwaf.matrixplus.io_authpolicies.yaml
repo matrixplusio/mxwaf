@@ -1,0 +1,571 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: authpolicies.mxwaf.matrixplus.io
+spec:
+  group: mxwaf.matrixplus.io
+  names:
+    categories:
+    - mxwaf
+    kind: AuthPolicy
+    listKind: AuthPolicyList
+    plural: authpolicies
+    singular: authpolicy
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AuthPolicy requires authentication on an HTTPRoute of its namespace: a
+          JWT or an OpenID Connect sign-in, an external authorization service, or
+          both. A policy that cannot be
+          applied makes the route answer 503 rather than serve without it.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              AuthPolicySpec is what an AuthPolicy asks of the route it targets. With
+              several sections, the sign-in or token is checked first, then the
+              authorization service. oidc and jwt exclude each other: signing in takes
+              the Authorization header a token would come in.
+            properties:
+              extAuth:
+                description: |-
+                  ExtAuth asks an authorization service in the cluster about each request.
+                  The service failing or not answering in time refuses the request (503).
+                properties:
+                  backendRef:
+                    description: |-
+                      AuthBackendRef names a Service port in the cluster. Another namespace's
+                      Service needs a ReferenceGrant there from HTTPRoutes of the policy's
+                      namespace, as a route's backend would.
+                    properties:
+                      name:
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      namespace:
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      port:
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                    required:
+                    - name
+                    - port
+                    type: object
+                  http:
+                    description: ExtAuthHTTP is what applies to an HTTP authorization
+                      service.
+                    properties:
+                      allowedResponseHeaders:
+                        description: |-
+                          AllowedResponseHeaders are the headers of the service's answer that
+                          are passed on to the backend when it allows the request.
+                        items:
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,62}[a-z0-9])?$
+                          type: string
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      path:
+                        description: Path is put in front of the request's path in
+                          the check request.
+                        maxLength: 1024
+                        pattern: ^/[A-Za-z0-9._~/%:@+=,-]*$
+                        type: string
+                    type: object
+                  protocol:
+                    description: ExtAuthProtocol is how the authorization service
+                      is spoken to.
+                    enum:
+                    - GRPC
+                    - HTTP
+                    type: string
+                  timeout:
+                    description: Timeout of the check; 1s when not set.
+                    pattern: ^([0-9]{1,5}(h|m|s|ms)){1,4}$
+                    type: string
+                required:
+                - backendRef
+                - protocol
+                type: object
+                x-kubernetes-validations:
+                - message: http goes with protocol HTTP only
+                  rule: '!has(self.http) || self.protocol == ''HTTP'''
+                - message: timeout must be from 100ms to 10s
+                  rule: '!has(self.timeout) || duration(self.timeout) >= duration(''100ms'')
+                    && duration(self.timeout) <= duration(''10s'')'
+              jwt:
+                description: JWTAuth requires a valid bearer token from one of the
+                  providers.
+                properties:
+                  providers:
+                    items:
+                      description: |-
+                        JWTProvider accepts tokens of one issuer for one of the audiences, signed
+                        by one of its keys. Only asymmetric keys, each naming its algorithm.
+                      properties:
+                        audiences:
+                          items:
+                            maxLength: 512
+                            minLength: 1
+                            type: string
+                          maxItems: 8
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        claimToHeaders:
+                          items:
+                            description: |-
+                              ClaimToHeader copies a top-level string or number claim of a verified
+                              token into the request header x-mxwaf-claim-<header>.
+                            properties:
+                              claim:
+                                pattern: ^[A-Za-z0-9_-]{1,64}$
+                                type: string
+                              header:
+                                pattern: ^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$
+                                type: string
+                            required:
+                            - claim
+                            - header
+                            type: object
+                          maxItems: 8
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        forwardToken:
+                          description: |-
+                            ForwardToken keeps the Authorization header on the way to the
+                            backend; by default it is removed once the token is verified.
+                          type: boolean
+                        issuer:
+                          maxLength: 512
+                          minLength: 1
+                          type: string
+                        jwks:
+                          description: |-
+                            JWKSSource is where a provider's public keys come from: exactly one of a
+                            ConfigMap (key jwks.json), a Service in the cluster, or an HTTPS URL whose
+                            host the installation allows (--jwks-allowed-hosts).
+                          properties:
+                            backendRef:
+                              description: |-
+                                BackendRef serves the keys at Path. TLS to it is what a
+                                BackendTLSPolicy for the port says, plain HTTP otherwise.
+                              properties:
+                                name:
+                                  maxLength: 63
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                  type: string
+                                namespace:
+                                  maxLength: 63
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                  type: string
+                                port:
+                                  format: int32
+                                  maximum: 65535
+                                  minimum: 1
+                                  type: integer
+                              required:
+                              - name
+                              - port
+                              type: object
+                            caCertificateRefs:
+                              items:
+                                description: |-
+                                  LocalConfigMapRef names a ConfigMap of the policy's own namespace: a
+                                  DNS-1123 subdomain, as Kubernetes names one; nothing else could be found,
+                                  and a name is also what the console copies into a shell command.
+                                properties:
+                                  name:
+                                    maxLength: 253
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                    type: string
+                                required:
+                                - name
+                                type: object
+                              maxItems: 8
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            configMapRef:
+                              description: |-
+                                ConfigMapRef holds the keys under jwks.json, checked by the control
+                                plane before delivery.
+                              properties:
+                                name:
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            path:
+                              maxLength: 1024
+                              pattern: ^/[A-Za-z0-9._~/%:@+=,-]*$
+                              type: string
+                            uri:
+                              description: |-
+                                URI is https://host[:port]/path. The certificate is verified against
+                                CACertificateRefs (ca.crt) and the host name.
+                              maxLength: 2048
+                              pattern: ^https://
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: exactly one of configMapRef, backendRef and uri
+                            rule: '(has(self.configMapRef) ? 1 : 0) + (has(self.backendRef)
+                              ? 1 : 0) + (has(self.uri) ? 1 : 0) == 1'
+                          - message: path goes with backendRef, and only with it
+                            rule: has(self.path) == has(self.backendRef)
+                          - message: caCertificateRefs go with uri, and only with
+                              it
+                            rule: has(self.caCertificateRefs) == has(self.uri)
+                        name:
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                      required:
+                      - audiences
+                      - issuer
+                      - jwks
+                      - name
+                      type: object
+                    maxItems: 4
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                required:
+                - providers
+                type: object
+              oidc:
+                description: |-
+                  OIDCAuth signs browsers in with an OpenID Connect provider (authorization
+                  code flow with PKCE) before the route is served, and verifies the ID token
+                  it gives on every request. Every endpoint is HTTPS to a host the
+                  installation allows (--oidc-allowed-hosts); the token endpoint is verified
+                  with CACertificateRefs. Discovery is not used.
+                properties:
+                  authorizationEndpoint:
+                    maxLength: 2048
+                    pattern: ^https://
+                    type: string
+                  caCertificateRefs:
+                    description: CACertificateRefs verify the token endpoint (ca.crt).
+                    items:
+                      description: |-
+                        LocalConfigMapRef names a ConfigMap of the policy's own namespace: a
+                        DNS-1123 subdomain, as Kubernetes names one; nothing else could be found,
+                        and a name is also what the console copies into a shell command.
+                      properties:
+                        name:
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    maxItems: 8
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  claimToHeaders:
+                    items:
+                      description: |-
+                        ClaimToHeader copies a top-level string or number claim of a verified
+                        token into the request header x-mxwaf-claim-<header>.
+                      properties:
+                        claim:
+                          pattern: ^[A-Za-z0-9_-]{1,64}$
+                          type: string
+                        header:
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$
+                          type: string
+                      required:
+                      - claim
+                      - header
+                      type: object
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  clientID:
+                    description: ClientID is also the audience the ID token must carry.
+                    maxLength: 256
+                    minLength: 1
+                    pattern: ^[!-~]+$
+                    type: string
+                  clientSecretRef:
+                    description: |-
+                      ClientSecretRef names a Secret of the policy's namespace, of type
+                      mxwaf.matrixplus.io/oidc-client, holding client-secret.
+                    properties:
+                      name:
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  endSessionEndpoint:
+                    description: EndSessionEndpoint, when set, is where signing out
+                      sends the browser.
+                    maxLength: 2048
+                    pattern: ^https://
+                    type: string
+                  issuer:
+                    description: Issuer is the ID token's iss.
+                    maxLength: 512
+                    minLength: 1
+                    type: string
+                  jwks:
+                    description: JWKS verifies the ID token's signature.
+                    properties:
+                      backendRef:
+                        description: |-
+                          BackendRef serves the keys at Path. TLS to it is what a
+                          BackendTLSPolicy for the port says, plain HTTP otherwise.
+                        properties:
+                          name:
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          namespace:
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          port:
+                            format: int32
+                            maximum: 65535
+                            minimum: 1
+                            type: integer
+                        required:
+                        - name
+                        - port
+                        type: object
+                      caCertificateRefs:
+                        items:
+                          description: |-
+                            LocalConfigMapRef names a ConfigMap of the policy's own namespace: a
+                            DNS-1123 subdomain, as Kubernetes names one; nothing else could be found,
+                            and a name is also what the console copies into a shell command.
+                          properties:
+                            name:
+                              maxLength: 253
+                              minLength: 1
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        maxItems: 8
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      configMapRef:
+                        description: |-
+                          ConfigMapRef holds the keys under jwks.json, checked by the control
+                          plane before delivery.
+                        properties:
+                          name:
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      path:
+                        maxLength: 1024
+                        pattern: ^/[A-Za-z0-9._~/%:@+=,-]*$
+                        type: string
+                      uri:
+                        description: |-
+                          URI is https://host[:port]/path. The certificate is verified against
+                          CACertificateRefs (ca.crt) and the host name.
+                        maxLength: 2048
+                        pattern: ^https://
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: exactly one of configMapRef, backendRef and uri
+                      rule: '(has(self.configMapRef) ? 1 : 0) + (has(self.backendRef)
+                        ? 1 : 0) + (has(self.uri) ? 1 : 0) == 1'
+                    - message: path goes with backendRef, and only with it
+                      rule: has(self.path) == has(self.backendRef)
+                    - message: caCertificateRefs go with uri, and only with it
+                      rule: has(self.caCertificateRefs) == has(self.uri)
+                  redirectPath:
+                    description: |-
+                      RedirectPath is where the provider sends the browser back;
+                      /.mxwaf/oidc/callback when not set.
+                    maxLength: 256
+                    pattern: ^/[A-Za-z0-9._~/-]*$
+                    type: string
+                  scopes:
+                    description: Scopes asked for; openid must be among them.
+                    items:
+                      pattern: ^[A-Za-z0-9._:/-]{1,64}$
+                      type: string
+                    maxItems: 16
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  signoutPath:
+                    description: SignoutPath ends the session; /.mxwaf/oidc/signout
+                      when not set.
+                    maxLength: 256
+                    pattern: ^/[A-Za-z0-9._~/-]*$
+                    type: string
+                  tokenEndpoint:
+                    maxLength: 2048
+                    pattern: ^https://
+                    type: string
+                required:
+                - authorizationEndpoint
+                - caCertificateRefs
+                - clientID
+                - clientSecretRef
+                - issuer
+                - jwks
+                - scopes
+                - tokenEndpoint
+                type: object
+              targetRef:
+                description: AuthPolicyTargetRef names an HTTPRoute of the policy's
+                  own namespace.
+                properties:
+                  group:
+                    enum:
+                    - gateway.networking.k8s.io
+                    type: string
+                  kind:
+                    enum:
+                    - HTTPRoute
+                    type: string
+                  name:
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - group
+                - kind
+                - name
+                type: object
+            required:
+            - targetRef
+            type: object
+            x-kubernetes-validations:
+            - message: at least one of jwt, extAuth and oidc
+              rule: has(self.jwt) || has(self.extAuth) || has(self.oidc)
+            - message: jwt and oidc exclude each other
+              rule: '!(has(self.jwt) && has(self.oidc))'
+          status:
+            description: |-
+              AuthPolicyStatus holds Accepted, with reason Accepted, Invalid,
+              Conflicted or TargetNotFound.
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                maxItems: 8
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

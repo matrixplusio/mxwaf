@@ -1,0 +1,35 @@
+{{- if hasKey (.Values.ipGroups | default dict) "quota" }}
+{{- fail "ipGroups.quota is now quota.resourceQuota (one ResourceQuota for every kind, see values.yaml); move the setting there" }}
+{{- end }}
+{{- with .Values.quota.resourceQuota }}
+{{- if .enabled }}
+{{- if not .namespaces }}
+{{- fail "quota.resourceQuota.enabled needs quota.resourceQuota.namespaces: the namespaces to bound" }}
+{{- end }}
+{{- $groups := dict "gateways" "gateway.networking.k8s.io" "httproutes" "gateway.networking.k8s.io" "grpcroutes" "gateway.networking.k8s.io" "tlsroutes" "gateway.networking.k8s.io" "tcproutes" "gateway.networking.k8s.io" "backendtlspolicies" "gateway.networking.k8s.io" "referencegrants" "gateway.networking.k8s.io" "wafpolicies" "mxwaf.matrixplus.io" "accesspolicies" "mxwaf.matrixplus.io" "backendpolicies" "mxwaf.matrixplus.io" "gatewaypolicies" "mxwaf.matrixplus.io" "authpolicies" "mxwaf.matrixplus.io" "ipgroups" "mxwaf.matrixplus.io" }}
+{{- range $k, $v := .hard }}
+{{- if not (hasKey $groups $k) }}
+{{- fail (printf "quota.resourceQuota.hard.%s: not a resource this chart bounds (%s)" $k (keys $groups | sortAlpha | join ", ")) }}
+{{- end }}
+{{- end }}
+{{- range .namespaces }}
+---
+# How many of each kind this namespace may hold at all: the control plane's
+# quotas bound what it uses, but every object is held in the API server and
+# in the control plane's cache (docs/design/controlplane.md, quotas).
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: mxwaf-objects
+  namespace: {{ . | quote }}
+  labels: {{- include "mxwaf.labels" $ | nindent 4 }}
+spec:
+  hard:
+    {{- range $k, $v := $.Values.quota.resourceQuota.hard }}
+    {{- if gt (int $v) 0 }}
+    count/{{ $k }}.{{ get $groups $k }}: {{ int $v | quote }}
+    {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

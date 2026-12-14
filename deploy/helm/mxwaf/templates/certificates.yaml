@@ -1,0 +1,28 @@
+{{- if .Values.xds.certManager.enabled }}
+{{- if not .Values.xds.certManager.issuerRef.name }}
+{{- fail "xds.certManager.issuerRef is required with xds.certManager.enabled" }}
+{{- end }}
+{{- if ne (.Values.xds.certManager.issuerRef.kind | default "Issuer") "Issuer" }}
+{{- fail "xds.certManager.issuerRef must be a namespaced Issuer of a CA that signs nothing but mxwaf's certificates: the control plane takes any client certificate it signs as the Gateway it names" }}
+{{- end }}
+{{- if not (has (.Values.xds.certManager.issuerRef.group | default "cert-manager.io") (list "cert-manager.io")) }}
+{{- fail "xds.certManager.issuerRef must be a cert-manager Issuer (group cert-manager.io)" }}
+{{- end }}
+# Each Gateway's client certificate is made by the control plane from the
+# same Issuer (docs/design/provisioning.md); its common name, gw-<hash of
+# namespace/name>, is the one Gateway those proxies may receive.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "mxwaf.cp" . }}-xds
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "mxwaf.serverSecret" . | quote }}
+  dnsNames: [{{ include "mxwaf.xdsHost" . | quote }}]
+  usages: ["server auth"]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  duration: {{ .Values.xds.certManager.duration }}
+  renewBefore: {{ .Values.xds.certManager.renewBefore }}
+  issuerRef: {{- toYaml .Values.xds.certManager.issuerRef | nindent 4 }}
+{{- end }}

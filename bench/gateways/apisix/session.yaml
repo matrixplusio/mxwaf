@@ -1,0 +1,14 @@
+# R4: cookie affinity (BackendTrafficPolicy loadbalancer chash on a cookie,
+# fields as in the controller's 2.2.0 CRD) on release-both.
+apiVersion: apisix.apache.org/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: release-session
+  namespace: bench-demo
+  labels: { mxwaf-bench: "true" }
+spec:
+  targetRefs: [{ group: "", kind: Service, name: release-both }]
+  loadbalancer:
+    type: chash
+    hashOn: cookie
+    key: bench-session

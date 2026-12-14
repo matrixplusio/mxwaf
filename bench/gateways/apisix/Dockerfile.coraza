@@ -1,0 +1,12 @@
+# APISIX 3.19.0 with coraza-proxy-wasm 0.6.0 for the WAF scenario.
+#   docker build -f bench/gateways/apisix/Dockerfile.coraza \
+#     -t mxwaf-bench-apisix-coraza:3.19.0-coraza-0.6.0 bench/gateways/apisix
+# The plugin image is the one Istio pulls (bench/scenarios/config.env); it
+# carries the module as plugin.wasm at its root (UNVERIFIED path: check with
+# `docker create` + `docker cp` before the first run).
+# The plugin image is published for linux/amd64 only; the Wasm module in it
+# is the same for every architecture, so that stage is fixed to amd64.
+FROM --platform=linux/amd64 ghcr.io/corazawaf/coraza-proxy-wasm:0.6.0@sha256:d66f944831428ea27039207fa4019bea55f9ea0a876d7b0dc8cc7c9e385fa4b1 AS coraza
+
+FROM apache/apisix:3.19.0-ubuntu@sha256:bb4958b943949b3543353481eff1333e10b3323c6095dd0af4406de2b8cf738e
+COPY --from=coraza /plugin.wasm /usr/local/apisix/proxywasm/coraza-proxy-wasm.wasm

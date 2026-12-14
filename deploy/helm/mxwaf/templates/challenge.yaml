@@ -1,0 +1,254 @@
+{{- $c := .Values.challenge }}
+{{- if $c.enabled }}
+{{- /* Checked here: a value the service refuses would only show as a pod
+crash-looping while the gateways route to it. A pass must stay within the
+module's default lifetime (1h), and the difficulty within what a browser
+solves in the two minutes a challenge lives. */}}
+{{- if or (lt (int $c.difficulty) 8) (gt (int $c.difficulty) 24) }}
+{{- fail "challenge.difficulty must be from 8 to 24" }}
+{{- end }}
+{{- if not (regexMatch "^([1-9]|[1-5][0-9]|60)m$|^1h$" (toString $c.passTTL)) }}
+{{- fail "challenge.passTTL must be whole minutes from 1m to 60m, or 1h" }}
+{{- end }}
+{{- $name := printf "%s-challenge" .Release.Name }}
+{{- $keySecret := $c.keySecret | default (printf "%s-challenge-keys" .Release.Name) }}
+{{- if not (kindIs "map" $c.rotation) }}
+{{- fail "challenge.rotation is a map: set challenge.rotation.enabled" }}
+{{- end }}
+{{- if not (kindIs "bool" $c.rotation.enabled) }}
+{{- fail "challenge.rotation.enabled is true or false (with --set-string, \"false\" would read as true)" }}
+{{- end }}
+{{- $rotate := $c.rotation.enabled }}
+{{- if not (kindIs "bool" $c.tls.enabled) }}
+{{- fail "challenge.tls.enabled is true or false" }}
+{{- end }}
+{{- $tls := $c.tls.enabled }}
+{{- $tlsSecret := $c.tls.secret | default (printf "%s-challenge-tls" .Release.Name) }}
+{{- if and $tls (eq (include "mxwaf.xdsHost" .) (printf "%s.%s.svc" $name .Release.Namespace)) }}
+{{- fail "xds.controlplaneHost must not be the challenge service's name: the gateways would take one for the other" }}
+{{- end }}
+{{- if and $tls (not $c.tls.secret) (not .Values.xds.certManager.enabled) }}
+{{- fail "challenge.tls needs challenge.tls.secret (tls.crt and tls.key for the service's name, and ca.crt the xDS CA), or xds.certManager.enabled to have it issued by the xDS Issuer" }}
+{{- end }}
+{{- if and $tls (not $c.tls.secret) }}
+{{- /* Checked here too: with controlplane.enabled false the xDS
+certificates' check does not run, and a ClusterIssuer would let anyone able
+to request certificates from it get one the gateways trust. */}}
+{{- if ne (.Values.xds.certManager.issuerRef.kind | default "Issuer") "Issuer" }}
+{{- fail "xds.certManager.issuerRef must be a namespaced Issuer of the xDS CA, for the challenge service's certificate too" }}
+{{- end }}
+---
+# The service's server certificate, from the xDS CA, for server
+# authentication only: the gateways already trust that CA, and the control
+# plane takes only client certificates from it for gateways
+# (docs/design/challenge.md, section 7). ca.crt is that CA, which the
+# service trusts for the gateways' client certificates.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}-tls
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  secretName: {{ $tlsSecret | quote }}
+  dnsNames: [{{ printf "%s.%s.svc" $name .Release.Namespace | quote }}]
+  usages: ["server auth"]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  duration: {{ .Values.xds.certManager.duration }}
+  renewBefore: {{ .Values.xds.certManager.renewBefore }}
+  issuerRef: {{- toYaml .Values.xds.certManager.issuerRef | nindent 4 }}
+{{- end }}
+{{- if and $rotate (or (not (regexMatch "^[1-9][0-9]{0,3}h$" (toString $c.rotation.every))) (lt (int (trimSuffix "h" (toString $c.rotation.every))) 2) (gt (int (trimSuffix "h" (toString $c.rotation.every))) 8760)) }}
+{{- fail "challenge.rotation.every is whole hours from 2h to 8760h, such as 24h" }}
+{{- end }}
+{{- if and $rotate (not .Values.controlplane.enabled) }}
+{{- fail "challenge.rotation needs this release's control plane (controlplane.enabled), which rotates the keys" }}
+{{- end }}
+{{- if and $rotate $c.keySecret }}
+{{- fail "challenge.rotation makes and rotates its own key Secret: leave challenge.keySecret empty, or turn rotation off" }}
+{{- end }}
+{{- if $rotate }}
+---
+# The key Secret, empty: the control plane fills and rotates it
+# (docs/design/challenge.md, section 5). It holds no data here, so neither
+# Helm nor a GitOps tool ever writes a key back, and the control plane needs
+# no right to create Secrets, which would let it create service account
+# token Secrets too; it may read and change this one only.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $keySecret }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    # Kept on uninstall, by Helm and by Argo CD: gateways may still hold
+    # passes signed with it.
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false
+type: Opaque
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-keys
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - { apiGroups: [""], resources: [secrets], resourceNames: [{{ $keySecret | quote }}], verbs: [get, update] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-keys
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}-keys }
+subjects:
+  - { kind: ServiceAccount, name: {{ include "mxwaf.cp" . }}, namespace: {{ .Release.Namespace }} }
+{{- end }}
+{{- if and (not $c.keySecret) (not $rotate) }}
+{{- /* A key made once and kept across upgrades: lookup finds the Secret
+of an earlier install. randBytes reads crypto/rand. */}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $keySecret }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $keySecret }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    # Not deleted with the release: gateways may still hold passes signed with it.
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  {{- if and $existing (index $existing.data "keys") }}
+  keys: {{ index $existing.data "keys" }}
+  {{- else }}
+  keys: {{ printf "k1 %s\n" (randBytes 32 | replace "+" "-" | replace "/" "_" | trimSuffix "=" | trimSuffix "=") | b64enc }}
+  {{- end }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: challenge
+spec:
+  replicas: {{ $c.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: challenge
+  template:
+    metadata:
+      labels: {{- include "mxwaf.labels" . | nindent 8 }}
+        app.kubernetes.io/component: challenge
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Without it the key file stays root's and the service cannot read
+        # it; with it the kubelet gives the file this group and group read.
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: challenge
+          image: {{ .Values.images.controlplane }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command:
+            - /usr/local/bin/mxwaf-challenge
+            - --listen=:8080
+            - --key-file=/etc/mxwaf/challenge/keys
+            - --difficulty={{ $c.difficulty }}
+            - --pass-ttl={{ $c.passTTL }}
+            - --health-listen=:8081
+            - --appearance-file=/etc/mxwaf/appearance/appearance.json
+            {{- if $tls }}
+            - --tls-cert=/etc/mxwaf/challenge-tls/tls.crt
+            - --tls-key=/etc/mxwaf/challenge-tls/tls.key
+            - --client-ca=/etc/mxwaf/challenge-tls/ca.crt
+            - --server-name={{ printf "%s.%s.svc" $name .Release.Namespace }}
+            {{- end }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: health, containerPort: 8081 }
+          # Not ready until it has keys, which the control plane puts in
+          # after an install.
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+          resources: {{- toYaml $c.resources | nindent 12 }}
+          securityContext: {{- include "mxwaf.restricted" . | nindent 12 }}
+          volumeMounts:
+            - { name: keys, mountPath: /etc/mxwaf/challenge, readOnly: true }
+            - { name: appearance, mountPath: /etc/mxwaf/appearance, readOnly: true }
+            {{- if $tls }}
+            - { name: tls, mountPath: /etc/mxwaf/challenge-tls, readOnly: true }
+            {{- end }}
+      volumes:
+        # The pages' look, as the control plane keeps it; optional, and
+        # empty until set: the pages keep their defaults without it.
+        - name: appearance
+          configMap:
+            name: {{ printf "%s-appearance" (include "mxwaf.cp" .) | quote }}
+            optional: true
+            defaultMode: 0444
+        - name: keys
+          secret:
+            secretName: {{ $keySecret | quote }}
+            defaultMode: 0400
+        {{- if $tls }}
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret | quote }}
+            defaultMode: 0400
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: challenge
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+# The service believes the client address the gateway puts in a header,
+# so nothing but the gateway may reach it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: challenge
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        # Every Gateway's proxies, which the control plane makes in this
+        # namespace: it routes every gateway of the class to this service.
+        - podSelector:
+            matchLabels: {{- include "mxwaf.gwSelector" . | nindent 14 }}
+      ports:
+        - { port: http }
+    {{- with (dig "metrics" "from" (list) $c) }}
+    # The counts on the health port, for the scraper named.
+    - from: {{- toYaml . | nindent 8 }}
+      ports:
+        - { port: health }
+    {{- end }}
+{{- end }}

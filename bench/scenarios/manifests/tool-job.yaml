@@ -1,0 +1,46 @@
+# One load-tool run (fortio, ghz or benchtool) as a Job. The runner reads its
+# result from the Pod's log: `kubectl exec` cannot be relied on (on some
+# local clusters the kubelet's streaming endpoint fails), and a Job also
+# gives every measurement a fresh process. Command and arguments are JSON
+# arrays the runner builds from fixed flags and numbers.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${JOB_NAME}
+  namespace: bench-load
+  labels: { app: bench-tool, mxwaf-bench: "true" }
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels: { app: bench-tool, mxwaf-bench: "true" }
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: tool
+        image: ${JOB_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ${JOB_COMMAND_JSON}
+        args: ${JOB_ARGS_JSON}
+        volumeMounts:
+        - { name: ca, mountPath: /ca, readOnly: true }
+        - { name: protos, mountPath: /protos, readOnly: true }
+        - { name: payloads, mountPath: /payloads, readOnly: true }
+        resources:
+          requests: { cpu: "${JOB_CPU}", memory: "${JOB_MEMORY}" }
+          limits: { cpu: "${JOB_CPU}", memory: "${JOB_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+      volumes:
+      - name: ca
+        configMap: { name: bench-ca }
+      - name: protos
+        configMap: { name: bench-protos }
+      - name: payloads
+        secret: { secretName: bench-payloads, defaultMode: 0444 }

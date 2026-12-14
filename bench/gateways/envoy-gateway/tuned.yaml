@@ -1,0 +1,19 @@
+# "Tuned" runs only (TUNED=1). Envoy's circuit breakers default to 1024
+# connections, pending and parallel requests per upstream cluster (the
+# BackendTrafficPolicy CRD of v1.9.3 shows the same defaults), so one
+# backend Service takes at most 1024 upstream connections: WebSocket
+# connections past that fail. Istio raises these defaults to 2^32-1; this
+# does the same for Envoy Gateway, the way its documentation configures it
+# (https://gateway.envoyproxy.io/docs/tasks/traffic/circuit-breaker/).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: bench-tuned
+  namespace: ${GW_NS}
+  labels: { mxwaf-bench: "true" }
+spec:
+  targetRefs: [{ group: gateway.networking.k8s.io, kind: Gateway, name: ${GW_NAME} }]
+  circuitBreaker:
+    maxConnections: 4294967295
+    maxPendingRequests: 4294967295
+    maxParallelRequests: 4294967295

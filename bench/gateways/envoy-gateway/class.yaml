@@ -1,0 +1,42 @@
+# The proxy parameters (EnvoyProxy, gateway.envoyproxy.io/v1alpha1): one
+# replica, the benchmark's resources and workers, access logs off, ClusterIP.
+# Envoy image: the release notes of v1.9.3 recommend distroless-v1.39.6 over
+# the default v1.39.5 (trust of compromised intermediate CAs).
+# Sources: https://gateway.envoyproxy.io/docs/api/extension_types/
+#          https://gateway.envoyproxy.io/news/releases/notes/v1.9.3/
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: bench
+  namespace: envoy-gateway-system
+  labels: { mxwaf-bench: "true" }
+spec:
+  concurrency: ${WORKERS}
+  telemetry:
+    accessLog:
+      disable: true
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        replicas: 1
+        container:
+          image: docker.io/envoyproxy/envoy:distroless-v1.39.6@sha256:1cac8b3a2f72d5a0918f54d7b49e68aae0b0ba325c2d50c8a9a3fff7a4d1f994
+          resources:
+            requests: { cpu: "${DATAPLANE_CPU}", memory: "${DATAPLANE_MEMORY}" }
+            limits: { cpu: "${DATAPLANE_CPU}", memory: "${DATAPLANE_MEMORY}" }
+      envoyService:
+        type: ClusterIP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: bench-envoy-gateway
+  labels: { mxwaf-bench: "true" }
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: bench
+    namespace: envoy-gateway-system

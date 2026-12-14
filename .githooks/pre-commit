@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+#
+# 提交前的快速检查：格式、冲突标记、内容扫描。慢的检查（静态分析、测试）在 `make test`。
+# Fast checks before a commit: formatting, conflict markers, content scan.
+# Slow checks (lints, tests) live in `make test`.
+#
+# 安装 / Install: make hooks
+
+set -euo pipefail
+fail=0
+root="$(git rev-parse --show-toplevel)"
+
+# 1. 格式 / Formatting. 只在暂存了 Rust 文件时检查。
+if git diff --cached --name-only --diff-filter=ACM | grep -q '\.rs$'; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    # 找不到工具就拒绝，而不是跳过：跳过的检查和通过的检查看起来一模一样。
+    # Refuse rather than skip when the tool is missing: a skipped check looks
+    # exactly like a passing one.
+    echo "✗ 找不到 cargo，无法检查格式 · cargo not found, cannot check formatting" >&2
+    fail=1
+  elif ! (cd "$root" && cargo fmt --all -- --check >/dev/null 2>&1); then
+    echo "✗ 代码未格式化，运行 cargo fmt --all · code is not formatted, run cargo fmt --all" >&2
+    fail=1
+  fi
+fi
+
+# 2. 冲突标记与空白错误 / Conflict markers and whitespace errors.
+if ! git diff --cached --check >/dev/null 2>&1; then
+  echo "✗ 暂存内容含空白错误或冲突标记 · staged content has whitespace errors or conflict markers:" >&2
+  git diff --cached --check | sed 's/^/    /' >&2
+  fail=1
+fi
+
+# 3. 内容扫描 / Content scan. pre-push 会对要推的每个提交再扫一遍，这里只是尽早发现。
+# shellcheck source=leakscan.sh
+. "$root/.githooks/leakscan.sh"
+if ! git diff --cached -U0 --no-color \
+     | awk '/^\+\+\+ b\//{f=substr($0,7);next} /^\+/&&!/^\+\+\+/{print f "\t" substr($0,2)}' \
+     | leakscan_lines; then
+  fail=1
+fi
+if ! git diff --cached --name-only --diff-filter=A | leakscan_paths; then
+  fail=1
+fi
+
+if [ "$fail" -ne 0 ]; then
+  echo "" >&2
+  echo "提交已中止 · commit aborted" >&2
+  exit 1
+fi

@@ -1,0 +1,98 @@
+# Envoy for the local end-to-end run: one listener, the mxwaf filter, the test
+# backend. Not a deployment template.
+admin:
+  address:
+    socket_address: { address: 127.0.0.1, port_value: 9901 }
+static_resources:
+  listeners:
+    - name: ingress
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8080 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress
+                use_remote_address: true
+                # Some regression cases speak HTTP/1.0.
+                http_protocol_options:
+                  accept_http_10: true
+                  default_host_for_http_10: localhost
+                route_config:
+                  virtual_hosts:
+                    - name: all
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: backend }
+                          # The route's own policy, the way the control plane
+                          # writes it: the filter configuration holds no policy.
+                          typed_per_filter_config:
+                            mxwaf:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilterPerRoute
+                              dynamic_module_config:
+                                name: mxwaf
+                                do_not_close: true
+                              per_route_config_name: mxwaf
+                              filter_name: mxwaf
+                              filter_config:
+                                "@type": type.googleapis.com/google.protobuf.StringValue
+                                # The settings upstream runs its own regression
+                                # with (tests/docker-compose.yml in the rule set).
+                                value: |
+                                  version 1
+                                  config_version e2e
+                                  mode observe
+                                  max_arguments 1000000
+                                  inspect_body_bytes 1048576
+                                  max_body_bytes 10485760
+                                  inspect_response_bytes 524288
+                                  variable blocking_paranoia_level 4
+                                  variable detection_paranoia_level 4
+                                  variable arg_name_length 100
+                                  variable max_num_args 255
+                                  variable arg_length 400
+                                  variable total_arg_length 6400
+                                  variable max_file_size 64100
+                                  variable combined_file_sizes 65535
+                http_filters:
+                  - name: mxwaf
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+                      dynamic_module_config:
+                        name: mxwaf
+                        do_not_close: true
+                      filter_name: mxwaf
+                      filter_config:
+                        "@type": type.googleapis.com/google.protobuf.StringValue
+                        # The digests pin the rule set v4.30.0 and this rig's
+                        # marker rule; another file there refuses to load.
+                        value: |
+                          version 1
+                          rules /etc/mxwaf/crs/crs-setup.conf
+                          rules_sha256 3818cf2a114fc9ac96c184828b8cad20dae78f471edc8cf5b2269a3bc6ee5160
+                          rules /etc/mxwaf/e2e/marker.conf
+                          rules_sha256 010b827ed3721e6be04ae620fa2e074382a4fe1a0a027c390178a1234ddea979
+                          rules /etc/mxwaf/crs/rules
+                          rules_sha256 b9ee2dd28979e81ee515c98738a07d5d32919accbe54c35f8cd532fb8107d17c
+                          signal_log full
+                          event_log /logs/events.jsonl
+                          response_body_type text/plain
+                          response_body_type text/html
+                          response_body_type text/xml
+                          response_body_type application/json
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: backend
+      type: STATIC
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 8081 }

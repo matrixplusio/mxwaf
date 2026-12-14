@@ -1,0 +1,35 @@
+<!doctype html>
+<!--
+Waiting room (docs/design/waiting-room.md), served by the challenge service
+at /.mxwaf/queue. The placeholders, filled in one pass so that nothing put in
+is read again: POSITION a number or a dash, ESTIMATE a dash, BRAND the
+installation's site name, HTML-escaped, and FOOTER its footer line or
+nothing; never anything of the request but the number. A `Refresh` response
+header sends the browser back to where it came from.
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>正在排队 · You are in the queue</title>
+<link rel="stylesheet" href="/.mxwaf/challenge/style.css">
+</head>
+<body>
+<div class="mx-site">{{BRAND}}</div>
+<main class="mx" data-state="waiting">
+<div class="mx-art" aria-hidden="true">
+<svg class="i-scene wt-scene" viewBox="-141.8 -26.3 208.4 150.6" aria-hidden="true" focusable="false"><defs><linearGradient id="s" x1="0" y1="0" x2="1" y2="1"><stop class="i-s1" offset="0"/><stop class="i-s0" offset="1"/></linearGradient><radialGradient id="o"><stop class="i-o1" offset="0"/><stop class="i-s0" offset="1"/></radialGradient><radialGradient id="w"><stop class="i-w1" offset="0"/><stop class="i-w0" offset="1"/></radialGradient><filter id="f" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="2.4"/></filter></defs><g class="i-b i-g"><path class="h" d="M0,0 60.6,35 60.6,39.9 -75.2,118.3 -135.8,83.3 -135.8,78.4Z"/><path class="l" d="M-135.8,78.4 -75.2,113.4 -75.2,118.3 -135.8,83.3Z"/><path class="r" d="M60.6,35 -75.2,113.4 -75.2,118.3 60.6,39.9Z"/><path class="t" d="M0,0 60.6,35 -75.2,113.4 -135.8,78.4Z"/></g><path class="i-seam" d="M12.1,7 -123.7,85.4M24.2,14 -111.5,92.4M36.4,21 -99.4,99.4M48.5,28 -87.3,106.4M-12.1,7 48.5,42M-24.2,14 36.4,49M-36.4,21 24.2,56M-48.5,28 12.1,63M-60.6,35 0,70M-72.7,42 -12.1,77M-84.9,49 -24.2,84M-97,56 -36.4,91M-109.1,63 -48.5,98M-121.2,70 -60.6,105"/><g class="i-lane q"><path class="gl" d="M-100.6,93.1 25.5,20.3"/><path class="da" d="M-100.6,93.1 25.5,20.3"/></g><path class="wt-slot" d="M-20.6,38.5 -6.1,46.9 -20.6,55.3 -35.2,46.9Z"/><path class="wt-slot" d="M-37.6,48.3 -23,56.7 -37.6,65.1 -52.1,56.7Z"/><path class="wt-slot" d="M-54.6,58.1 -40,66.5 -54.6,74.9 -69.1,66.5Z"/><path class="wt-slot" d="M-71.5,67.9 -57,76.3 -71.5,84.7 -86.1,76.3Z"/><path class="wt-slot" d="M-88.5,77.7 -74,86.1 -88.5,94.5 -103.1,86.1Z"/><ellipse class="i-halo" cx="-3.6" cy="14.7" rx="44.8" ry="36.4" fill="url(#w)"/><path class="i-sh" d="M-20.6,23.1 -5.6,34 -15.8,39.9 -27.9,27.3Z" filter="url(#f)"/><path class="i-sh" d="M13.3,42.7 28.4,53.6 18.2,59.5 6.1,46.9Z" filter="url(#f)"/><g class="i-b i-gate"><path class="h" d="M-27.9,-9.1 -20.6,-4.9 -13.3,-9.1 -13.3,27.3 -20.6,31.5 -27.9,27.3Z"/><path class="l" d="M-27.9,-9.1 -20.6,-4.9 -20.6,31.5 -27.9,27.3Z"/><path class="r" d="M-13.3,-9.1 -20.6,-4.9 -20.6,31.5 -13.3,27.3Z"/></g><g class="i-b i-gate"><path class="h" d="M-20.6,-20.3 20.6,3.5 20.6,10.5 13.3,14.7 -27.9,-9.1 -27.9,-16.1Z"/><path class="l" d="M-27.9,-16.1 13.3,7.7 13.3,14.7 -27.9,-9.1Z"/><path class="r" d="M20.6,3.5 13.3,7.7 13.3,14.7 20.6,10.5Z"/><path class="t" d="M-20.6,-20.3 20.6,3.5 13.3,7.7 -27.9,-16.1Z"/><path d="M-20.6,-20.3 20.6,3.5 13.3,7.7 -27.9,-16.1Z" fill="url(#s)"/><path d="M-27.9,-16.1 13.3,7.7 13.3,14.7 -27.9,-9.1Z" fill="url(#s)"/><path class="i-edge" d="M-27.9,-16.1 13.3,7.7 20.6,3.5"/><path class="wt-lamp" d="M-12.7,-5.7 -1.8,0.6 -1.8,4 -12.7,-2.3Z"/></g><g class="i-pk wt-pk wt-p0"><ellipse cx="-20.6" cy="47.9" rx="9.3" ry="5.4" fill="url(#o)"/><g class="i-b i-pkb"><path class="h" d="M-20.6,28 -12.1,32.9 -12.1,42.7 -20.6,47.6 -29.1,42.7 -29.1,32.9Z"/><path class="l" d="M-29.1,32.9 -20.6,37.8 -20.6,47.6 -29.1,42.7Z"/><path class="r" d="M-12.1,32.9 -20.6,37.8 -20.6,47.6 -12.1,42.7Z"/><path class="t" d="M-20.6,28 -12.1,32.9 -20.6,37.8 -29.1,32.9Z"/></g></g><g class="i-b i-gate"><path class="h" d="M6.1,10.5 13.3,14.7 20.6,10.5 20.6,46.9 13.3,51.1 6.1,46.9Z"/><path class="l" d="M6.1,10.5 13.3,14.7 13.3,51.1 6.1,46.9Z"/><path class="r" d="M20.6,10.5 13.3,14.7 13.3,51.1 20.6,46.9Z"/></g><g class="i-pk wt-pk wt-p1"><ellipse cx="-37.6" cy="57.7" rx="9.3" ry="5.4" fill="url(#o)"/><g class="i-b i-pkb"><path class="h" d="M-37.6,37.8 -29.1,42.7 -29.1,52.5 -37.6,57.4 -46.1,52.5 -46.1,42.7Z"/><path class="l" d="M-46.1,42.7 -37.6,47.6 -37.6,57.4 -46.1,52.5Z"/><path class="r" d="M-29.1,42.7 -37.6,47.6 -37.6,57.4 -29.1,52.5Z"/><path class="t" d="M-37.6,37.8 -29.1,42.7 -37.6,47.6 -46.1,42.7Z"/></g></g><g class="i-pk wt-pk wt-p2"><ellipse cx="-54.6" cy="67.5" rx="9.3" ry="5.4" fill="url(#o)"/><g class="i-b i-pkb"><path class="h" d="M-54.6,47.6 -46.1,52.5 -46.1,62.3 -54.6,67.2 -63,62.3 -63,52.5Z"/><path class="l" d="M-63,52.5 -54.6,57.4 -54.6,67.2 -63,62.3Z"/><path class="r" d="M-46.1,52.5 -54.6,57.4 -54.6,67.2 -46.1,62.3Z"/><path class="t" d="M-54.6,47.6 -46.1,52.5 -54.6,57.4 -63,52.5Z"/></g></g><g class="i-pk wt-pk wt-p3"><ellipse cx="-71.5" cy="77.3" rx="9.3" ry="5.4" fill="url(#o)"/><g class="i-b i-pkb"><path class="h" d="M-71.5,57.4 -63,62.3 -63,72.1 -71.5,77 -80,72.1 -80,62.3Z"/><path class="l" d="M-80,62.3 -71.5,67.2 -71.5,77 -80,72.1Z"/><path class="r" d="M-63,62.3 -71.5,67.2 -71.5,77 -63,72.1Z"/><path class="t" d="M-71.5,57.4 -63,62.3 -71.5,67.2 -80,62.3Z"/></g></g><g class="i-pk wt-pk wt-p4"><ellipse cx="-88.5" cy="87.1" rx="9.3" ry="5.4" fill="url(#o)"/><g class="i-b i-pkb"><path class="h" d="M-88.5,67.2 -80,72.1 -80,81.9 -88.5,86.8 -97,81.9 -97,72.1Z"/><path class="l" d="M-97,72.1 -88.5,77 -88.5,86.8 -97,81.9Z"/><path class="r" d="M-80,72.1 -88.5,77 -88.5,86.8 -80,81.9Z"/><path class="t" d="M-88.5,67.2 -80,72.1 -88.5,77 -97,72.1Z"/></g></g></svg>
+</div>
+<h1>访问人数较多，正在排队</h1>
+<p class="en" lang="en">The site is busy; you are in the queue</p>
+<p class="mx-num">{{POSITION}}<small>你前面的人数 · <span lang="en">People ahead of you</span></small></p>
+<div class="mx-card">
+<dl>
+<dt>预计等待 · <span lang="en">Estimated wait</span></dt><dd>{{ESTIMATE}}</dd>
+</dl>
+<p class="mx-hint">页面会自动刷新，轮到你时直接进入，请不要关闭或反复刷新。<br><span lang="en">This page refreshes by itself and lets you in when it is your turn. Please keep it open; refreshing does not move you up.</span></p>
+</div>
+</main>
+{{FOOTER}}</body>
+</html>

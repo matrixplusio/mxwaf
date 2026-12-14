@@ -1,0 +1,13 @@
+# The benchmark's own namespaces. The gateway's, bench-<name>, is made by its
+# install step. Everything the runner creates carries the label below.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bench-demo
+  labels: { mxwaf-bench: "true" }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bench-load
+  labels: { mxwaf-bench: "true" }

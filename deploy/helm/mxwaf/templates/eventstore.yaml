@@ -1,0 +1,643 @@
+{{- if .Values.eventStore.enabled }}
+{{- $name := include "mxwaf.eventStoreName" . }}
+{{- $es := .Values.eventStore }}
+{{- $pg := $es.postgres }}
+{{- $builtin := not $es.external.secretName }}
+{{- $replicas := int64 $es.replicas }}
+{{- $hours := trimSuffix "h" (toString $es.retention) | int64 }}
+{{- if or (lt $hours 1) (gt $hours 8760) }}
+{{- fail "eventStore.retention must be from 1h to 8760h" }}
+{{- end }}
+{{- /* What fills maxBytes in retention, as the process works it out. */}}
+{{- $rate := int64 $es.maxBytesPerSecond }}
+{{- if and (eq $rate 0) (gt (int64 $es.maxBytes) 0) }}
+{{- $rate = max 1 (div (int64 $es.maxBytes) (mul $hours 3600)) }}
+{{- end }}
+{{- $cm := .Values.xds.certManager.enabled }}
+{{- $tlsSecret := $es.tls.secretName | default (printf "%s-tls" $name) }}
+{{- $pgTls := $pg.tlsSecret | default (printf "%s-pg-tls" $name) }}
+{{- if and (not $cm) (not $es.tls.secretName) }}
+{{- fail "eventStore.tls.secretName is required without xds.certManager" }}
+{{- end }}
+{{- if and $builtin (not $cm) (not $pg.tlsSecret) }}
+{{- fail "eventStore.postgres.tlsSecret is required without xds.certManager: the database is reached over verified TLS only" }}
+{{- end }}
+{{- /* The queue, at the 3 times Go's heap was measured to take of small events
+(gateway.yaml), the batches held (8, each a 4 MiB body and 8 MiB of rows), plus
+the process. */}}
+{{- $limit := toString (dig "limits" "memory" "" $es.resources) }}
+{{- if not (regexMatch "^[1-9][0-9]*(Mi|Gi)$" $limit) }}
+{{- fail "eventStore.resources.limits.memory is required, in Mi or Gi" }}
+{{- end }}
+{{- $limitBytes := mul (trimSuffix "Mi" (trimSuffix "Gi" $limit) | int64) (ternary 1073741824 1048576 (hasSuffix "Gi" $limit)) }}
+{{- if lt $limitBytes (add (mul 3 (int64 $es.queueBytes)) 100663296 33554432) }}
+{{- fail "eventStore.resources.limits.memory must be at least 3 times queueBytes, plus 96 MiB for batches being read, plus 32 MiB" }}
+{{- end }}
+{{- if and (le (int64 $es.maxBytes) 0) (eq (int64 $es.maxBytesPerSecond) 0) }}
+{{- fail "eventStore.maxBytes 0 needs eventStore.maxBytesPerSecond: nothing else would bound what is written" }}
+{{- end }}
+{{- $tr := $es.traffic }}
+{{- /* The summaries' room counts against the volume while the statistics are
+on: off, the gateways send none and the tables stay empty. */}}
+{{- $trOn := eq (toString .Values.controlplane.traffic.enabled) "true" }}
+{{- $trBytes := ternary (int64 $tr.maxBytes) (int64 0) $trOn }}
+{{- /* Left empty, the volume grows by the summaries' default room only while
+they are on: a volume's size is fixed once its StatefulSet exists, so an
+upgrade with statistics off renders the size it always had. */}}
+{{- $pgStorage := toString $pg.storage | default (ternary "24Gi" "20Gi" $trOn) }}
+{{- $trMinutes := trimSuffix "h" (toString $tr.minuteRetention) | int64 }}
+{{- $trHours := trimSuffix "h" (toString $tr.hourRetention) | int64 }}
+{{- if or (not (regexMatch "^[1-9][0-9]*h$" (toString $tr.minuteRetention))) (gt $trMinutes 72) }}
+{{- fail "eventStore.traffic.minuteRetention is whole hours from 1h to 72h" }}
+{{- end }}
+{{- if or (not (regexMatch "^[1-9][0-9]*h$" (toString $tr.hourRetention))) (lt $trHours 24) (gt $trHours 9600) (ne (mod $trHours 24) 0) }}
+{{- fail "eventStore.traffic.hourRetention is whole days in hours, from 24h to 9600h, such as 744h" }}
+{{- end }}
+{{- if or (le (int64 $tr.maxBytes) 0) (le (int64 $tr.bytesPerSecond) 0) (lt (int64 $tr.perGatewayBytesPerSecond) 0) (lt (int64 $tr.maxInstancesPerGateway) 1) (lt (int64 $tr.maxRoutesPerGateway) 1) (lt (int64 $tr.rateMaxSeries) 1) }}
+{{- fail "eventStore.traffic.maxBytes, bytesPerSecond and the per-gateway bounds must be positive" }}
+{{- end }}
+{{- if and $tr.mmdb.existingClaim (or (not (regexMatch "^[A-Za-z0-9_][A-Za-z0-9._/-]*$" (toString $tr.mmdb.path))) (contains ".." (toString $tr.mmdb.path))) }}
+{{- fail "eventStore.traffic.mmdb.path is the file's path inside the claim, relative, without .." }}
+{{- end }}
+{{- if and $es.metrics.podMonitor.enabled (not $es.metrics.from) }}
+{{- fail "eventStore.metrics.podMonitor needs eventStore.metrics.from: the NetworkPolicy would keep the scraper out" }}
+{{- end }}
+{{- if and $cm (not $es.tls.secretName) }}
+# Server auth only: the CA signs client certificates for gateways alone.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  secretName: {{ $tlsSecret | quote }}
+  dnsNames: [{{ printf "%s.%s.svc" $name .Release.Namespace | quote }}]
+  usages: ["server auth"]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  duration: {{ .Values.xds.certManager.duration }}
+  renewBefore: {{ .Values.xds.certManager.renewBefore }}
+  issuerRef: {{- toYaml .Values.xds.certManager.issuerRef | nindent 4 }}
+---
+{{- end }}
+{{- if $builtin }}
+{{- /* A disk that fills stops PostgreSQL, and it cannot recover by itself
+(measured: docs/design/events.md). So the size limit needs room above it for
+WAL, the queue, and what is written before writes stop. */}}
+{{- if not (regexMatch "^[1-9][0-9]*(Mi|Gi|Ti)$" $pgStorage) }}
+{{- fail "eventStore.postgres.storage must be in Mi, Gi or Ti" }}
+{{- end }}
+{{- $unit := ternary 1099511627776 (ternary 1073741824 1048576 (hasSuffix "Gi" $pgStorage)) (hasSuffix "Ti" $pgStorage) }}
+{{- $storage := mul (regexFind "^[0-9]+" $pgStorage | int64) $unit }}
+{{- if or (le (int64 $es.maxBytes) 0) (gt (mul (add (int64 $es.maxBytes) $trBytes) 5) (mul $storage 4)) }}
+{{- fail "eventStore.maxBytes must be set, and with eventStore.traffic.maxBytes (while controlplane.traffic is on) at most 80% of eventStore.postgres.storage" }}
+{{- end }}
+{{- /* Past the limit go the burst of a minute of the rate, at least 2 MiB a
+replica, what the rate refills in the about 10 seconds before the limit is
+noticed, and each replica's queue. A restart fills the burst again, so several
+in a row can pass this. max_wal_size is 5% of the volume and only a target: WAL can pass it
+when checkpoints fall behind, so twice that is kept. It is room, not a promise. */}}
+{{- if gt (add (int64 $es.maxBytes) $trBytes (mul $rate 70) (mul $replicas 2097152) (mul $replicas (int64 $es.queueBytes)) (div $storage 10)) $storage }}
+{{- fail "eventStore.postgres.storage must hold maxBytes, 70 seconds of maxBytesPerSecond, each replica's queueBytes and 10% for WAL" }}
+{{- end }}
+{{- if and $cm (not $pg.tlsSecret) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}-pg
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  secretName: {{ $pgTls | quote }}
+  dnsNames: [{{ include "mxwaf.eventStorePgHost" . | quote }}]
+  usages: ["server auth"]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  duration: {{ .Values.xds.certManager.duration }}
+  renewBefore: {{ .Values.xds.certManager.renewBefore }}
+  issuerRef: {{- toYaml .Values.xds.certManager.issuerRef | nindent 4 }}
+---
+{{- end }}
+{{- /* Passwords are generated once and kept across upgrades and uninstalls:
+the volume outlives them, and holds the first ones. Never in values. Without
+a cluster to ask (helm template, GitOps) a generated one would change on each
+rendering and land in the rendered files, so a Secret of your own is needed. */}}
+{{- $secretName := include "mxwaf.eventStoreDbSecret" . }}
+{{- if not $pg.existingSecret }}
+{{- if not (lookup "v1" "Namespace" "" "kube-system") }}
+{{- fail "eventStore.postgres.existingSecret is required when rendering without a cluster: a generated password would change each time and be in the output" }}
+{{- end }}
+{{- $old := lookup "v1" "Secret" .Release.Namespace $secretName }}
+{{- $get := dict }}
+{{- range $k := list "admin-password" "store-password" "reader-password" "ui-password" }}
+{{- $v := randAlphaNum 40 }}
+{{- if and $old $old.data (hasKey $old.data $k) }}{{- $v = index $old.data $k | b64dec }}{{- end }}
+{{- $_ := set $get $k $v }}
+{{- end }}
+{{- $host := include "mxwaf.eventStorePgHost" . }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations: { helm.sh/resource-policy: keep }
+type: Opaque
+stringData:
+  admin-password: {{ index $get "admin-password" | quote }}
+  store-password: {{ index $get "store-password" | quote }}
+  reader-password: {{ index $get "reader-password" | quote }}
+  writer-dsn: {{ printf "postgres://mxwaf_store:%s@%s:5432/mxwaf?sslmode=verify-full&sslrootcert=/etc/mxwaf/eventstore-db/ca.crt" (index $get "store-password") $host | quote }}
+  reader-dsn: {{ printf "postgres://mxwaf_reader:%s@%s:5432/mxwaf?sslmode=verify-full&sslrootcert=/etc/mxwaf/eventstore-db/ca.crt" (index $get "reader-password") $host | quote }}
+  ui-password: {{ index $get "ui-password" | quote }}
+  ui-dsn: {{ printf "postgres://mxwaf_ui:%s@%s:5432/mxwaf?sslmode=verify-full&sslrootcert=/etc/mxwaf/eventstore-db/ca.crt" (index $get "ui-password") $host | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-pg
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+data:
+  # TLS or nothing, and the store's two roles only, from the network: the
+  # superuser is for the container itself.
+  pg_hba.conf: |
+    local all postgres peer
+    local all all scram-sha-256
+    hostssl mxwaf mxwaf_store,mxwaf_reader,mxwaf_ui all scram-sha-256
+  10-roles.sh: |
+    #!/bin/sh
+    set -eu
+    # From files, inside psql: arguments show in process listings.
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -v db="$POSTGRES_DB" <<'SQL'
+    \set store `cat /etc/mxwaf/pg-secret/store-password`
+    \set reader `cat /etc/mxwaf/pg-secret/reader-password`
+    \set ui `cat /etc/mxwaf/pg-secret/ui-password`
+    CREATE ROLE mxwaf_store LOGIN PASSWORD :'store';
+    CREATE ROLE mxwaf_reader LOGIN PASSWORD :'reader';
+    GRANT ALL ON DATABASE :"db" TO mxwaf_store;
+    GRANT ALL ON SCHEMA public TO mxwaf_store;
+    GRANT USAGE ON SCHEMA public TO mxwaf_reader;
+    -- The UI's accounts, in a schema of their own: the store's roles are
+    -- given nothing in it, and this role nothing on the events.
+    CREATE ROLE mxwaf_ui LOGIN PASSWORD :'ui';
+    CREATE SCHEMA mxwaf_ui AUTHORIZATION mxwaf_ui;
+    SQL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-pg
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  selector: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore-db }
+  ports:
+    - { name: postgres, port: 5432, targetPort: postgres }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}-pg
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $name }}-pg
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore-db }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore-db }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: postgres
+          image: {{ $pg.image | quote }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/etc/mxwaf/pg-tls/tls.crt
+            - -c
+            - ssl_key_file=/etc/mxwaf/pg-tls/tls.key
+            - -c
+            - ssl_min_protocol_version=TLSv1.2
+            - -c
+            - hba_file=/etc/mxwaf/pg/pg_hba.conf
+            - -c
+            - {{ printf "max_wal_size=%dMB" (max 32 (div $storage 22020096)) }}
+          env:
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            - { name: POSTGRES_DB, value: mxwaf }
+            # As a file: the environment of a process lasts as long as it does,
+            # and these are only needed to set up the database the first time.
+            - { name: POSTGRES_PASSWORD_FILE, value: /etc/mxwaf/pg-secret/admin-password }
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          readinessProbe:
+            exec: { command: ["pg_isready", "-h", "/var/run/postgresql", "-d", "mxwaf"] }
+          livenessProbe:
+            exec: { command: ["pg_isready", "-h", "/var/run/postgresql", "-d", "mxwaf"] }
+            initialDelaySeconds: 60
+          resources: {{- toYaml $pg.resources | nindent 12 }}
+          securityContext: {{- include "mxwaf.restricted" . | nindent 12 }}
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: run, mountPath: /var/run/postgresql }
+            - { name: tmp, mountPath: /tmp }
+            - { name: config, mountPath: /etc/mxwaf/pg, readOnly: true }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+            - { name: tls, mountPath: /etc/mxwaf/pg-tls, readOnly: true }
+            - { name: passwords, mountPath: /etc/mxwaf/pg-secret, readOnly: true }
+        # PostgreSQL reads its certificate only at start or reload, and without
+        # this one that was renewed would go on being served until it expires.
+        # Over the socket with peer authentication, which makes it the superuser:
+        # its commands are fixed and take no input, but it is no smaller than that.
+        # It reloads once at start, as a certificate may have been renewed while
+        # it was down, and counts a reload as done only once the new certificate
+        # is what a client is served: PostgreSQL keeps the old one if it cannot
+        # load the new, and says so only in its log.
+        - name: reload-tls
+          image: {{ $pg.image | quote }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              trap 'exit 0' TERM
+              export PGCONNECT_TIMEOUT=5
+              on_disk() { openssl x509 -in /etc/mxwaf/pg-tls-cert/tls.crt -noout -fingerprint -sha256; }
+              served() { timeout 10 openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256; }
+              last=
+              while :; do
+                now=$(on_disk)
+                if [ -z "$now" ]; then
+                  echo "cannot read the certificate on disk" >&2
+                elif [ "$now" != "$last" ]; then
+                  if timeout 30 psql -h /var/run/postgresql -U postgres -d postgres -Atqc 'SELECT pg_reload_conf()' >/dev/null; then
+                    sleep 2
+                    if [ "$(served)" = "$now" ]; then
+                      last=$now
+                      echo "PostgreSQL serves the certificate on disk"
+                    else
+                      echo "PostgreSQL does not serve the certificate on disk; see its log" >&2
+                    fi
+                  else
+                    echo "could not ask PostgreSQL to reload" >&2
+                  fi
+                fi
+                sleep {{ int $pg.tlsReloadSeconds }} & wait $!
+              done
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { memory: 64Mi }
+          securityContext: {{- include "mxwaf.restricted" . | nindent 12 }}
+          volumeMounts:
+            - { name: run, mountPath: /var/run/postgresql }
+            - { name: tls-cert, mountPath: /etc/mxwaf/pg-tls-cert, readOnly: true }
+      volumes:
+        - name: passwords
+          secret:
+            secretName: {{ $secretName }}
+            defaultMode: 288
+            items:
+              - { key: admin-password, path: admin-password }
+              - { key: store-password, path: store-password }
+              - { key: reader-password, path: reader-password }
+              - { key: ui-password, path: ui-password }
+        - name: run
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+        - name: config
+          configMap: { name: {{ $name }}-pg, items: [{ key: pg_hba.conf, path: pg_hba.conf }] }
+        - name: init
+          configMap: { name: {{ $name }}-pg, items: [{ key: 10-roles.sh, path: 10-roles.sh }] }
+        # 0640 and the postgres group: what PostgreSQL accepts of a key it
+        # does not own.
+        - name: tls
+          secret: { secretName: {{ $pgTls | quote }}, defaultMode: 416 }
+        # What reload-tls compares; it has no use for the key.
+        - name: tls-cert
+          secret: { secretName: {{ $pgTls | quote }}, defaultMode: 416, items: [{ key: tls.crt, path: tls.crt }] }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with $pg.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources: { requests: { storage: {{ $pgStorage | quote }} } }
+---
+# Only the store and this release's control plane reach the database.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-pg
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore-db }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore }
+        - podSelector:
+            matchLabels: {{- include "mxwaf.cpSelector" . | nindent 14 }}
+      ports:
+        - { port: postgres }
+---
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $es.replicas }}
+  selector:
+    matchLabels: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore }
+    spec:
+      serviceAccountName: {{ $name }}
+      # Past the 30 seconds stopping can take at worst, so that what it loses
+      # is counted and logged rather than cut off.
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: eventstore
+          image: {{ .Values.images.controlplane }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command:
+            - /usr/local/bin/mxwaf-eventstore
+            - {{ printf "-listen=:%d" (int $es.port) }}
+            - {{ printf "-metrics-listen=:%d" (int $es.metricsPort) }}
+            - -cert=/etc/mxwaf/tls/tls.crt
+            - -key=/etc/mxwaf/tls/tls.key
+            - -client-ca=/etc/mxwaf/tls/ca.crt
+            - -dsn-file=/etc/mxwaf/eventstore/writer-dsn
+            - {{ printf "-retention=%s" $es.retention | quote }}
+            - {{ printf "-max-bytes=%d" (int64 $es.maxBytes) }}
+            - {{ printf "-per-gateway-bytes-per-second=%d" (int64 $es.perGatewayBytesPerSecond) }}
+            - {{ printf "-max-bytes-per-second=%d" (int64 $es.maxBytesPerSecond) }}
+            - {{ printf "-blocked-share=%v" $es.blockedShare }}
+            - {{ printf "-passes-stop-at=%v" $es.passesStopAt }}
+            - {{ printf "-replicas=%d" $replicas }}
+            - {{ printf "-queue-bytes=%d" (int64 $es.queueBytes) }}
+            {{- if $es.keepAll }}
+            - -keep-all
+            {{- end }}
+            {{- if $es.keepDetail }}
+            - -keep-detail
+            {{- end }}
+            {{- /* Off, the store refuses summaries: the volume was sized without them. */}}
+            {{- if $trOn }}
+            - -traffic
+            {{- end }}
+            - {{ printf "-summary-minute-retention=%s" $tr.minuteRetention | quote }}
+            - {{ printf "-summary-hour-retention=%s" $tr.hourRetention | quote }}
+            - {{ printf "-summary-max-bytes=%d" (int64 $tr.maxBytes) }}
+            - {{ printf "-summary-bytes-per-second=%d" (int64 $tr.bytesPerSecond) }}
+            - {{ printf "-summary-per-gateway-bytes-per-second=%d" (int64 $tr.perGatewayBytesPerSecond) }}
+            - {{ printf "-summary-max-instances-per-gateway=%d" (int64 $tr.maxInstancesPerGateway) }}
+            - {{ printf "-summary-max-routes-per-gateway=%d" (int64 $tr.maxRoutesPerGateway) }}
+            - {{ printf "-rate-max-series=%d" (int64 $tr.rateMaxSeries) }}
+            {{- if $tr.mmdb.existingClaim }}
+            - {{ printf "-mmdb=/var/lib/mxwaf/mmdb/%s" $tr.mmdb.path | quote }}
+            {{- end }}
+          env:
+            - name: GOMEMLIMIT
+              value: {{ div (mul $limitBytes 85) 100 | quote }}
+          ports:
+            - { name: events, containerPort: {{ $es.port }} }
+            - { name: ops, containerPort: {{ $es.metricsPort }} }
+          readinessProbe:
+            httpGet: { path: /readyz, port: ops }
+          livenessProbe:
+            httpGet: { path: /healthz, port: ops }
+          resources: {{- toYaml $es.resources | nindent 12 }}
+          securityContext: {{- include "mxwaf.restricted" . | nindent 12 }}
+          volumeMounts:
+            - { name: tls, mountPath: /etc/mxwaf/tls, readOnly: true }
+            - { name: dsn, mountPath: /etc/mxwaf/eventstore, readOnly: true }
+            - { name: eventstore-db-ca, mountPath: /etc/mxwaf/eventstore-db, readOnly: true }
+            {{- if $tr.mmdb.existingClaim }}
+            - { name: mmdb, mountPath: /var/lib/mxwaf/mmdb, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: tls
+          secret: { secretName: {{ $tlsSecret | quote }}, defaultMode: 288 }
+        - name: dsn
+          secret:
+            secretName: {{ include "mxwaf.eventStoreDbSecret" . | quote }}
+            defaultMode: 288
+            items: [{ key: writer-dsn, path: writer-dsn }]
+        {{- if $tr.mmdb.existingClaim }}
+        - name: mmdb
+          persistentVolumeClaim: { claimName: {{ $tr.mmdb.existingClaim | quote }}, readOnly: true }
+        {{- end }}
+        {{- include "mxwaf.eventStoreDbCa" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  selector: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore }
+  ports:
+    - { name: events, port: {{ $es.port }}, targetPort: events }
+---
+# Gateways of any release send here; a client certificate is required anyway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        # Every Gateway's proxies, which the control plane makes here.
+        - podSelector:
+            matchLabels: {{- include "mxwaf.gwSelector" . | nindent 14 }}
+      ports:
+        - { port: events }
+    {{- with $es.metrics.from }}
+    - from: {{- toYaml . | nindent 8 }}
+      ports:
+        - { port: ops }
+    {{- end }}
+---
+# To bind to whoever reads all of a Gateway's events through the management
+# API. Reading the Gateway itself does not give them: a shared Gateway's events
+# hold every tenant's clients.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-gateway-events-reader-{{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways/events"]
+    verbs: ["get"]
+{{- if $es.metrics.podMonitor.enabled }}
+{{- if not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PodMonitor") }}
+{{- fail "eventStore.metrics.podMonitor.enabled needs the PodMonitor resource of the Prometheus Operator" }}
+{{- end }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: mxwaf, app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: eventstore }
+  podMetricsEndpoints:
+    - port: ops
+      path: /metrics
+      interval: {{ $es.metrics.podMonitor.interval }}
+{{- end }}
+{{- if $es.metrics.prometheusRule.enabled }}
+{{- if not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule") }}
+{{- fail "eventStore.metrics.prometheusRule.enabled needs the PrometheusRule resource of the Prometheus Operator" }}
+{{- end }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: mxwaf-eventstore
+      rules:
+        - alert: MxwafEventStoreFull
+          expr: max(mxwaf_eventstore_full) == 1
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: The event store reached its size limit and drops new events until retention frees room.
+        - alert: MxwafEventStorePassesStopped
+          expr: max(mxwaf_eventstore_passes_stopped) == 1
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: The event store is nearly full; passed events are dropped, and only blocked ones written, until retention frees room.
+        # Blocked events are what a look back starts from, so their loss alone wakes
+        # someone, when it is the store that fails them. A rate limit is reached from
+        # outside, by a scan with blocked requests: it must not wake anyone by itself.
+        - alert: MxwafEventStoreLosingBlockedEvents
+          expr: sum by (reason) (increase(mxwaf_eventstore_dropped_total{kind="blocked",reason!~"gateway-rate|total-rate"}[10m])) > 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "The event store lost blocked events: {{`{{ $labels.reason }}`}}."
+        - alert: MxwafEventStoreBlockedEventsOverRate
+          expr: sum by (reason) (increase(mxwaf_eventstore_dropped_total{kind="blocked",reason=~"gateway-rate|total-rate"}[10m])) > 0
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Blocked events are over the event store's rate, so some are not kept: {{`{{ $labels.reason }}`}}."
+        - alert: MxwafEventStoreLosingPassedEvents
+          expr: sum by (reason) (increase(mxwaf_eventstore_dropped_total{kind="passed"}[10m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "The event store lost passed events: {{`{{ $labels.reason }}`}}."
+        - alert: MxwafEventStoreRejectingEvents
+          expr: sum by (reason) (increase(mxwaf_eventstore_dropped_total{kind="unknown"}[10m])) > 0
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "The event store keeps rejecting events: {{`{{ $labels.reason }}`}}. For time: a clock off, or a sender over an hour behind."
+        - alert: MxwafEventStoreDatabaseDown
+          expr: min(mxwaf_eventstore_database_connected) == 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: The event store does not reach its database.
+        - alert: MxwafEventStoreSizeUnknown
+          expr: max(mxwaf_eventstore_size_unknown) == 1
+          labels: { severity: critical }
+          annotations:
+            summary: The size of the events cannot be measured, so passed events are dropped; blocked ones go on and could fill the volume.
+        # Nothing above fires with no store to scrape.
+        - alert: MxwafEventStoreAbsent
+          expr: absent(mxwaf_eventstore_queued)
+          for: 10m
+          labels: { severity: critical }
+          annotations:
+            summary: No event store is being scraped.
+        - alert: MxwafEventStoreNotMaintained
+          # max: one replica doing it is enough, and they take turns.
+          expr: time() - max(mxwaf_eventstore_last_maintained_timestamp_seconds) > 1800
+          labels: { severity: critical }
+          annotations:
+            summary: Event partitions have not been maintained for 30 minutes; new events will soon have none, and old ones stay.
+        - alert: MxwafTrafficEvicted
+          expr: sum(increase(mxwaf_eventstore_summary_evicted_days_total[1h])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: Traffic summaries reached their size limit; the oldest days of hour rows were deleted early.
+        - alert: MxwafTrafficFull
+          expr: max(mxwaf_eventstore_summary_full) == 1
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: Minute rows alone fill the traffic summaries' room; new summaries are dropped.
+        - alert: MxwafTrafficDropping
+          expr: sum by (reason) (increase(mxwaf_eventstore_summary_dropped_total{reason!~"duplicate"}[10m])) > 0
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "The event store keeps dropping traffic summaries: {{`{{ $labels.reason }}`}}."
+        - alert: MxwafTrafficRegionDatabase
+          expr: sum(increase(mxwaf_eventstore_mmdb_load_failures_total[1h])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: The region database (mmdb) could not be read; regions are unknown or from the one before.
+        - alert: MxwafEventShippingLosingEvents
+          expr: sum by (reason) (increase(mxwaf_eventship_store_dropped_total[10m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "Events did not reach the event store: {{`{{ $labels.reason }}`}}."
+        - alert: MxwafEventStoreRefusing
+          expr: sum by (reason) (rate(mxwaf_eventstore_refused_batches_total[5m])) > 0
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "The event store keeps sending batches back: {{`{{ $labels.reason }}`}}."
+{{- end }}
+{{- end }}

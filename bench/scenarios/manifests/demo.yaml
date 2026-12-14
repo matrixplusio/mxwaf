@@ -1,0 +1,228 @@
+# The demo shop (bench/demo): one Deployment and Service per role. The auth
+# role's account comes from the Secret demo-credentials, which the runner
+# makes with a password generated per run.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-auth
+  namespace: bench-demo
+  labels: { app: demo-auth, mxwaf-bench: "true" }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: demo-auth } }
+  template:
+    metadata:
+      labels: { app: demo-auth, mxwaf-bench: "true" }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: demo
+        image: ${BENCH_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/demo", "-role", "auth"]
+        env:
+        - name: DEMO_USER
+          valueFrom: { secretKeyRef: { name: demo-credentials, key: user } }
+        - name: DEMO_PASSWORD
+          valueFrom: { secretKeyRef: { name: demo-credentials, key: password } }
+        ports:
+        - { name: http, containerPort: 8080 }
+        - { name: grpc, containerPort: 9090 }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 2
+        resources:
+          requests: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+          limits: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-auth
+  namespace: bench-demo
+spec:
+  selector: { app: demo-auth }
+  ports:
+  - { name: http, port: 8080, targetPort: 8080, appProtocol: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-catalog
+  namespace: bench-demo
+  labels: { app: demo-catalog, mxwaf-bench: "true" }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: demo-catalog } }
+  template:
+    metadata:
+      labels: { app: demo-catalog, mxwaf-bench: "true" }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: demo
+        image: ${BENCH_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/demo", "-role", "catalog"]
+        ports:
+        - { name: http, containerPort: 8080 }
+        - { name: grpc, containerPort: 9090 }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 2
+        resources:
+          requests: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+          limits: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-catalog
+  namespace: bench-demo
+spec:
+  selector: { app: demo-catalog }
+  ports:
+  - { name: http, port: 8080, targetPort: 8080, appProtocol: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-upload
+  namespace: bench-demo
+  labels: { app: demo-upload, mxwaf-bench: "true" }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: demo-upload } }
+  template:
+    metadata:
+      labels: { app: demo-upload, mxwaf-bench: "true" }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: demo
+        image: ${BENCH_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/demo", "-role", "upload"]
+        ports:
+        - { name: http, containerPort: 8080 }
+        - { name: grpc, containerPort: 9090 }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 2
+        resources:
+          requests: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+          limits: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-upload
+  namespace: bench-demo
+spec:
+  selector: { app: demo-upload }
+  ports:
+  - { name: http, port: 8080, targetPort: 8080, appProtocol: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-realtime
+  namespace: bench-demo
+  labels: { app: demo-realtime, mxwaf-bench: "true" }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: demo-realtime } }
+  template:
+    metadata:
+      labels: { app: demo-realtime, mxwaf-bench: "true" }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: demo
+        image: ${BENCH_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/demo", "-role", "realtime"]
+        ports:
+        - { name: http, containerPort: 8080 }
+        - { name: grpc, containerPort: 9090 }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 2
+        resources:
+          requests: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+          limits: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-realtime
+  namespace: bench-demo
+spec:
+  selector: { app: demo-realtime }
+  ports:
+  - { name: http, port: 8080, targetPort: 8080, appProtocol: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-orders
+  namespace: bench-demo
+  labels: { app: demo-orders, mxwaf-bench: "true" }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: demo-orders } }
+  template:
+    metadata:
+      labels: { app: demo-orders, mxwaf-bench: "true" }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+      - name: demo
+        image: ${BENCH_IMAGE}
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/demo", "-role", "orders"]
+        ports:
+        - { name: http, containerPort: 8080 }
+        - { name: grpc, containerPort: 9090 }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 2
+        resources:
+          requests: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+          limits: { cpu: "${DEMO_CPU}", memory: "${DEMO_MEMORY}" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-orders
+  namespace: bench-demo
+spec:
+  selector: { app: demo-orders }
+  ports:
+  - { name: grpc, port: 9090, targetPort: 9090, appProtocol: kubernetes.io/h2c }

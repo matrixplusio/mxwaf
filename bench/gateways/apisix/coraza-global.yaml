@@ -1,0 +1,28 @@
+# Coraza on every route of the Gateway, blocking, as a global plugin of the
+# GatewayProxy (spec.plugins, present in the controller's CRD), with CRS
+# v4.30.0 and gateways/coraza/setup.conf inlined by gateways/coraza/crs430.py
+# in place of the placeholder (the plugin's embedded CRS is v4.14.0). Not run yet (see gateway.sh).
+apiVersion: apisix.apache.org/v1alpha1
+kind: GatewayProxy
+metadata:
+  name: bench
+  namespace: ${GW_NS}
+  labels: { mxwaf-bench: "true" }
+spec:
+  provider:
+    type: ControlPlane
+    controlPlane:
+      service: { name: apisix-admin, port: 9180 }
+      auth:
+        type: AdminKey
+        adminKey:
+          valueFrom: { secretKeyRef: { name: apisix-admin-key, key: key } }
+  plugins:
+  - name: coraza-filter
+    enabled: true
+    config:
+      conf:
+        default_directives: default
+        directives_map:
+          default:
+          - __CRS430_DIRECTIVES__

@@ -1,0 +1,17 @@
+# istio/istiod 1.31.3, ingress only (no sidecars are injected in bench-*).
+# meshConfig.defaultConfig.concurrency is set by the runner to WORKERS: Istio
+# derives it from CPU requests/limits when unset, set explicitly here so that
+# every gateway runs the same number of workers.
+# Sources: https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/
+#          https://istio.io/latest/docs/ops/deployment/performance-and-scalability/
+meshConfig:
+  # "Empty value disables access logging."
+  accessLogFile: ""
+pilot:
+  autoscaleEnabled: false
+  replicaCount: 1
+  # The control plane is not what is measured; a fixed allowance keeps it
+  # from taking CPU from the data plane's share by surprise.
+  resources:
+    requests: { cpu: 500m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }

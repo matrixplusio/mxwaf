@@ -1,0 +1,199 @@
+# Cases whose expected result depends on the HTTP server in front of the rule
+# engine rather than on the rules: what Envoy does with the request before the
+# filter sees it. Each entry gives the result observed on this gateway and the
+# reason for it. The rule set's upstream keeps the same kind of list for
+# Apache and for Nginx.
+#
+# These are differences, not approvals: an entry records what happens, and a
+# reason that could not be confirmed says so.
+version: "v0.0.0"
+meta:
+  engine: "mxwaf"
+  platform: "envoy"
+  annotations:
+    - purpose: "CRS test suite"
+test_overrides:
+  - rule_id: 911100
+    test_ids: [5, 7]
+    reason: "Envoy rejects an unknown method with 400 before any filter runs."
+    output:
+      status: 400
+  - rule_id: 920100
+    test_ids: [4]
+    reason: "There is no route for CONNECT in this test configuration, so Envoy answers 404; the method rule still matches."
+    output:
+      status: 404
+      log:
+        no_expect_ids: [920100]
+  - rule_id: 920100
+    test_ids: [10]
+    reason: "Envoy rejects an unknown method with 400 before any filter runs."
+    output:
+      status: 400
+  - rule_id: 920100
+    test_ids: [14]
+    reason: "Envoy rejects a malformed request line with 400 before any filter runs."
+    output:
+      status: 400
+  - rule_id: 920100
+    test_ids: [16]
+    reason: "Envoy turns an absolute-form request target into origin form before filters see it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [920100]
+  - rule_id: 920171
+    test_ids: [2, 3]
+    reason: "Envoy decodes a chunked body and removes Transfer-Encoding before filters see the request."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [920171]
+  - rule_id: 920180
+    test_ids: [4]
+    reason: "A request line that says HTTP/2.0 on an HTTP/1 connection is handled as HTTP/1; the POST then has no length, and the rule applies."
+    output:
+      status: 200
+      log:
+        expect_ids: [920180]
+  - rule_id: 920181
+    test_ids: [1]
+    reason: "Envoy rejects a request with both Content-Length and Transfer-Encoding with 400 before any filter runs."
+    output:
+      status: 400
+  - rule_id: 920210
+    test_ids: [2, 3, 4, 6, 7]
+    reason: "Envoy consumes the Connection header; filters do not see it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [920210]
+  - rule_id: 920270
+    test_ids: [4]
+    reason: "Apache answers 400 by itself; Envoy passes the request on, and the rule matches."
+    output:
+      status: 200
+      log:
+        expect_ids: [920270]
+  - rule_id: 920274
+    test_ids: [1]
+    reason: "Apache answers 400 by itself; Envoy passes the request on, and the rule matches."
+    output:
+      status: 200
+      log:
+        expect_ids: [920274]
+  - rule_id: 920280
+    test_ids: [1]
+    reason: "Envoy supplies the configured default host for an HTTP/1.0 request that has none."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [920280]
+  - rule_id: 920280
+    test_ids: [3]
+    reason: "With HTTP/1.0 accepted, as it is in this test configuration, Envoy handles this request line as HTTP/1.0 and supplies the default host."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [920280]
+  - rule_id: 920290
+    test_ids: [1]
+    reason: "Apache answers 400 by itself; Envoy passes the request on, and the rule matches."
+    output:
+      status: 200
+      log:
+        expect_ids: [920290]
+  - rule_id: 920430
+    test_ids: [3, 5, 8, 9]
+    reason: "With HTTP/1.0 accepted, as it is in this test configuration, Envoy handles this request line as HTTP/1.0."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [920430]
+  - rule_id: 921140
+    test_ids: [1]
+    reason: "Envoy does not answer 400 for a bare carriage return in a header value. The rule is not expected to match and does not. Whether the carriage return reaches the backend has not been checked."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [921140]
+  - rule_id: 922130
+    test_ids: [1, 2, 4, 7]
+    reason: "The engine refuses this multipart body as malformed and reports that under its own id instead of the rule's."
+    output:
+      status: 200
+      log:
+        match_regex: '\[id "body-malformed"\]'
+  - rule_id: 932161
+    test_ids: [7, 9, 10, 11, 12]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [932161]
+  - rule_id: 932207
+    test_ids: [1, 2, 7]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [932207]
+  - rule_id: 932237
+    test_ids: [4, 10]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [932237]
+  - rule_id: 932239
+    test_ids: [6, 7, 19, 27, 29]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [932239]
+  - rule_id: 932390
+    test_ids: [9]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [932390]
+  - rule_id: 934120
+    test_ids: [23, 24, 25, 26, 39]
+    reason: "Envoy rejects non-ASCII bytes in the request target with 400 before any filter runs."
+    output:
+      status: 400
+  - rule_id: 941101
+    test_ids: [1]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [941101]
+  - rule_id: 941110
+    test_ids: [4]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [941110]
+  - rule_id: 941120
+    test_ids: [49, 50]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [941120]
+  - rule_id: 942280
+    test_ids: [3]
+    reason: "Envoy removes a Referer that is not a valid URL; neither the filter nor the backend sees it."
+    output:
+      status: 200
+      log:
+        no_expect_ids: [942280]
+  - rule_id: 949110
+    test_ids: [4]
+    reason: "Envoy rejects an unknown method with 400 before any filter runs."
+    output:
+      status: 400

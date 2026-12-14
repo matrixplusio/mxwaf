@@ -1,0 +1,74 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mxwaf-controlplane
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  - secrets
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - backendtlspolicies
+  - gatewayclasses
+  - gateways
+  - grpcroutes
+  - httproutes
+  - referencegrants
+  - tcproutes
+  - tlsroutes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - backendtlspolicies/status
+  - gatewayclasses/status
+  - gateways/status
+  - grpcroutes/status
+  - httproutes/status
+  - tcproutes/status
+  - tlsroutes/status
+  verbs:
+  - update
+- apiGroups:
+  - mxwaf.matrixplus.io
+  resources:
+  - accesspolicies
+  - authpolicies
+  - backendpolicies
+  - gatewaypolicies
+  - ipgroups
+  - wafpolicies
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - mxwaf.matrixplus.io
+  resources:
+  - accesspolicies/status
+  - authpolicies/status
+  - backendpolicies/status
+  - gatewaypolicies/status
+  - wafpolicies/status
+  verbs:
+  - update
