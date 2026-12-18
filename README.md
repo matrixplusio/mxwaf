@@ -99,18 +99,9 @@ The screenshots use the console's built-in sample data; addresses are documentat
 
 ## 架构 / Architecture
 
-```mermaid
-flowchart LR
-  client["客户端 / Client"] -->|"HTTP(S) · gRPC · WebSocket"| proxy
-  subgraph proxy["网关 / Gateway"]
-    envoy["Envoy"] --- waf["WAF 引擎 / WAF engine<br>(Rust)"]
-  end
-  proxy --> backend["后端服务 / Backends"]
-  k8s[("Kubernetes API<br>Gateway API + 策略 / policies")] --> cp["控制面 / Control plane<br>(Go)"]
-  cp -->|"xDS · mTLS"| proxy
-  ui["管理界面 / Web console"] --> cp
-  proxy -->|"事件 / events"| events[("stdout · Kafka · PostgreSQL")]
-```
+<p align="center">
+  <img src="docs/images/architecture.svg" alt="MXWAF 架构 / MXWAF architecture" width="880">
+</p>
 
 详见 [docs/design/architecture.md](docs/design/architecture.md)。
 
