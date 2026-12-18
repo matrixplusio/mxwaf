@@ -217,7 +217,7 @@ func TestAccessMergeOfOnePolicyPerRoute(t *testing.T) {
 		}
 		t.Logf("%d routes, one policy each, under 4096+4095: %v", n, took)
 		// Measured about 17 ms at 1000 routes and 90 ms at 3000.
-		if limit := time.Duration(n) * 150 * time.Microsecond; took > limit {
+		if limit := timeScale * time.Duration(n) * 150 * time.Microsecond; took > limit {
 			t.Errorf("%d routes: resolving took %v; at most %v", n, took, limit)
 		}
 	}

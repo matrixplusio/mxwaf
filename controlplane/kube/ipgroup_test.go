@@ -187,7 +187,7 @@ func TestIPGroupExpansionAtTheBoundsIsFast(t *testing.T) {
 	}
 	took := time.Since(start)
 	t.Logf("64 groups read, 64 policies expanded and checked: %v", took)
-	if took > 2*time.Second {
+	if took > timeScale*2*time.Second {
 		t.Errorf("expansion took %v; at most 2 s", took)
 	}
 }
