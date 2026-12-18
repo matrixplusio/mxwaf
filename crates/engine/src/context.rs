@@ -5477,25 +5477,33 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
-        // Long `allOf` chains compile in proportion too.
-        let chain: Vec<String> = (0..8000)
-            .map(|n| {
-                format!(
-                    r##""C{n}": {{"allOf": [{{"$ref": "#/components/schemas/C{}"}}]}}"##,
-                    n + 1
-                )
-            })
-            .collect();
-        let text = format!(
-            r##"{{"openapi": "3.0.3", "components": {{"schemas": {{{}, "C8000": {{"type": "object"}}}}}}, "paths": {{"/o": {{"post": {{"requestBody": {{"content": {{"application/json": {{"schema": {{"$ref": "#/components/schemas/C0"}}}}}}}}}}}}}}}}"##,
-            chain.join(",")
-        );
+        // Long `allOf` chains compile in proportion too. Compared against a
+        // quarter-length chain rather than a fixed time, so a slow CI runner
+        // does not fail it: linear work grows about 4x, quadratic about 16x.
+        let chain = |len: usize| {
+            let links: Vec<String> = (0..len)
+                .map(|n| {
+                    format!(
+                        r##""C{n}": {{"allOf": [{{"$ref": "#/components/schemas/C{}"}}]}}"##,
+                        n + 1
+                    )
+                })
+                .collect();
+            format!(
+                r##"{{"openapi": "3.0.3", "components": {{"schemas": {{{}, "C{len}": {{"type": "object"}}}}}}, "paths": {{"/o": {{"post": {{"requestBody": {{"content": {{"application/json": {{"schema": {{"$ref": "#/components/schemas/C0"}}}}}}}}}}}}}}}}"##,
+                links.join(",")
+            )
+        };
+        let (short, long) = (chain(2000), chain(8000));
         let start = std::time::Instant::now();
-        let definition = Definition::compile(text.as_bytes(), "").expect("valid");
+        Definition::compile(short.as_bytes(), "").expect("valid");
+        let quarter = start.elapsed();
+        let start = std::time::Instant::now();
+        let definition = Definition::compile(long.as_bytes(), "").expect("valid");
+        let whole = start.elapsed();
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            start.elapsed()
+            whole < std::time::Duration::from_secs(1) || whole < quarter * 8,
+            "2000 links {quarter:?}, 8000 links {whole:?}"
         );
         assert!(definition
             .diagnostics()

@@ -4,7 +4,7 @@
 # set the numbers. The tarballs' SHA-256 are the ones the release publishes
 # (ghz-linux-<arch>.tar.gz.sha256), checked by the build.
 #   docker build -t mxwaf-bench-ghz:0.121.0 bench/tools/ghz
-FROM golang:1.27.3@sha256:2920bb124f1a2e12a1d39f0cab756ae0068441ee1da7655dec7f5e374944095b AS fetch
+FROM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS fetch
 ARG TARGETARCH
 ADD --checksum=sha256:02a40abcfc10b98eab5b693511abe044f5a3410d77bcc86c9a3a0eeb615eb77a \
     https://github.com/bojand/ghz/releases/download/v0.121.0/ghz-linux-arm64.tar.gz /tmp/ghz-arm64.tar.gz

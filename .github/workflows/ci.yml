@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  GO_VERSION: "1.27.3"
+  GO_VERSION: "1.27.5"
   HELM_VERSION: "v4.2.3"
   HELM_SHA256: "e9b88b4ee95b18c706839c28d3a0220e5bc470e9cd9262410c90793c45ff8b7c"
   CARGO_AUDIT_VERSION: "0.22.2"
@@ -68,8 +68,11 @@ jobs:
           echo "${HELM_SHA256}  helm.tgz" | sha256sum -c -
           tar -xzf helm.tgz linux-amd64/helm && sudo install linux-amd64/helm /usr/local/bin/helm
       - run: make chart-check
-      - run: helm lint deploy/helm/mxwaf --set gateway.namespace=infra --set gateway.name=edge
-      - run: helm template t deploy/helm/mxwaf --set gateway.namespace=infra --set gateway.name=edge > /dev/null
+      # cert-manager is required (it issues each Gateway's xDS client
+      # certificate), so every render names an Issuer.
+      - run: >-
+          helm lint deploy/helm/mxwaf --set gateway.namespace=infra --set gateway.name=edge
+          --set xds.certManager.enabled=true --set xds.certManager.issuerRef.name=ca
       - run: >-
           helm template t deploy/helm/mxwaf --set gateway.namespace=infra --set gateway.name=edge
           --set xds.certManager.enabled=true --set xds.certManager.issuerRef.name=ca > /dev/null
