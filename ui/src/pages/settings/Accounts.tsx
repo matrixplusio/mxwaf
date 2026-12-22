@@ -1,14 +1,17 @@
-import { Alert, Button, Input, Message, Modal, Popconfirm, Radio, Select, Switch, Table, Tag, Tooltip } from "@arco-design/web-react";
+import { Alert, Button, Dropdown, Input, Menu, Message, Modal, Popconfirm, Radio, Select, Switch, Table, Tag, Tooltip } from "@arco-design/web-react";
 import type { ColumnProps } from "@arco-design/web-react/es/Table/interface";
-import { useState } from "react";
-import { ACCOUNT_NAME, MIN_PASSWORD, accountApi, accountChange, type AccountApi, type ManagedAccount } from "../../api/accounts.ts";
+import { useEffect, useState } from "react";
+import { ACCOUNT_NAME, accountApi, accountChange, locked, type AccountApi, type ManagedAccount } from "../../api/accounts.ts";
 import type { ApiError } from "../../api/backend.ts";
-import { I, type IconName } from "../../components/icons.tsx";
+import { I } from "../../components/icons.tsx";
 import { Avatar, Chips, KpiRow, When, type KpiItem } from "./parts.tsx";
-import { Async, Badge, Empty, ErrorBox, KpiIcon, Panel } from "../../components/ui.tsx";
+import { Async, Badge, Empty, ErrorBox, Panel, Tip } from "../../components/ui.tsx";
 import { asApiError, isGlobalAdmin, useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
+import { LoginSecurity } from "./loginSecurity.tsx";
 import { LABEL_RE } from "../../lib/policy.ts";
+import { dateTime } from "../../lib/time.ts";
+import { charClasses, classesRuleText, containsName, isWeakPassword, weakPasswordText, type PasswordRules } from "../../lib/password.ts";
 
 type T = (zh: string, en: string) => string;
 type Role = ManagedAccount["role"];
@@ -19,10 +22,13 @@ const MAX_NAMESPACES = 256;
 // Passwords are limited in bytes on the server, not characters.
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
-function passwordProblem(pw: string, again: string, t: T): string | null {
+function passwordProblem(pw: string, again: string, t: T, rules: PasswordRules, name: string): string | null {
+  const min = rules.min;
   if (pw === "") return null;
-  if (bytes(pw) < MIN_PASSWORD) return t(`至少 ${MIN_PASSWORD} 个字符`, `At least ${MIN_PASSWORD} characters`);
+  if (bytes(pw) < min) return t(`至少 ${min} 个字符`, `At least ${min} characters`);
   if (bytes(pw) > MAX_PASSWORD_BYTES) return t("太长", "Too long");
+  if (containsName(pw, name)) return t("不能包含账号名或 mxwaf", "Must contain neither the account name nor mxwaf");
+  if (charClasses(pw) < rules.classes) return t(`至少包含 ${rules.classes} 类字符：大写、小写、数字、符号`, `Needs ${rules.classes} kinds: upper-case, lower-case, digits, symbols`);
   if (again !== "" && again !== pw) return t("两次输入不一致", "The two entries differ");
   return null;
 }
@@ -39,8 +45,9 @@ export function enabledGlobalAdmins(rows: { role: string; allNamespaces: boolean
   return rows.filter((a) => a.role === "admin" && a.allNamespaces && !a.disabled).length;
 }
 
-function Problem({ error, op }: { error: ApiError; op: "create" | "change" }) {
+function Problem({ error, op, name = "" }: { error: ApiError; op: "create" | "change"; name?: string }) {
   const { t } = useLang();
+  if (isWeakPassword(error)) return <Alert type="error" content={weakPasswordText(error, t, name)} />;
   if (error.status === 409) return <Alert type="error" title={conflictHint(op, t)} content={<span className="mono faint">{error.message}</span>} />;
   return <ErrorBox error={error} />;
 }
@@ -65,22 +72,23 @@ function NamespaceFields({ all, list, options, onAll, onList }: { all: boolean; 
 
 // Length is the one thing the page can judge without a word list, and it is what the
 // server enforces; anything cleverer would need a dependency and still guess.
-function strength(pw: string): 0 | 1 | 2 | 3 | 4 {
+function strength(pw: string, min: number): 0 | 1 | 2 | 3 | 4 {
   const n = bytes(pw);
   if (n === 0) return 0;
-  if (n < MIN_PASSWORD) return 1;
-  if (n < 16) return 2;
-  if (n < 20) return 3;
+  if (n < min) return 1;
+  if (n < min + 4) return 2;
+  if (n < min + 8) return 3;
   return 4;
 }
 
 function Strength({ pw }: { pw: string }) {
   const { t } = useLang();
-  const s = strength(pw);
+  const min = useApp().minPassword;
+  const s = strength(pw, min);
   if (s === 0) return null;
   const text = [
     "",
-    t(`太短：还差 ${MIN_PASSWORD - bytes(pw)} 个字符`, `Too short: ${MIN_PASSWORD - bytes(pw)} more characters`),
+    t(`太短：还差 ${min - bytes(pw)} 个字符`, `Too short: ${min - bytes(pw)} more characters`),
     t("可用：够最低长度", "Usable: meets the minimum"),
     t("较好", "Good"),
     t("长，难猜", "Long, hard to guess"),
@@ -94,12 +102,15 @@ function Strength({ pw }: { pw: string }) {
   );
 }
 
-function PasswordFields({ pw, again, setPw, setAgain }: { pw: string; again: string; setPw: (s: string) => void; setAgain: (s: string) => void }) {
+function PasswordFields({ pw, again, name, setPw, setAgain }: { pw: string; again: string; name: string; setPw: (s: string) => void; setAgain: (s: string) => void }) {
   const { t } = useLang();
-  const problem = passwordProblem(pw, again, t);
+  const rules = useApp().passwordRules;
+  const min = rules.min;
+  const problem = passwordProblem(pw, again, t, rules, name);
+  const classesRule = classesRuleText(rules.classes, t);
   return (
     <>
-      <label className="set-f"><span>{t("初始密码", "Initial password")}</span>
+      <label className="set-f"><span>{t("初始密码", "Initial password")}<Tip>{t(`至少 ${min} 个字符${classesRule ? `，${classesRule}` : ""}，不含账号名和 mxwaf${rules.allowWeak ? "" : "；服务端还会拒绝常见词、键盘或字母连续、重复字符"}。对方首次登录时必须改掉它；请用另外的渠道交给对方，不要发在聊天记录里。`, `At least ${min} characters${classesRule ? `, ${classesRule}` : ""}, neither the name nor mxwaf${rules.allowWeak ? "" : "; the server also refuses common words, keyboard or alphabet runs, repeats"}. It must be changed at first sign-in; hand it over another way, not in a chat log.`)}</Tip></span>
         <Input.Password value={pw} autoComplete="new-password" onChange={setPw} status={problem && pw ? "error" : undefined} />
       </label>
       <label className="set-f"><span>{t("再输入一次", "Repeat")}</span>
@@ -107,21 +118,25 @@ function PasswordFields({ pw, again, setPw, setAgain }: { pw: string; again: str
       </label>
       <Strength pw={pw} />
       {problem && <span className="set-err">{problem}</span>}
-      <span className="faint set-help">{t(`至少 ${MIN_PASSWORD} 个字符。对方首次登录时必须改掉它；请用另外的渠道交给对方，不要发在聊天记录里。`, `At least ${MIN_PASSWORD} characters. It must be changed at first sign-in; hand it over another way, not in a chat log.`)}</span>
     </>
   );
 }
 
-function RoleHint({ role }: { role: Role }) {
+function RoleHint() {
   const { t } = useLang();
-  return <span className="faint set-help">{role === "admin" ? t("管理员：在可访问的命名空间里能改策略；同时拥有全部命名空间才能管理账号。", "Administrator: changes policies in its namespaces; with all namespaces it also manages accounts.") : t("只读：只能查看，不能做任何修改。", "Viewer: can look, cannot change anything.")}</span>;
+  const host = useApp().info.hostConfig;
+  return <Tip>{t("只读：只能查看，不能做任何修改。", "Viewer: can look, cannot change anything.")}{"\n"}{host ? t("管理员：能改全部设置并管理账号。", "Administrator: changes every setting and manages accounts.") : t("管理员：在可访问的命名空间里能改策略；同时拥有全部命名空间才能管理账号。", "Administrator: changes policies in its namespaces; with all namespaces it also manages accounts.")}</Tip>;
 }
 
 function CreateModal({ api, options, onClose, onDone }: { api: AccountApi; options: string[]; onClose: () => void; onDone: () => void }) {
   const { t } = useLang();
+  const { refreshMinPassword, info } = useApp();
+  // A host has one configuration and no namespaces: every account sees all of it.
+  const host = info.hostConfig === true;
+  useEffect(() => refreshMinPassword(), [refreshMinPassword]);
   const [name, setName] = useState("");
   const [role, setRole] = useState<Role>("viewer");
-  const [all, setAll] = useState(false);
+  const [all, setAll] = useState(host);
   const [list, setList] = useState<string[]>([]);
   const [pw, setPw] = useState("");
   const [again, setAgain] = useState("");
@@ -129,7 +144,7 @@ function CreateModal({ api, options, onClose, onDone }: { api: AccountApi; optio
   const [error, setError] = useState<ApiError | null>(null);
   const nameOk = ACCOUNT_NAME.test(name);
   const nsOk = all || list.every((n) => LABEL_RE.test(n) && n.length <= 63);
-  const ok = nameOk && nsOk && pw !== "" && again === pw && passwordProblem(pw, again, t) === null;
+  const ok = nameOk && nsOk && pw !== "" && again === pw && passwordProblem(pw, again, t, useApp().passwordRules, name) === null;
   const submit = async () => {
     setBusy(true);
     setError(null);
@@ -149,17 +164,16 @@ function CreateModal({ api, options, onClose, onDone }: { api: AccountApi; optio
   return (
     <Modal visible title={t("新建账号", "New account")} onCancel={onClose} unmountOnExit okText={t("创建", "Create")} cancelText={t("取消", "Cancel")} okButtonProps={{ disabled: !ok }} confirmLoading={busy} onOk={() => void submit()}>
       <div className="set-form">
-        <label className="set-f"><span>{t("账号名", "Name")}</span>
+        <label className="set-f"><span>{t("账号名", "Name")}<Tip>{t("小写字母、数字、. _ -，1–63 个字符，首尾是字母或数字", "Lower-case letters, digits, . _ -, 1 to 63, starting and ending with a letter or digit")}</Tip></span>
           <Input value={name} maxLength={63} spellCheck={false} autoComplete="off" status={name && !nameOk ? "error" : undefined} onChange={(v) => setName(v.trim())} />
-          <span className="faint set-help">{t("小写字母、数字、. _ -，1–63 个字符，首尾是字母或数字", "Lower-case letters, digits, . _ -, 1 to 63, starting and ending with a letter or digit")}</span>
+          {name && !nameOk && <span className="set-err">{t("小写字母、数字、. _ -，1–63 个字符，首尾是字母或数字", "Lower-case letters, digits, . _ -, 1 to 63, starting and ending with a letter or digit")}</span>}
         </label>
-        <label className="set-f"><span>{t("角色", "Role")}</span>
+        <div className="set-f"><span>{t("角色", "Role")}<RoleHint /></span>
           <Radio.Group type="button" value={role} onChange={(v: Role) => setRole(v)} options={[{ label: t("只读", "Viewer"), value: "viewer" }, { label: t("管理员", "Administrator"), value: "admin" }]} />
-          <RoleHint role={role} />
-        </label>
-        <NamespaceFields all={all} list={list} options={options} onAll={setAll} onList={setList} />
-        <PasswordFields pw={pw} again={again} setPw={setPw} setAgain={setAgain} />
-        {error && <Problem error={error} op="create" />}
+        </div>
+        {!host && <NamespaceFields all={all} list={list} options={options} onAll={setAll} onList={setList} />}
+        <PasswordFields pw={pw} again={again} name={name} setPw={(s) => { setPw(s); setError(null); }} setAgain={(s) => { setAgain(s); setError(null); }} />
+        {error && <Problem error={error} op="create" name={name} />}
       </div>
     </Modal>
   );
@@ -167,6 +181,7 @@ function CreateModal({ api, options, onClose, onDone }: { api: AccountApi; optio
 
 function EditModal({ api, account, self, options, onClose, onDone }: { api: AccountApi; account: ManagedAccount; self: boolean; options: string[]; onClose: () => void; onDone: () => void }) {
   const { t } = useLang();
+  const host = useApp().info.hostConfig === true;
   const [role, setRole] = useState<Role>(account.role);
   const [all, setAll] = useState(account.allNamespaces);
   const [list, setList] = useState<string[]>(account.namespaces);
@@ -193,11 +208,10 @@ function EditModal({ api, account, self, options, onClose, onDone }: { api: Acco
     <Modal visible title={<span className="set-mtitle"><Avatar name={account.name} admin={account.role === "admin"} />{t("编辑账号", "Edit account")} <span className="mono">{account.name}</span></span>} onCancel={onClose} unmountOnExit okText={t("保存", "Save")} cancelText={t("取消", "Cancel")} okButtonProps={{ disabled: !nsOk || !changed }} confirmLoading={busy} onOk={() => void submit()}>
       <div className="set-form">
         {self && <Alert type="warning" content={t("这是你自己的账号：降级、缩小范围或停用后，你会被退出，可能再也进不了账号管理。", "This is your own account: demoting, narrowing or disabling it signs you out and may lock you out of account management.")} />}
-        <label className="set-f"><span>{t("角色", "Role")}</span>
+        <div className="set-f"><span>{t("角色", "Role")}<RoleHint /></span>
           <Radio.Group type="button" value={role} onChange={(v: Role) => setRole(v)} options={[{ label: t("只读", "Viewer"), value: "viewer" }, { label: t("管理员", "Administrator"), value: "admin" }]} />
-          <RoleHint role={role} />
-        </label>
-        <NamespaceFields all={all} list={list} options={options} onAll={setAll} onList={setList} />
+        </div>
+        {!host && <NamespaceFields all={all} list={list} options={options} onAll={setAll} onList={setList} />}
         <label className="set-check"><Switch size="small" checked={disabled} onChange={setDisabled} />{t("停用（不能登录，现有会话立即失效）", "Disabled (cannot sign in; sessions end at once)")}</label>
         {error && <Problem error={error} op="change" />}
       </div>
@@ -207,11 +221,13 @@ function EditModal({ api, account, self, options, onClose, onDone }: { api: Acco
 
 function ResetModal({ api, account, onClose, onDone }: { api: AccountApi; account: ManagedAccount; onClose: () => void; onDone: () => void }) {
   const { t } = useLang();
+  const { refreshMinPassword } = useApp();
+  useEffect(() => refreshMinPassword(), [refreshMinPassword]);
   const [pw, setPw] = useState("");
   const [again, setAgain] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
-  const ok = pw !== "" && again === pw && passwordProblem(pw, again, t) === null;
+  const ok = pw !== "" && again === pw && passwordProblem(pw, again, t, useApp().passwordRules, account.name) === null;
   const submit = async () => {
     setBusy(true);
     setError(null);
@@ -231,17 +247,24 @@ function ResetModal({ api, account, onClose, onDone }: { api: AccountApi; accoun
     <Modal visible title={<span className="set-mtitle"><Avatar name={account.name} admin={account.role === "admin"} />{t("重置密码", "Reset password")} <span className="mono">{account.name}</span></span>} onCancel={onClose} unmountOnExit okText={t("重置", "Reset")} cancelText={t("取消", "Cancel")} okButtonProps={{ disabled: !ok, status: "warning" }} confirmLoading={busy} onOk={() => void submit()}>
       <div className="set-form">
         <p className="dim">{t("重置后这个账号的会话全部退出，下次登录必须改密。", "Its sessions end, and it must change the password at next sign-in.")}</p>
-        <PasswordFields pw={pw} again={again} setPw={setPw} setAgain={setAgain} />
-        {error && <Problem error={error} op="change" />}
+        <PasswordFields pw={pw} again={again} name={account.name} setPw={(s) => { setPw(s); setError(null); }} setAgain={(s) => { setAgain(s); setError(null); }} />
+        {error && <Problem error={error} op="change" name={account.name} />}
       </div>
     </Modal>
   );
 }
 
+function lockText(a: ManagedAccount, t: T): string {
+  const parts: string[] = [];
+  if ((a.lockedSources ?? 0) > 0) parts.push(a.lockedUntil ? t(`${a.lockedSources} 个来源被锁，最晚到 ${dateTime(a.lockedUntil)}`, `${a.lockedSources} sources locked, the last until ${dateTime(a.lockedUntil)}`) : t(`${a.lockedSources} 个来源被锁`, `${a.lockedSources} sources locked`));
+  if (a.secondStepSuspendedUntil && Date.parse(a.secondStepSuspendedUntil) > Date.now()) parts.push(t(`两步验证暂停到 ${dateTime(a.secondStepSuspendedUntil)}`, `two-step paused until ${dateTime(a.secondStepSuspendedUntil)}`));
+  return parts.join("；");
+}
+
 type Dialog = { kind: "create" } | { kind: "edit" | "reset"; account: ManagedAccount } | null;
 
 export function Accounts() {
-  const { account, csrf, demo, backend } = useApp();
+  const { account, csrf, demo, backend, info } = useApp();
   const { t } = useLang();
   // Sample accounts load only on the development server: the production build drops the branch.
   const loaded = useLoad<AccountApi | null>(async () => {
@@ -258,7 +281,7 @@ export function Accounts() {
   const [roleFilter, setRoleFilter] = useState<"all" | Role | "off">("all");
 
   if (!allowed) {
-    return <><Alert type="info" title={t("需要全局管理员", "Administrator of all namespaces required")} content={t("账号管理只给能访问全部命名空间的管理员。需要新账号或改权限时，请联系他们。", "Accounts are managed by administrators of all namespaces. Ask one of them for a new account or other access.")} /><LoginSecurity /></>;
+    return <><Alert type="info" title={t("需要全局管理员", "Administrator of all namespaces required")} content={t("账号管理只给能访问全部命名空间的管理员。需要新账号或改权限时，请联系他们。", "Accounts are managed by administrators of all namespaces. Ask one of them for a new account or other access.")} /><LoginSecurity api={api} /></>;
   }
   if (!api) return <Alert type="error" content={t("没有会话的 CSRF 值，请重新登录。", "No CSRF value for this session; sign in again.")} />;
 
@@ -277,8 +300,41 @@ export function Accounts() {
       setError(asApiError(e));
     }
   };
+  const resetTOTP = async (name: string) => {
+    setError(null);
+    try {
+      await api.resetTOTP(name);
+      Message.success(t(`已重置 ${name} 的两步验证`, `Reset ${name}'s two-step verification`));
+      state.reload();
+    } catch (e) {
+      const err = asApiError(e);
+      // Your own is turned off from the account menu, with a code or the password.
+      if (err.status === 409 && name === account?.name) Message.warning(t("不能重置自己的两步验证：从右上角账号菜单「两步验证」里自己关闭。", "Your own cannot be reset here: turn it off yourself from the account menu, under Two-step verification."));
+      else setError(err);
+    }
+  };
+  const unlock = async (name: string) => {
+    setError(null);
+    try {
+      await api.unlock(name);
+      Message.success(t(`已解锁 ${name}`, `Unlocked ${name}`));
+      state.reload();
+    } catch (e) {
+      setError(asApiError(e));
+    }
+  };
+  const endSessions = async (name: string) => {
+    setError(null);
+    try {
+      const n = await api.endSessions(name);
+      if (n === 0) Message.info(t(`${name} 没有进行中的会话`, `${name} has no open session`));
+      else Message.success(t(`${name} 的 ${n} 个会话已结束`, `${n} of ${name}'s sessions ended`));
+    } catch (e) {
+      setError(asApiError(e));
+    }
+  };
   const columns: ColumnProps<ManagedAccount>[] = [
-    { title: t("账号", "Name"), render: (_, a) => (
+    { title: t("账号", "Name"), width: 200, render: (_, a) => (
       <span className="set-name">
         <Avatar name={a.name} admin={a.role === "admin"} />
         <span className="mono">{a.name}</span>
@@ -286,33 +342,65 @@ export function Accounts() {
       </span>
     ) },
     { title: t("角色", "Role"), width: 110, render: (_, a) => (a.role === "admin" ? <Badge tone="info" icon="key">{t("管理员", "Admin")}</Badge> : <Badge tone="muted" icon="eye">{t("只读", "Viewer")}</Badge>) },
-    { title: t("命名空间", "Namespaces"), render: (_, a) => (a.allNamespaces ? <Badge tone="info" icon="layers">{t("全部命名空间", "All namespaces")}</Badge> : a.namespaces.length === 0 ? <Tooltip content={t("不选命名空间就什么也看不到", "With no namespace nothing is visible")}><span className="faint">{t("无", "None")}</span></Tooltip> : <Chips items={a.namespaces} />) },
-    { title: t("状态", "State"), width: 190, render: (_, a) => (
+    ...(info.hostConfig ? [] : [{ title: t("命名空间", "Namespaces"), render: (_: unknown, a: ManagedAccount) => (a.allNamespaces ? <Badge tone="info" icon="layers">{t("全部命名空间", "All namespaces")}</Badge> : a.namespaces.length === 0 ? <Tooltip content={t("不选命名空间就什么也看不到", "With no namespace nothing is visible")}><span className="faint">{t("无", "None")}</span></Tooltip> : <Chips items={a.namespaces} />) }]),
+    { title: t("状态", "State"), width: 240, render: (_, a) => (
       <span className="set-state">
         {a.disabled ? <Badge tone="bad" icon="ban">{t("已停用", "Disabled")}</Badge> : <Badge tone="good">{t("可用", "Enabled")}</Badge>}
         {a.mustChangePassword && <Tooltip content={t("初始或重置后的密码，下次登录必须改掉", "An initial or reset password; it must be changed at next sign-in")}><span><Badge tone="warn" icon="lock">{t("须改密", "Must change")}</Badge></span></Tooltip>}
+        {a.totpEnabled && <Tooltip content={t("登录要输入验证器应用里的 6 位数字", "Signing in takes a code from an authenticator app")}><span><Badge tone="info" icon="phone">{t("两步验证", "Two-step")}</Badge></span></Tooltip>}
+        {locked(a) && <Tooltip content={lockText(a, t)}><span><Badge tone="bad" icon="lock">{t("锁定中", "Locked")}</Badge></span></Tooltip>}
       </span>
     ) },
+    { title: t("最近登录", "Last sign-in"), width: 150, render: (_, a) => (a.lastSignIn ? (
+      <span className="set-last" style={{ display: "grid" }}><When iso={a.lastSignIn.time} />{a.lastSignIn.source && <span className="mono faint nowrap">{a.lastSignIn.source}</span>}</span>
+    ) : a.lastSignIn === null ? <span className="faint">{t("从未", "Never")}</span> : <span className="faint">—</span>) },
     { title: t("创建", "Created"), width: 110, render: (_, a) => <When iso={a.created} /> },
     { title: t("最近修改", "Updated"), width: 110, render: (_, a) => <When iso={a.updated} /> },
     {
-      title: "", width: 220, align: "right", render: (_, a) => (
+      title: "", width: 300, align: "right", render: (_, a) => (
         <span className="set-actions">
           <Button size="small" type="text" icon={<I name="sliders" />} onClick={() => setDialog({ kind: "edit", account: a })}>{t("编辑", "Edit")}</Button>
           <Button size="small" type="text" icon={<I name="key" />} onClick={() => setDialog({ kind: "reset", account: a })}>{t("重置密码", "Reset password")}</Button>
+          {locked(a) && (
+            <Popconfirm title={t(`解锁 ${a.name}？`, `Unlock ${a.name}?`)} content={t("清掉这个账号在各来源的失败次数与锁定，以及两步验证的暂停；来源的人机验证次数不清，那里登录可能仍要先过安全验证。确认是本人在试再解锁；会写入审计记录（放宽）。", "Clears this account's failures and locks from every source, and the two-step pause; the sources' challenge counts stay, so signing in from them may still run a security check first. Unlock only once sure it is the owner trying; audited as a relaxation.")} okButtonProps={{ status: "warning" }} onOk={() => void unlock(a.name)}>
+              <Button size="small" type="text" icon={<I name="undo" />}>{t("解锁", "Unlock")}</Button>
+            </Popconfirm>
+          )}
           {(() => {
-            // Refused by the server anyway; the control says so up front.
+            // The rarer and harsher ones under More, each with its own confirmation.
             const lastAdmin = a.role === "admin" && a.allNamespaces && !a.disabled && enabledGlobalAdmins(rows) <= 1;
-            const why = a.name === account?.name
+            const self = a.name === account?.name;
+            const noDelete = self
               ? t("不能删除当前登录的账号", "The account signed in cannot be deleted")
               : lastAdmin ? t("不能删除最后一个可用的全局管理员", "The last enabled administrator of all namespaces cannot be deleted") : null;
-            if (why) {
-              return <Tooltip content={why}><span><Button size="small" type="text" status="danger" disabled>{t("删除", "Delete")}</Button></span></Tooltip>;
-            }
+            const ask = (key: string) => {
+              if (key === "out") {
+                Modal.confirm({ title: t(`让 ${a.name} 全部下线？`, `Sign ${a.name} out everywhere?`), content: t("它所有的会话立即结束，要重新登录。密码不变。", "All its sessions end at once; it must sign in again. The password stays."), okButtonProps: { status: "warning" }, onOk: () => endSessions(a.name) });
+              } else if (key === "totp") {
+                Modal.confirm({ title: t(`重置 ${a.name} 的两步验证？`, `Reset ${a.name}'s two-step verification?`), content: t("用于手机和恢复码都丢了的情况：关掉它的两步验证，它的会话全部退出，之后用密码登录、再自己重新开启。会写入审计记录。", "For a lost phone and lost recovery codes: its two-step verification goes off and its sessions end; it then signs in with the password and sets it up again. Audited."), okButtonProps: { status: "warning" }, onOk: () => resetTOTP(a.name) });
+              } else if (key === "delete" && !noDelete) {
+                Modal.confirm({ title: t(`删除 ${a.name}？`, `Delete ${a.name}?`), content: t("删除后它的会话立即失效，不能恢复。", "Its sessions end at once; this cannot be undone."), okButtonProps: { status: "danger" }, onOk: () => remove(a.name) });
+              }
+            };
             return (
-              <Popconfirm title={t(`删除 ${a.name}？`, `Delete ${a.name}?`)} content={t("删除后它的会话立即失效，不能恢复。", "Its sessions end at once; this cannot be undone.")} okButtonProps={{ status: "danger" }} onOk={() => remove(a.name)}>
-                <Button size="small" type="text" status="danger">{t("删除", "Delete")}</Button>
-              </Popconfirm>
+              <Dropdown
+                trigger="click"
+                position="br"
+                droplist={
+                  <Menu onClickMenuItem={ask}>
+                    {/* One's own: end-others from the account menu; the server answers 409 here. */}
+                    {!self && <Menu.Item key="out"><I name="logout" /> {t("全部下线", "Sign out everywhere")}</Menu.Item>}
+                    {/* One's own goes off from the account menu, with a code or the password: the server refuses it here. */}
+                    {a.totpEnabled && !self && <Menu.Item key="totp"><I name="phone" /> {t("重置两步验证", "Reset two-step")}</Menu.Item>}
+                    <Menu.Item key="delete" disabled={noDelete !== null}>
+                      <span style={{ color: noDelete ? undefined : "rgb(var(--danger-6))" }}>{t("删除", "Delete")}</span>
+                      {noDelete && <span className="faint"> · {noDelete}</span>}
+                    </Menu.Item>
+                  </Menu>
+                }
+              >
+                <Button size="small" type="text" icon={<I name="more" />}>{t("更多", "More")}</Button>
+              </Dropdown>
             );
           })()}
         </span>
@@ -322,9 +410,10 @@ export function Accounts() {
   const rows = state.data ?? [];
   const kpis: KpiItem[] = [
     { icon: "users", label: t("账号", "Accounts"), value: state.data?.length },
-    { icon: "key", label: t("管理员", "Administrators"), value: state.data && rows.filter((a) => a.role === "admin").length, foot: state.data && t(`其中全局 ${rows.filter((a) => a.role === "admin" && a.allNamespaces && !a.disabled).length} 个可用`, `${rows.filter((a) => a.role === "admin" && a.allNamespaces && !a.disabled).length} enabled for all namespaces`) },
+    { icon: "key", label: t("管理员", "Administrators"), value: state.data && rows.filter((a) => a.role === "admin").length, foot: state.data && (info.hostConfig ? t(`其中 ${rows.filter((a) => a.role === "admin" && !a.disabled).length} 个可用`, `${rows.filter((a) => a.role === "admin" && !a.disabled).length} enabled`) : t(`其中全局 ${rows.filter((a) => a.role === "admin" && a.allNamespaces && !a.disabled).length} 个可用`, `${rows.filter((a) => a.role === "admin" && a.allNamespaces && !a.disabled).length} enabled for all namespaces`) )},
     { icon: "eye", label: t("只读", "Viewers"), value: state.data && rows.filter((a) => a.role === "viewer").length },
     { icon: "ban", tone: "bad", label: t("已停用", "Disabled"), value: state.data && rows.filter((a) => a.disabled).length },
+    { icon: "lock", tone: "bad", label: t("锁定中", "Locked"), value: state.data && rows.filter((a) => locked(a)).length, foot: t("连续输错被锁或两步验证暂停", "Locked by failures, or two-step paused") },
     { icon: "lock", tone: "warn", label: t("须改密", "Must change password"), value: state.data && rows.filter((a) => a.mustChangePassword).length, foot: t("还没换掉初始或重置的密码", "Still on an initial or reset password") },
   ];
   const q = query.trim().toLowerCase();
@@ -336,13 +425,12 @@ export function Accounts() {
     <>
       <KpiRow items={kpis} />
       <Panel
-        title={t("账号", "Accounts")}
-        sub={t("管理界面的登录账号；命令行与自动化仍用 Bearer 令牌", "Sign-in accounts of this UI; the command line and automation keep bearer tokens")}
+        title={<>{t("账号", "Accounts")}<Tip>{t("管理界面的登录账号；命令行与自动化用 API 令牌。", "Sign-in accounts of this UI; the command line and automation use API tokens.")}{"\n"}{info.hostConfig ? t("改角色、停用或重置密码时，这个账号的会话全部退出。登录、改密和账号的每一次修改都写入审计记录。", "Changing a role, disabling or resetting a password ends the account's sessions. Sign-ins, password changes and every account change are audited.") : t("改角色、命名空间、停用或重置密码时，这个账号的会话全部退出。登录、改密和账号的每一次修改都写入审计记录。", "Changing a role, namespaces, disabling or resetting a password ends the account's sessions. Sign-ins, password changes and every account change are audited.")}</Tip></>}
         actions={<Button size="small" type="primary" icon={<I name="plus" />} onClick={() => setDialog({ kind: "create" })}>{t("新建账号", "New account")}</Button>}
         flush
       >
         <div className="toolbar set-toolbar">
-          <Input size="small" allowClear prefix={<I name="search" />} placeholder={t("按账号名或命名空间搜索", "Search by name or namespace")} value={query} onChange={setQuery} className="set-search" />
+          <Input size="small" allowClear prefix={<I name="search" />} placeholder={info.hostConfig ? t("按账号名搜索", "Search by name") : t("按账号名或命名空间搜索", "Search by name or namespace")} value={query} onChange={setQuery} className="set-search" />
           <Radio.Group type="button" size="small" value={roleFilter} onChange={(v: typeof roleFilter) => setRoleFilter(v)} options={[
             { label: t("全部", "All"), value: "all" },
             { label: t("管理员", "Admins"), value: "admin" },
@@ -361,46 +449,10 @@ export function Accounts() {
           )}
         </Async>
       </Panel>
-      <p className="faint set-note">{t("改角色、命名空间、停用或重置密码时，这个账号的会话全部退出。登录、改密和账号的每一次修改都写入审计记录。", "Changing a role, namespaces, disabling or resetting a password ends the account's sessions. Sign-ins, password changes and every account change are audited.")}</p>
-      <LoginSecurity />
+      <LoginSecurity api={api} />
       {dialog?.kind === "create" && <CreateModal api={api} options={options} onClose={() => setDialog(null)} onDone={done} />}
       {dialog?.kind === "edit" && <EditModal api={api} account={dialog.account} self={account?.name === dialog.account.name} options={options} onClose={() => setDialog(null)} onDone={done} />}
       {dialog?.kind === "reset" && <ResetModal api={api} account={dialog.account} onClose={() => setDialog(null)} onDone={done} />}
     </>
-  );
-}
-
-// What the server does at sign-in (docs/design/ui-accounts.md). Fixed in the control plane; there
-// is no API to change it, so the page states the facts and the edit button stays off.
-function LoginSecurity() {
-  const { t } = useLang();
-  const { info } = useApp();
-  const facts: { icon: IconName; title: string; value: string; detail: string }[] = [
-    { icon: "clock", title: t("会话时长", "Session lifetime"), value: t("空闲 30 分钟 · 最长 12 小时", "30 min idle · 12 h at most"), detail: t("每个账号最多 20 个会话，多了删最旧的。改密、重置、停用、改角色或命名空间时，这个账号的会话全部退出。", "At most 20 per account, the oldest going first. A password change or reset, disabling, or a change of role or namespaces ends all of the account's sessions.") },
-    { icon: "lock", title: t("登录失败锁定", "Lockout"), value: t("同一来源连错 10 次 · 锁 15 分钟", "10 failures from one source · 15 min"), detail: t("锁的是「某来源对某账号」，别的来源不受影响，所以谁也锁不住管理员。同一账号连续失败 5 次起，每次登录先等待（250 毫秒起翻倍，最多 5 秒）。", "A source is locked out of one account; other sources are not, so nobody can lock the administrator out. After 5 failures in a row each sign-in first waits (from 250 ms, doubling, at most 5 s).") },
-    { icon: "gauge", title: t("来源限流", "Rate per source"), value: t("每分钟约 10 次失败", "About 10 failures a minute"), detail: t("来源是连接的对端；经代理访问时要配可信代理地址段，否则所有人共用一个来源。", "The source is the peer; behind a proxy, list the proxy's addresses as trusted, or everyone shares one source.") },
-    { icon: "key", title: t("密码", "Passwords"), value: t(`至少 ${MIN_PASSWORD} 个字符`, `At least ${MIN_PASSWORD} characters`), detail: t("初始与重置的密码首次登录必须改。忘记密码或被锁时，用集群权限从界面之外解锁或重置。", "Initial and reset passwords must be changed at first sign-in. Locked out or forgotten: unlock or reset from outside the UI with cluster permissions.") },
-  ];
-  return (
-    <Panel
-      title={t("登录安全", "Sign-in security")}
-      sub={t("控制面固定的行为，这里只读", "Fixed in the control plane; read-only here")}
-      actions={<Tooltip content={t("未接入：这些值还不能在界面里改", "Not wired: these cannot be changed from the UI yet")}><span><Button size="small" disabled icon={<I name="sliders" />}>{t("修改", "Edit")}</Button></span></Tooltip>}
-    >
-      {info.mode === "file" && <Alert type="info" className="set-gap" content={t("文件模式没有账号库：只有一个账号 operator，密码就是静态令牌；会话在内存里，进程退出即失效。下面的锁定与限流按 Kubernetes 模式描述。", "File mode has no account database: one account, operator, whose password is the static token; sessions live in memory and end with the process. The lockout and limits below describe Kubernetes mode.")} />}
-      <div className="set-facts">
-        {facts.map((f) => (
-          <div key={f.title} className="set-fact">
-            <KpiIcon name={f.icon} />
-            <div>
-              <span className="dim">{f.title}</span>
-              <b>{f.value}</b>
-              <p className="faint">{f.detail}</p>
-            </div>
-          </div>
-        ))}
-      </div>
-      <p className="faint set-note">{t("还没有：多因素认证、自助找回密码、多副本之间的全局限流。", "Not yet: multi-factor sign-in, password recovery, rate limits across replicas.")}</p>
-    </Panel>
   );
 }

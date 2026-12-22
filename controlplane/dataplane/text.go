@@ -27,13 +27,15 @@ type RuleFile struct {
 }
 
 // DefaultRules is what the gateway image ships, in loading order: the Core
-// Rule Set and mxwaf's own defaults on top of it (text/plain bodies read as
+// Rule Set with mxwaf's setup ahead of its rules (the methods rule 911100
+// accepts, mxwaf-setup.conf) and mxwaf's own defaults on top of it (text/plain bodies read as
 // JSON or forms, exclusions for well-known third-party cookies of a known
 // shape), from the false-positive measurement (false-positives.md). The
 // digests pin the image's content; a test recomputes them from the pinned
 // rule set.
 var DefaultRules = []RuleFile{
 	{Path: "/etc/mxwaf/crs/crs-setup.conf", SHA256: "3818cf2a114fc9ac96c184828b8cad20dae78f471edc8cf5b2269a3bc6ee5160"},
+	{Path: "/etc/mxwaf/crs/mxwaf-setup.conf", SHA256: "81a843ca97ac0b3f45f44f9b6cb85f1e0bb1a95ba061ab38098f5ca1c2afbb1e"},
 	{Path: "/etc/mxwaf/crs/rules", SHA256: "b9ee2dd28979e81ee515c98738a07d5d32919accbe54c35f8cd532fb8107d17c"},
 	{Path: "/etc/mxwaf/crs/mxwaf-defaults.conf", SHA256: "6d66ec95c7836a306e851c858d5357a62bea3467b8ddb194484acab7c3d0aea4"},
 }

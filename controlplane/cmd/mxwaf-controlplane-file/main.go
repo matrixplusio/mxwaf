@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -18,10 +19,15 @@ import (
 
 	"github.com/go-logr/logr"
 	"golang.org/x/net/netutil"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/matrixplusio/mxwaf/controlplane/accounts"
+	"github.com/matrixplusio/mxwaf/controlplane/alerting"
 	"github.com/matrixplusio/mxwaf/controlplane/dataplane"
+	"github.com/matrixplusio/mxwaf/controlplane/eventstore"
 	"github.com/matrixplusio/mxwaf/controlplane/filemode"
+	"github.com/matrixplusio/mxwaf/controlplane/geoip"
+	"github.com/matrixplusio/mxwaf/controlplane/loginsec"
 	"github.com/matrixplusio/mxwaf/controlplane/mgmtapi"
 	"github.com/matrixplusio/mxwaf/controlplane/policy"
 	"github.com/matrixplusio/mxwaf/controlplane/preflight"
@@ -49,9 +55,18 @@ func (f *ruleFlags) Set(v string) error {
 var openapiPreflight, openapiPreflightDir string
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "accounts" {
+		os.Exit(accountsCommand(os.Args[2:], os.Stdin, os.Stdout))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "login-security" {
+		os.Exit(loginSecurityCommand(os.Args[2:], os.Stdout))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "geoip" {
+		os.Exit(geoipCommand(os.Args[2:], os.Stdout))
+	}
 	var rules ruleFlags
 	config := flag.String("config", "", "configuration file (JSON); required")
-	flag.Var(&rules, "rules", "a rule file or directory the WAF module loads, as PATH or PATH=SHA256 (its path on the proxy, and optionally its digest); repeat for several; any given replaces the defaults as a whole (the gateway image's rule set and mxwaf-defaults.conf), so list the rule set too when adding a file")
+	flag.Var(&rules, "rules", "a rule file or directory the WAF module loads, as PATH or PATH=SHA256 (its path on the proxy, and optionally its digest); repeat for several; any given replaces the defaults as a whole (the gateway image's rule set, mxwaf-setup.conf and mxwaf-defaults.conf), so list the rule set too when adding a file")
 	interval := flag.Duration("interval", 2*time.Second, "how often the file is checked for changes")
 	allowDegraded := flag.Bool("allow-degraded", false, "apply a file even when some routes would not get the policy written for them")
 	flag.StringVar(&openapiPreflightDir, "openapi-preflight-dir", "", "a directory of its own, where definitions are written for that tool; what looks left over in it is removed; empty is the system's temporary directory")
@@ -70,7 +85,11 @@ func main() {
 	flag.StringVar(&api.tokenFile, "api-token-file", "", "with -api-bind-address: the file holding the API's token, mode 0600, at least 32 bytes; read again when it changes")
 	flag.StringVar(&api.cert, "api-cert", "", "with -api-bind-address: a certificate (PEM) to serve HTTPS with; without one, plain HTTP on the loopback address")
 	flag.StringVar(&api.key, "api-key", "", "with -api-cert: its key (PEM)")
+	flag.StringVar(&api.allowedHosts, "api-allowed-hosts", "", "with -api-bind-address: comma-separated host names or addresses, no port, that the API answers besides localhost, 127.0.0.1 and [::1], for a console reached through the gateway (a route to the API's loopback address); names this installation owns only, no wildcards; empty answers the loopback names only")
+	flag.StringVar(&api.trustedProxies, "api-trusted-proxies", "", "with -api-bind-address: comma-separated CIDRs of the proxies in front of the API (the gateway on this host: 127.0.0.1/32) whose X-Forwarded-For is believed, its last entry only, so that limits and sign-in locks count each client and not the proxy; every process on a trusted address can name any source; empty believes none")
 	flag.StringVar(&api.uiDir, "ui-dir", "", "with -api-bind-address: a directory holding the built web UI, read once at start and served on the API's port, owned by this user or root and writable by nobody else; if it does not qualify the pages answer 503 and the rest runs on; empty serves no UI")
+	var host hostFlags
+	host.register()
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
@@ -100,15 +119,24 @@ func main() {
 		fmt.Fprintln(os.Stderr, "warning: no rule inventory describes the rule files loaded; rule exclusions are judged by rule id ranges, which let a few rules be excluded that should not be (give --rule-inventory)")
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if err := run(log, *config, rules, events, *interval, *allowDegraded, *xdsAddr, *xdsCert, *xdsKey, *xdsClientCA, api); err != nil {
+	// Libraries of controller-runtime used here (the certificate watcher)
+	// log through its logger, which prints a warning with a stack once and
+	// drops their lines until one is set.
+	ctrllog.SetLogger(logr.FromSlogHandler(log.Handler()))
+	host.configPath = *config
+	if err := host.check(api); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if err := run(log, *config, rules, events, *interval, *allowDegraded, *xdsAddr, *xdsCert, *xdsKey, *xdsClientCA, api, host); err != nil {
 		log.Error("stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-type apiFlags struct{ addr, tokenFile, cert, key, uiDir string }
+type apiFlags struct{ addr, tokenFile, cert, key, uiDir, allowedHosts, trustedProxies string }
 
-func run(log *slog.Logger, config string, rules []dataplane.RuleFile, events dataplane.Events, interval time.Duration, allowDegraded bool, addr, cert, key, clientCA string, api apiFlags) error {
+func run(log *slog.Logger, config string, rules []dataplane.RuleFile, events dataplane.Events, interval time.Duration, allowDegraded bool, addr, cert, key, clientCA string, api apiFlags, host hostFlags) error {
 	if config == "" {
 		return fmt.Errorf("-config is required")
 	}
@@ -142,6 +170,35 @@ func run(log *slog.Logger, config string, rules []dataplane.RuleFile, events dat
 		Preflight: checker,
 		Path:      config, Rules: rules, Events: events, Interval: interval, AllowDegraded: allowDegraded, Log: log,
 		Check: server.Check, Publish: server.Publish, Remove: server.Remove,
+		HistoryDir: host.historyDir, UploadDir: host.uploadDir,
+	}
+	if host.look = host.lookStore(); host.look != nil {
+		runner.Appearance = lookReader(log, host.look)
+	}
+	if host.traffic = host.trafficSwitchStore(); host.traffic != nil {
+		runner.Traffic, host.trafficBlocked = host.trafficSetup(log, host.traffic, events.Log != "")
+	}
+	if host.accessLog, err = host.openAccessLog(log); err != nil {
+		return err
+	}
+	var grpcOpts []xds.Option
+	logDone := make(chan struct{})
+	if host.accessLog != nil {
+		runner.AccessLogService = true
+		if store := host.accessLogSettingsStore(); store != nil {
+			read := accessLogSettingsReader(log, store, host.accessLog)
+			// Read before the first entry arrives: the defaults may keep
+			// more than what was chosen.
+			read()
+			runner.AccessLogHeaders = read
+		}
+		grpcOpts = append(grpcOpts, xds.WithAccessLog(host.accessLog))
+		go func() {
+			host.accessLog.Run(ctx)
+			close(logDone)
+		}()
+	} else {
+		close(logDone)
 	}
 	// The first read decides whether to start at all: a control plane that
 	// starts on a broken file would serve proxies nothing.
@@ -150,7 +207,8 @@ func run(log *slog.Logger, config string, rules []dataplane.RuleFile, events dat
 	}
 
 	if api.addr != "" {
-		if err := startAPI(ctx, log, runner, server, api); err != nil {
+		host.xdsCert = cert
+		if err := startAPI(ctx, log, runner, server, api, host); err != nil {
 			return fmt.Errorf("the management API: %w", err)
 		}
 	}
@@ -159,25 +217,41 @@ func run(log *slog.Logger, config string, rules []dataplane.RuleFile, events dat
 	if err != nil {
 		return err
 	}
-	g := server.GRPCServer(ctx, tlsConfig)
+	g := server.GRPCServer(ctx, tlsConfig, grpcOpts...)
 	go func() {
 		<-ctx.Done()
 		xds.Stop(g)
 	}()
 	go runner.Run(ctx)
-	log.Info("serving xDS", "address", lis.Addr().String(), "config", config)
-	return g.Serve(netutil.LimitListener(lis, xds.MaxConnections))
+	log.Info("serving xDS", "address", lis.Addr().String(), "config", config, "accessLog", host.accessLog != nil)
+	err = g.Serve(netutil.LimitListener(lis, xds.MaxConnections))
+	// At a stop, what the access log has queued is written before leaving.
+	if ctx.Err() != nil {
+		select {
+		case <-logDone:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return err
 }
 
 // startAPI serves the read-only API over what the runner has in effect.
 // Failing to serve stops the control plane: an API that was asked for and
 // silently is not there would be mistaken for one that is.
-func startAPI(ctx context.Context, log *slog.Logger, runner *filemode.Runner, server *xds.Server, api apiFlags) error {
+func startAPI(ctx context.Context, log *slog.Logger, runner *filemode.Runner, server *xds.Server, api apiFlags, host hostFlags) error {
 	if api.tokenFile == "" {
 		return fmt.Errorf("-api-bind-address needs -api-token-file")
 	}
 	if (api.cert == "") != (api.key == "") {
 		return fmt.Errorf("-api-cert and -api-key go together")
+	}
+	allowed, err := mgmtapi.ParseAllowedHosts(api.allowedHosts)
+	if err != nil {
+		return fmt.Errorf("-api-allowed-hosts: %w", err)
+	}
+	proxies, err := parsePrefixes(api.trustedProxies)
+	if err != nil {
+		return fmt.Errorf("-api-trusted-proxies: %w", err)
 	}
 	l := logr.FromSlogHandler(log.Handler()).WithName("api")
 	token, err := mgmtapi.NewStaticToken(api.tokenFile, l)
@@ -209,17 +283,119 @@ func startAPI(ctx context.Context, log *slog.Logger, runner *filemode.Runner, se
 			ui = mgmtapi.UnavailableUI()
 		}
 	}
-	// The UI's one account, operator, signs in with the API's token; its
-	// sessions are in memory. Without a UI there is nothing to sign into.
-	var signIn accounts.Store
-	if ui != nil {
-		signIn = accounts.NewSingle("operator", func(ctx context.Context, password string) bool {
+	cfg := mgmtapi.Config{Authn: token, File: source, Inventory: inv, Log: l, Acceptance: server.Acceptance, UI: ui, AllowedHosts: allowed, TrustedProxies: proxies}
+	if host.historyDir != "" {
+		cfg.Host = runner
+	}
+	// Its own sink, not the log: a log level must not switch it off.
+	lines := mgmtapi.NewJSONLines(os.Stdout)
+	if cfg.Host != nil {
+		cfg.Audit = lines
+	}
+	switch {
+	case host.accountDSN != "":
+		// Accounts in PostgreSQL, with a copy of every audit record there
+		// for the UI to read back; standard output stays the record.
+		dbCfg, err := readDSN(host.accountDSN, "the account database")
+		if err != nil {
+			return err
+		}
+		password, err := firstPassword(host.adminPassword)
+		if err != nil {
+			return err
+		}
+		auditLog := mgmtapi.NewAuditLog(lines, host.auditRetention, mgmtapi.DefaultAuditLimits, l.WithName("audit"))
+		if host.retentionFile != "" {
+			auditLog.SetRetentionSource(auditRetentionSource(log, host.retentionFile))
+		}
+		go func() { _ = auditLog.Run(ctx) }()
+		deferred := &accounts.Deferred{}
+		cfg.Accounts, cfg.Audit, cfg.AuditLog = deferred, auditLog, auditLog
+		if cfg.Host != nil {
+			// API tokens, made in the console, beside the static token file.
+			cfg.Authn = mgmtapi.NewHostAuthn(token, deferred, l.WithName("api-tokens"))
+		}
+		key, keyProblem := loadTOTPKey(host.totpKeyFile, "-totp-key-file")
+		cfg.TOTPProblem = keyProblem
+		var holder *loginsec.Holder
+		if host.loginSecurityFile != "" {
+			holder = &loginsec.Holder{Store: loginSecurityStore(host.loginSecurityFile), Log: l.WithName("login-security"),
+				TOTPAvailable: func() bool { return key != nil }}
+			// Read in the background: until what is stored is known,
+			// signing in and setting passwords answer 503 and the rest,
+			// xDS first, is served (reviews H-A, H-1).
+			go holder.Run(ctx)
+			cfg.LoginSecurity = holder
+		}
+		go openAccounts(ctx, l, dbCfg, password, stateMarker{host.stateFile}, deferred, auditLog, func(pg *accounts.PG) {
+			if holder != nil {
+				pg.UseLimits(holder)
+			}
+			pg.UseTOTPKey(key)
+		})
+	case ui != nil:
+		// The UI's one account, operator, signs in with the API's token;
+		// its sessions are in memory.
+		cfg.Accounts = accounts.NewSingle("operator", func(ctx context.Context, password string) bool {
 			_, err := token.Authenticate(ctx, password)
 			return err == nil
 		})
 	}
-	h, err := mgmtapi.Handler(mgmtapi.Config{Authn: token, File: source, Inventory: inv, Log: l,
-		Acceptance: server.Acceptance, UI: ui, Accounts: signIn})
+	if cfg.Host != nil {
+		cfg.Certificates = certificateSource(api.cert, host.xdsCert, runner)
+		if host.look != nil {
+			cfg.Appearance = host.look
+			cfg.AppearanceLeftOut = runner.LookLeftOut
+		}
+		if r := host.retentionStore(); r != nil {
+			cfg.Retention = r
+		}
+		if host.accessLog != nil {
+			cfg.AccessLog = host.accessLog
+			if store := host.accessLogSettingsStore(); store != nil {
+				cfg.AccessLogSettings = store
+			}
+		}
+		if host.traffic != nil {
+			cfg.TrafficSwitch, cfg.TrafficOn, cfg.TrafficBlocked = host.traffic, runner.TrafficInEffect, host.trafficBlocked
+		}
+		if host.geoipDir != "" {
+			cfg.GeoIP = &geoip.Store{Dir: host.geoipDir}
+		}
+		if cfg.Alerting, err = host.setupAlerting(ctx, l, runner, cfg.Certificates); err != nil {
+			return err
+		}
+	}
+	if host.eventStoreDSN != "" {
+		dbCfg, err := readDSN(host.eventStoreDSN, "the event store")
+		if err != nil {
+			return err
+		}
+		reader, err := eventstore.OpenReader(ctx, dbCfg)
+		if err != nil {
+			return err
+		}
+		cfg.Events, cfg.EventStatus, cfg.Traffic = reader, reader, reader
+		if cfg.AccessLog != nil {
+			cfg.AccessLogDecisions = reader
+		}
+		if a := cfg.Alerting; a != nil {
+			// Attacks and lost events are read from the event store: without
+			// it these two categories cannot be looked at, which the settings
+			// page says.
+			a.Notifier.Sources = append(a.Notifier.Sources, &alerting.AttackSource{Counter: reader},
+				&alerting.EventLossSource{Problems: func(ctx context.Context) ([]alerting.LossProblem, error) {
+					ps, err := mgmtapi.EventOutputProblems(ctx, reader)
+					out := make([]alerting.LossProblem, len(ps))
+					for i, p := range ps {
+						out[i] = alerting.LossProblem{Code: p.Code, Gateway: p.Gateway}
+					}
+					return out, err
+				}})
+			a.EventStore = true
+		}
+	}
+	h, err := mgmtapi.Handler(cfg)
 	if err != nil {
 		return err
 	}
@@ -235,4 +411,27 @@ func startAPI(ctx context.Context, log *slog.Logger, runner *filemode.Runner, se
 	}()
 	log.Info("serving the management API", "address", api.addr, "tls", api.cert != "")
 	return nil
+}
+
+// parsePrefixes reads -api-trusted-proxies, as the Kubernetes control plane
+// reads its own.
+func parsePrefixes(v string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, f := range strings.Split(v, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(f)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not a CIDR such as 127.0.0.1/32", f)
+		}
+		// Every address in a trusted range can name any source: all of them
+		// would let anyone, and an IPv4 range written in IPv6 would match
+		// nothing that arrives.
+		if p.Bits() == 0 || p.Addr().Is4In6() {
+			return nil, fmt.Errorf("%q: give the proxies' own addresses, not every address, and IPv4 ranges as IPv4", f)
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
 }

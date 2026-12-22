@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Gateway } from "../api/types.ts";
-import { editChanges, formFromSpec, hostnameClashes, hostnameCovered, listenerChoices, routeSpec, servicesOf, wizardProblems, type WizardForm } from "./wizard.ts";
+import { editChanges, formFromSpec, hostnameClashes, hostnameCovered, isRedirectSpec, listenerChoices, redirectChoices, redirectName, routeSpec, servicesOf, wizardProblems, type WizardForm } from "./wizard.ts";
 
 const gw = (ns: string, name: string, listeners: Gateway["listeners"]): Gateway => ({ metadata: { namespace: ns, name }, listeners }) as Gateway;
 
@@ -89,4 +89,45 @@ test("relaxations are named; weights alone are not one", () => {
 
 test("routes already on a hostname are named", () => {
   assert.deepEqual(hostnameClashes(["shop.example.test"], [{ name: "old", hostnames: ["shop.example.test"] }, { name: "web", hostnames: ["shop.example.test"] }, { name: "x" }], "web"), ["old"]);
+});
+
+test("a redirect goes on the HTTP listeners of the picked HTTPS listener's Gateway", () => {
+  const gws = [
+    gw("edge", "public", [
+      { name: "https", port: 443, protocol: "HTTPS", served: true, routesFrom: "All" },
+      { name: "http", port: 80, protocol: "HTTP", served: true, routesFrom: "All" },
+      { name: "alt", port: 8080, protocol: "HTTP", served: true, routesFrom: "All" },
+    ]),
+    gw("edge", "other", [{ name: "http", port: 80, protocol: "HTTP", served: true, routesFrom: "All" }]),
+    gw("edge", "odd", [
+      { name: "https", port: 8443, protocol: "HTTPS", served: true, routesFrom: "All" },
+      { name: "http", port: 80, protocol: "HTTP", served: true, routesFrom: "All" },
+    ]),
+  ];
+  const choices = listenerChoices(gws, "shop");
+  assert.deepEqual(redirectChoices(choices, { namespace: "edge", name: "public", listener: "https" }).map((c) => c.listener), ["http", "alt"]);
+  // From an HTTP pick, or none: nothing to redirect to.
+  assert.deepEqual(redirectChoices(choices, { namespace: "edge", name: "public", listener: "http" }), []);
+  assert.deepEqual(redirectChoices(choices, null), []);
+  // HTTPS off 443: the redirect, which names no port, would land where nothing serves it.
+  assert.deepEqual(redirectChoices(choices, { namespace: "edge", name: "odd", listener: "https" }), []);
+});
+
+test("the redirect route is the contract's shape and reads back as a redirect", () => {
+  const f: WizardForm = { name: redirectName("storefront"), gateway: { namespace: "edge", name: "public", listener: "http" }, hostnames: "shop.example.test", rules: [], redirect: true };
+  assert.equal(f.name, "storefront-http");
+  assert.deepEqual(wizardProblems(f), []);
+  const spec = routeSpec(f, "shop");
+  assert.deepEqual(spec, {
+    parentRefs: [{ namespace: "edge", name: "public", sectionName: "http" }],
+    hostnames: ["shop.example.test"],
+    rules: [{ filters: [{ type: "RequestRedirect", requestRedirect: { scheme: "https", statusCode: 301 } }] }],
+  });
+  assert.ok(isRedirectSpec(spec));
+  const back = formFromSpec({ ...spec, rules: [{ matches: [{ path: { type: "PathPrefix", value: "/" } }], filters: spec.rules[0]!.filters }] }, "shop", f.name);
+  assert.equal(back.redirect, true);
+  assert.deepEqual(routeSpec(back, "shop"), spec);
+  // Hostnames are a must: without them every host on the listener would be sent on.
+  assert.deepEqual(wizardProblems({ ...f, hostnames: "" }), ["hostnames"]);
+  assert.equal(redirectName("a".repeat(253)).length, 253);
 });

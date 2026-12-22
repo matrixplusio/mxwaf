@@ -200,6 +200,13 @@ func TestCheckDSN(t *testing.T) {
 		"postgres://u:p@db.example/x?sslmode=prefer":      false,
 		"postgres://u:p@db.example/x?sslmode=require":     false,
 		"postgres://u:p@db.example/x?sslmode=verify-ca":   false,
+		// A unix socket on this host needs no TLS; any TCP host in the
+		// list still does.
+		"host=/var/run/postgresql dbname=x user=u sslmode=disable":            true,
+		"postgres://u@/x?host=/var/run/postgresql":                            true,
+		"host=/var/run/postgresql,db.example dbname=x user=u sslmode=disable": false,
+		"host=db.example,/var/run/postgresql dbname=x user=u sslmode=disable": false,
+		"host=relative/dir dbname=x user=u sslmode=disable":                   false,
 	} {
 		_, err := CheckDSN(dsn)
 		if (err == nil) != ok {

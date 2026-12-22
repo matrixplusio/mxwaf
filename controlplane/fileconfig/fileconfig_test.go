@@ -2,6 +2,7 @@ package fileconfig
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -101,32 +102,41 @@ func TestRefused(t *testing.T) {
 		return strings.Replace(good, old, new, 1)
 	}
 	cases := map[string]string{
-		"empty":                    ``,
-		"not json":                 `gateways: []`,
-		"array":                    `[]`,
-		"no gateways":              `{"gateways": []}`,
-		"no listeners":             `{"gateways": [{"name": "edge", "listeners": []}]}`,
-		"trailing content":         good + ` {"gateways": []}`,
-		"trailing garbage":         good + ` x`,
-		"unknown top-level field":  replace(`"gateways"`, `"gatways"`),
-		"misspelt waf":             replace(`"waf": {"mode": "Block"`, `"WAF2": {"mode": "Block"`),
-		"misspelt mode key":        replace(`{"mode": "Observe"`, `{"mod": "Observe"`),
-		"lower-case mode":          replace(`"mode": "Block"`, `"mode": "block"`),
-		"empty mode":               replace(`"mode": "Block"`, `"mode": ""`),
-		"unknown level":            replace(`"level": "Strict"`, `"level": "Paranoid"`),
-		"mode of the wrong type":   replace(`"mode": "Block"`, `"mode": 3`),
-		"zero body limit":          replace(`"mode": "Observe"`, `"mode": "Observe", "maxBodyBytes": 0`),
-		"negative inspect limit":   replace(`"mode": "Observe"`, `"mode": "Observe", "inspectBodyBytes": -1`),
-		"scoring rule excluded":    replace(`[942100]`, `[949110]`),
-		"port out of range":        replace(`"port": 8080,`, `"port": 70000,`),
-		"negative port":            replace(`"port": 9000`, `"port": -1`),
-		"metadata backend":         replace(`"api.internal"`, `"169.254.169.254"`),
-		"loopback without consent": replace(`"api.internal"`, `"127.0.0.1"`),
-		"relative path":            replace(`"pathPrefix": "/api"`, `"pathPrefix": "api"`),
-		"duplicate route name":     replace(`"name": "api", "hostnames"`, `"name": "web", "hostnames"`),
-		"bad gateway name":         replace(`"name": "edge"`, `"name": "Edge\n"`),
-		"unknown setting value":    replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"normalizePath": "off"},`),
-		"unknown setting key":      replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"allowChunkedLength": "On"},`),
+		"empty":                         ``,
+		"not json":                      `gateways: []`,
+		"array":                         `[]`,
+		"no gateways":                   `{"gateways": []}`,
+		"no listeners":                  `{"gateways": [{"name": "edge", "listeners": []}]}`,
+		"trailing content":              good + ` {"gateways": []}`,
+		"trailing garbage":              good + ` x`,
+		"unknown top-level field":       replace(`"gateways"`, `"gatways"`),
+		"misspelt waf":                  replace(`"waf": {"mode": "Block"`, `"WAF2": {"mode": "Block"`),
+		"misspelt mode key":             replace(`{"mode": "Observe"`, `{"mod": "Observe"`),
+		"lower-case mode":               replace(`"mode": "Block"`, `"mode": "block"`),
+		"empty mode":                    replace(`"mode": "Block"`, `"mode": ""`),
+		"unknown level":                 replace(`"level": "Strict"`, `"level": "Paranoid"`),
+		"mode of the wrong type":        replace(`"mode": "Block"`, `"mode": 3`),
+		"zero body limit":               replace(`"mode": "Observe"`, `"mode": "Observe", "maxBodyBytes": 0`),
+		"negative inspect limit":        replace(`"mode": "Observe"`, `"mode": "Observe", "inspectBodyBytes": -1`),
+		"scoring rule excluded":         replace(`[942100]`, `[949110]`),
+		"port out of range":             replace(`"port": 8080,`, `"port": 70000,`),
+		"negative port":                 replace(`"port": 9000`, `"port": -1`),
+		"metadata backend":              replace(`"api.internal"`, `"169.254.169.254"`),
+		"loopback without consent":      replace(`"api.internal"`, `"127.0.0.1"`),
+		"relative path":                 replace(`"pathPrefix": "/api"`, `"pathPrefix": "api"`),
+		"duplicate route name":          replace(`"name": "api", "hostnames"`, `"name": "web", "hostnames"`),
+		"bad gateway name":              replace(`"name": "edge"`, `"name": "Edge\n"`),
+		"unknown setting value":         replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"normalizePath": "off"},`),
+		"unknown setting key":           replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"allowChunkedLength": "On"},`),
+		"stream idle past 1h":           replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"streamIdleTimeout": "2h"},`),
+		"header timeout not a duration": replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"requestHeadersTimeout": "10"},`),
+		"connect timeout zero":          replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"connectTimeout": "0s"},`),
+		"window widened":                replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"http2": {"connectionWindowBytes": 2097152}},`),
+		"streams widened":               replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"http2": {"maxConcurrentStreams": 1000}},`),
+		"streams negative":              replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"http2": {"maxConcurrentStreams": -1}},`),
+		"streams past uint32":           replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"http2": {"maxConcurrentStreams": 4294967297}},`),
+		"headers past 200":              replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"maxRequestHeaders": 201}},`),
+		"unknown http2 key":             replace(`"trustedProxies": ["10.0.0.0/8"],`, `"trustedProxies": ["10.0.0.0/8"], "settings": {"http2": {"streamWindowBytes": 65536}},`),
 		// encoding/json would take the last of these, so the file would say
 		// one thing to a reader and another to the gateway.
 		"duplicate key":        replace(`{"mode": "Observe"`, `{"mode": "Observe", "mode": "Off"`),
@@ -439,6 +449,85 @@ func TestFileHTTPOptionsAndDirectResponse(t *testing.T) {
 		}
 		if err == nil {
 			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+// The listener parameters read into the same settings the Kubernetes
+// layers give envoycfg (TestListenerParamsAreHonoured covers the rest).
+func TestListenerSettings(t *testing.T) {
+	gws, err := Parse([]byte(`{"gateways":[{"name":"edge",
+		"settings":{"connectTimeout":"3s","idleConnectionTimeout":"10m","requestHeadersTimeout":"5s","streamIdleTimeout":"1h",
+			"maxRequestHeaders":64,"http2":{"connectionWindowBytes":262144,"maxConcurrentStreams":50}},
+		"listeners":[{"name":"http","port":80,"routes":[
+		{"name":"web","pathPrefix":"/","backend":{"name":"web","endpoints":[{"host":"10.0.0.1","port":80}]}}]}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := gws[0].Model.Settings
+	if *s.ConnectTimeout != 3*time.Second || *s.IdleConnectionTimeout != 10*time.Minute || *s.RequestHeadersTimeout != 5*time.Second ||
+		*s.StreamIdleTimeout != time.Hour || *s.MaxRequestHeaders != 64 || *s.ConnectionWindowBytes != 262144 || *s.MaxConcurrentStreams != 50 {
+		t.Errorf("%+v", s)
+	}
+	// Path and header handling stay as they were: unset, the safe defaults.
+	if len(s.WithDefaults().Relaxations()) != 0 {
+		t.Errorf("relaxed: %v", s.WithDefaults().Relaxations())
+	}
+}
+
+// A redirect changes only the scheme and port: the host is the route's own
+// name, the path kept, so no file can send a visitor to another site.
+func TestFileRedirect(t *testing.T) {
+	gws, err := Parse([]byte(`{"gateways":[{"name":"edge","listeners":[{"name":"http","port":80,"routes":[
+		{"name":"to-https","hostnames":["www.test"],"pathPrefix":"/","redirect":{}},
+		{"name":"alt","hostnames":["alt.test"],"pathPrefix":"/","redirect":{"scheme":"https","port":8443,"status":308}}]}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := gws[0].Model.Listeners[0].Routes
+	if d := rs[0].Redirect; d == nil || d.Scheme != "https" || d.Port != 0 || d.Status != 301 || d.Hostname != "" || d.Path != nil {
+		t.Errorf("defaults %+v", d)
+	}
+	if d := rs[1].Redirect; d == nil || d.Port != 8443 || d.Status != 308 {
+		t.Errorf("set %+v", d)
+	}
+	res, err := envoycfg.Generate(gws[0].Model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, rc := range res.Routes {
+		for _, vh := range rc.VirtualHosts {
+			for _, r := range vh.Routes {
+				if a := r.GetRedirect(); a != nil {
+					got[vh.Domains[0]] = fmt.Sprintf("%s://%s:%d %v", a.GetSchemeRedirect(), a.HostRedirect, a.PortRedirect, a.ResponseCode)
+				}
+			}
+		}
+	}
+	if got["www.test"] != "https://www.test:0 MOVED_PERMANENTLY" || got["alt.test"] != "https://alt.test:8443 PERMANENT_REDIRECT" {
+		t.Errorf("generated %v", got)
+	}
+	for name, route := range map[string]string{
+		"with backend":    `"redirect":{},"backend":{"name":"web","endpoints":[{"host":"10.0.0.1","port":80}]}`,
+		"and direct":      `"redirect":{},"directResponse":{"status":503,"contentType":"text/plain"}`,
+		"scheme":          `"redirect":{"scheme":"ftp"}`,
+		"down to http":    `"redirect":{"scheme":"http","status":307}`,
+		"port":            `"redirect":{"port":70000}`,
+		"status":          `"redirect":{"status":200}`,
+		"host is not set": `"redirect":{"hostname":"evil.test"}`,
+		"path is not set": `"redirect":{"path":"/x"}`,
+	} {
+		if _, err := Parse([]byte(`{"gateways":[{"name":"edge","listeners":[{"name":"http","port":80,"routes":[{"name":"r","hostnames":["www.test"],"pathPrefix":"/",` + route + `}]}]}]}`)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	// On TLS a redirect to HTTPS points at itself or another port of the
+	// same host (review L-2): refused, whatever its port.
+	for _, rd := range []string{`{}`, `{"port":8443}`} {
+		_, err := Parse([]byte(`{"gateways":[{"name":"edge","listeners":[{"name":"https","port":443,"tls":{"certificates":[{"certFile":"/c.crt","keyFile":"/c.key"}]},"routes":[{"name":"r","hostnames":["www.test"],"pathPrefix":"/","redirect":` + rd + `}]}]}]}`))
+		if err == nil || !strings.Contains(err.Error(), "without TLS") {
+			t.Errorf("redirect %s on TLS: %v", rd, err)
 		}
 	}
 }

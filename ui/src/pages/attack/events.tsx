@@ -2,7 +2,7 @@ import { Button, Checkbox, Input, Message, Modal, Radio, Table, Tooltip } from "
 import { useMemo, useState, type ReactNode } from "react";
 import { axisBase, EChart, plainRich, tooltipBase, usePalette, type ChartOption } from "../../components/EChart.tsx";
 import { I } from "../../components/icons.tsx";
-import { Badge, Drawer, ErrorBox, NotWired, Stamp } from "../../components/ui.tsx";
+import { Badge, Drawer, ErrorBox, NotWired, Stamp, Tip } from "../../components/ui.tsx";
 import type { ApiError } from "../../api/backend.ts";
 import type { DecisionEvent, EventQuery, Page, RateReport, Signal, WAFPolicySpec, WafEvent } from "../../api/types.ts";
 import { asApiError, useApp, useLoad } from "../../lib/app.tsx";
@@ -13,6 +13,7 @@ import { href } from "../../lib/route.ts";
 import { CopyButton, ReqLine } from "./overview.tsx";
 import "./attack.css";
 import { currentVersion } from "../../lib/write.ts";
+import { dateTime } from "../../lib/time.ts";
 
 const GW = "gateway.networking.k8s.io" as const;
 type T = (zh: string, en: string) => string;
@@ -36,7 +37,7 @@ export function useCategoryText() {
 }
 
 export function time(s: string): string {
-  return new Date(s).toLocaleString();
+  return dateTime(s);
 }
 
 export function ResultBadge({ e }: { e: WafEvent }) {
@@ -87,7 +88,8 @@ export function Incomplete({ reasons }: { reasons?: string[] }) {
 }
 
 // Pages past the first, for this answer only: another query starts over.
-export function useMoreEvents(first: Page<WafEvent> | undefined, query: EventQuery) {
+// list: where the pages come from; a namespace's events unless given.
+export function useMoreEvents(first: Page<WafEvent> | undefined, query: EventQuery, list?: (q: EventQuery) => Promise<Page<WafEvent>>) {
   const { backend, namespace } = useApp();
   const [more, setMore] = useState<{ of: Page<WafEvent>; items: WafEvent[]; next?: string; incomplete: string[] } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -98,7 +100,8 @@ export function useMoreEvents(first: Page<WafEvent> | undefined, query: EventQue
     if (!first || !next) return;
     setBusy(true);
     try {
-      const page = await backend.listEvents(namespace, { ...query, continue: next });
+      const q = { ...query, continue: next };
+      const page = await (list ? list(q) : backend.listEvents(namespace, q));
       setMore({ of: first, items: [...(current?.items ?? []), ...page.items], next: page.continue, incomplete: [...(current?.incomplete ?? []), ...(page.incomplete ?? [])] });
       setError(null);
     } catch (e) {
@@ -208,7 +211,7 @@ export function FalsePositiveModal({ event, signal, onClose, onDone }: { event: 
             <div><I name="check" />{t("参数", "Parameter")} <span className="mono">{ex.target}</span></div>
             <div><I name="check" />{t("仅应用", "Only application")} <span className="mono">{ns}/{route}</span></div>
           </div>
-          <span className="help">{t(`写入策略 ${own?.metadata.name ?? newName}${own ? "" : "（新建）"}。范围是这一条路由的所有路径，暂不能只限某个路径；不提供“所有应用”。`, `Written to policy ${own?.metadata.name ?? newName}${own ? "" : " (new)"}. The scope is this route, every path of it; it cannot yet be narrowed to one path, and there is no "every application".`)}</span>
+          <span className="help">{t(`写入策略 ${own?.metadata.name ?? newName}${own ? "" : "（新建）"}`, `Written to policy ${own?.metadata.name ?? newName}${own ? "" : " (new)"}`)}<Tip>{t("范围是这一条路由的所有路径，暂不能只限某个路径；不提供“所有应用”。", "The scope is this route, every path of it; it cannot yet be narrowed to one path, and there is no \"every application\".")}</Tip></span>
         </div>
         {already ? <div className="atk-callout"><I name="check" /><div>{t("这条例外已经存在。", "This exception already exists.")}</div></div> : (
           <>
@@ -222,9 +225,8 @@ export function FalsePositiveModal({ event, signal, onClose, onDone }: { event: 
               </div>
             )}
             <div className="atk-field">
-              <span className="lbl">{t("原因", "Reason")}</span>
+              <span className="lbl">{t("原因", "Reason")}<Tip>{t("和这条事件的请求 ID 一起写进审计记录，不写进策略。审计同时记下谁、何时、放宽了什么。", "Goes into the audit record with this event's request id, not into the policy. The audit also records who relaxed what, and when.")}</Tip></span>
               <Input value={reason} onChange={setReason} maxLength={500} placeholder={t("例如：搜索框允许输入 SQL 关键字", "e.g. the search box accepts SQL keywords")} />
-              <span className="help">{t("和这条事件的请求 ID 一起写进审计记录，不写进策略。审计同时记下谁、何时、放宽了什么。", "Goes into the audit record with this event's request id, not into the policy. The audit also records who relaxed what, and when.")}</span>
             </div>
             {unlisted && <p className="dim">{t("策略太多，没有列全，无法判断这条路由有没有策略，不能在这里保存。", "Too many policies to list: whether this route has one is not known, so this cannot be saved here.")}</p>}
             {!info.writable && <p className="dim">{t("这个控制面是只读的，不能在这里保存。", "This control plane is read-only; nothing can be saved here.")}</p>}

@@ -1,0 +1,15 @@
+{
+  "gateways": [
+    {
+      "name": "main",
+      "waf": {"mode": "Observe"},
+      "listeners": [
+        {
+          "name": "http",
+          "port": 80,
+          "routes": []
+        }
+      ]
+    }
+  ]
+}

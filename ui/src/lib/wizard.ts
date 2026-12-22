@@ -1,4 +1,4 @@
-import type { Gateway, WizardRouteSpec } from "../api/types.ts";
+import type { Gateway, WizardRedirectFilter, WizardRouteSpec } from "../api/types.ts";
 
 // What the add-application wizard and the route editor ask for. The control plane accepts the
 // same subset (docs/design/management-api.yaml, WizardRouteSpec) and checks it again; these
@@ -24,6 +24,8 @@ export interface WizardForm {
   gateway: { namespace: string; name: string; listener: string; port?: number } | null;
   hostnames: string;
   rules: RuleForm[];
+  // The HTTP side of an HTTPS application: one rule that redirects, no backends (rules empty).
+  redirect?: true;
 }
 
 export const MAX_RULES = 16;
@@ -107,6 +109,11 @@ export function wizardProblems(f: WizardForm): string[] {
   if (!f.gateway || !OBJECT_NAME.test(f.gateway.name) || !DNS_LABEL.test(f.gateway.namespace) || (f.gateway.listener !== "" && !OBJECT_NAME.test(f.gateway.listener))) out.push("gateway");
   const hosts = splitHostnames(f.hostnames);
   if (hosts.length > 16 || hosts.some((h) => h.length > 253 || IPV4.test(h) || !HOSTNAME.test(h))) out.push("hostnames");
+  // A redirect names its hosts: on a listener of every host it would send all of them on.
+  if (f.redirect) {
+    if (hosts.length === 0 && !out.includes("hostnames")) out.push("hostnames");
+    return out;
+  }
   if (f.rules.length < 1 || f.rules.length > MAX_RULES) out.push("rules");
   f.rules.forEach((r, i) => {
     if (r.paths.length < 1 || r.paths.length > MAX_MATCHES) out.push(`paths:${i}`);
@@ -132,24 +139,49 @@ export function routeSpec(f: WizardForm, ns: string): WizardRouteSpec {
   return {
     parentRefs: [{ ...(g.namespace !== ns ? { namespace: g.namespace } : {}), name: g.name, ...(g.listener ? { sectionName: g.listener } : {}), ...(g.port !== undefined ? { port: g.port } : {}) }],
     ...(hostnames.length ? { hostnames } : {}),
-    rules: f.rules.map((r) => ({
+    // No matches: the API server writes PathPrefix /, the only match a redirect may have.
+    rules: f.redirect ? [{ filters: [HTTPS_REDIRECT] }] : f.rules.map((r) => ({
       matches: r.paths.map((p) => ({ path: { type: p.type, value: p.value } })),
       backendRefs: r.backends.map((b) => ({ name: b.service, port: Number(b.port), ...(b.weight !== "" ? { weight: Number(b.weight) } : {}) })),
     })),
   };
 }
 
+const HTTPS_REDIRECT: WizardRedirectFilter = { type: "RequestRedirect", requestRedirect: { scheme: "https", statusCode: 301 } };
+
+export function isRedirectSpec(spec: WizardRouteSpec): boolean {
+  return spec.rules.length > 0 && spec.rules.every((r) => (r.backendRefs ?? []).length === 0 && (r.filters ?? []).some((f) => f.type === "RequestRedirect"));
+}
+
+// The redirect route's name beside an application's: <name>-http, cut to an object name.
+export function redirectName(name: string): string {
+  return `${name.slice(0, 248).replace(/[-.]+$/, "")}-http`;
+}
+
+// The HTTP listeners of the picked HTTPS listener's Gateway a redirect can go on. None unless
+// the pick is HTTPS on port 443: the redirect names no port, so it lands on 443, and the API
+// refuses one on a Gateway without HTTPS there (or on a listener with TLS, where it would loop).
+export function redirectChoices(choices: ListenerChoice[], picked: { namespace: string; name: string; listener: string } | null): ListenerChoice[] {
+  if (!picked) return [];
+  const same = (c: ListenerChoice) => c.gateway.namespace === picked.namespace && c.gateway.name === picked.name;
+  const pick = choices.find((c) => same(c) && c.listener === picked.listener);
+  if (pick?.protocol !== "HTTPS" || pick.port !== 443) return [];
+  return choices.filter((c) => same(c) && c.protocol === "HTTP");
+}
+
 // The editor's start: the stored route in the form a replace takes (edit.wizardSpec).
 export function formFromSpec(spec: WizardRouteSpec, ns: string, name: string): WizardForm {
   const p = spec.parentRefs[0];
+  const redirect = isRedirectSpec(spec);
   return {
+    ...(redirect ? { redirect: true as const } : {}),
     name,
     gateway: p ? { namespace: p.namespace ?? ns, name: p.name, listener: p.sectionName ?? "", ...(p.port !== undefined ? { port: p.port } : {}) } : null,
     hostnames: (spec.hostnames ?? []).join(", "),
-    rules: spec.rules.map((r) => ({
+    rules: redirect ? [] : spec.rules.map((r) => ({
       // No match is every request, which the API server writes as PathPrefix /.
       paths: (r.matches ?? []).length ? (r.matches ?? []).map((m) => ({ type: m.path?.type ?? "PathPrefix", value: m.path?.value ?? "/" })) : [{ type: "PathPrefix", value: "/" }],
-      backends: r.backendRefs.map((b) => ({ service: b.name, port: String(b.port), weight: b.weight === undefined ? "" : String(b.weight) })),
+      backends: (r.backendRefs ?? []).map((b) => ({ service: b.name, port: String(b.port), weight: b.weight === undefined ? "" : String(b.weight) })),
     })),
   };
 }

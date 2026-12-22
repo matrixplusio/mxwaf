@@ -1,4 +1,4 @@
-import type { EventCounts,
+import type { HostRelaxation, EventCounts,
   AlertHistory,
   AlertingPut,
   AlertingView,
@@ -12,6 +12,8 @@ import type { EventCounts,
   AuthLog,
   Appearance,
   AppearanceView,
+  GeoIPView,
+  TrafficSwitchView,
   AuditDaily,
   AuditList,
   AuditQuery,
@@ -24,9 +26,25 @@ import type { EventCounts,
   ErrorPageSet,
   EventOutputStatus,
   RetentionView,
+  HostRetention,
+  ApiToken,
+  ApiTokenList,
+  ApiTokenMade,
+  HostRetentionSettings,
+  RetentionShorten,
   CertificateList,
   EventQuery,
+  AccessLogExport, AccessLogFormat, AccessLogList, AccessLogSettings, AccessLogSettingsView,
+  AccessLogQuery,
   Gateway,
+  HostConfig,
+  HostConfigCheck,
+  HostConfigHistoryEntry,
+  HostConfigWrite,
+  HostConfigWritten,
+  HostFile,
+  HostFileKind,
+  HostFileUpload,
   Info,
   NamespaceList,
   GlobalIpGroups,
@@ -63,17 +81,59 @@ import type { EventCounts,
 } from "./types.ts";
 
 // RFC 9457 problem details from the API, reduced to what the UI shows.
+// Problem types the host config endpoints return with 409.
+export const PROBLEM_CHANGED = "urn:mxwaf:problem:changed";
+export const PROBLEM_RELAXES = "urn:mxwaf:problem:relaxes";
+export const PROBLEM_SHORTENS = "urn:mxwaf:problem:shortens";
+// Why a password change was refused with 403: the current password, the account locked by
+// failures, or the page's session or CSRF value no longer this session's.
+export const PROBLEM_WRONG_PASSWORD = "urn:mxwaf:problem:wrong-password";
+export const PROBLEM_LOCKED = "urn:mxwaf:problem:locked";
+export const PROBLEM_STALE_PAGE = "urn:mxwaf:problem:stale-page";
+// A new password the server refused as weak; `reason` says which rule (400).
+export const PROBLEM_WEAK_PASSWORD = "urn:mxwaf:problem:weak-password";
+// A new password that is the current one (400).
+export const PROBLEM_SAME_PASSWORD = "urn:mxwaf:problem:same-password";
+
+// The weak-password extension fields, kept only when they have the expected shape.
+export function weakFields(p: { reason?: unknown; minLength?: unknown; charClasses?: unknown }): { reason?: string; minLength?: number; charClasses?: number } {
+  return {
+    reason: typeof p.reason === "string" ? p.reason : undefined,
+    minLength: typeof p.minLength === "number" && Number.isInteger(p.minLength) && p.minLength > 0 ? p.minLength : undefined,
+    charClasses: typeof p.charClasses === "number" && Number.isInteger(p.charClasses) && p.charClasses >= 1 && p.charClasses <= 4 ? p.charClasses : undefined,
+  };
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly problems: string[];
   readonly requestId?: string;
+  // The problem type URI (RFC 9457), when the server sent one; pages branch on it, not on wording.
+  readonly type?: string;
+  // What a refused host config write would relax (type PROBLEM_RELAXES).
+  readonly relaxations?: HostRelaxation[];
+  // What a refused retention write would delete for good (type PROBLEM_SHORTENS).
+  readonly shortens?: RetentionShorten[];
+  // Seconds from a Retry-After header, when it was a whole number.
+  readonly retryAfter?: number;
+  // Which password rule failed, and the minimum length then (type PROBLEM_WEAK_PASSWORD).
+  readonly reason?: string;
+  readonly minLength?: number;
+  readonly charClasses?: number;
 
-  constructor(status: number, message: string, problems: string[] = [], requestId?: string) {
+  constructor(status: number, message: string, problems: string[] = [], requestId?: string, extra: { type?: string; relaxations?: HostRelaxation[]; shortens?: RetentionShorten[]; retryAfter?: number; reason?: string; minLength?: number; charClasses?: number } = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.problems = problems;
     this.requestId = requestId;
+    this.type = extra.type;
+    this.relaxations = extra.relaxations;
+    this.shortens = extra.shortens;
+    this.retryAfter = extra.retryAfter;
+    this.reason = extra.reason;
+    this.minLength = extra.minLength;
+    this.charClasses = extra.charClasses;
   }
 }
 
@@ -104,6 +164,8 @@ export interface Backend {
   // The optional signal lets a view cancel reads it no longer needs (a wall that refreshes).
   namespaces(signal?: AbortSignal): Promise<NamespaceList>;
   listEvents(namespace: string, query: EventQuery, signal?: AbortSignal): Promise<Page<WafEvent>>;
+  // All of one Gateway's events, also those naming no route; needs get on gateways/events.
+  listGatewayEvents(namespace: string, name: string, query: EventQuery, signal?: AbortSignal): Promise<Page<WafEvent>>;
   eventSummary(namespace: string, query: Pick<EventQuery, "route" | "since" | "until">): Promise<Page<ReasonCount>>;
   // Counted on the server, at most 7 days. A null namespace counts every namespace,
   // for administrators of all of them.
@@ -166,6 +228,14 @@ export interface Backend {
   // administrator account of all namespaces; 409 when it changed or its ConfigMap is gone.
   getAppearance(): Promise<AppearanceView>;
   putAppearance(settings: Appearance, resourceVersion: string): Promise<AppearanceView>;
+  // On a host: the traffic statistics switch, and the region database (mmdb) behind the
+  // regions. Writes are a global administrator account's; download and upload one at a time.
+  getTrafficSwitch(): Promise<TrafficSwitchView>;
+  putTrafficSwitch(enabled: boolean, resourceVersion: string): Promise<TrafficSwitchView>;
+  getGeoIP(signal?: AbortSignal): Promise<GeoIPView>;
+  downloadGeoIP(force: boolean): Promise<GeoIPView>;
+  // The file itself, .mmdb or .mmdb.gz, at most 64 MiB; name is for the record only.
+  uploadGeoIP(file: Blob, name: string): Promise<GeoIPView>;
   // The error pages GatewayClass parameters hold, by status, type and size only.
   listErrorPages(): Promise<{ items: ErrorPageSet[] }>;
   // How events fare in the event store and on their way to it.
@@ -173,6 +243,21 @@ export interface Backend {
   // Retentions and room of the event store, traffic summaries and audit log copy, for readers
   // of the platform; 404 in file mode.
   retention(signal?: AbortSignal): Promise<RetentionView>;
+  // On a host, the retentions kept in the control plane's file; global administrators only.
+  // One that may delete records is 409 PROBLEM_SHORTENS unless confirmed with a reason.
+  // A host's access log, newest first; administrators only, 503 with none kept.
+  accessLog(query: AccessLogQuery, signal?: AbortSignal): Promise<AccessLogList>;
+  // The matching entries as one gzip file, written in full on the server before it is sent:
+  // 413 past the size bound, 429 while another export runs.
+  exportAccessLog(query: AccessLogQuery, format: AccessLogFormat, signal?: AbortSignal): Promise<AccessLogExport>;
+  // What the access log keeps of each request (host, with an access log). Keeping more is a
+  // 409 urn:mxwaf:problem:relaxes with the relaxations, sent again with confirmRelax and a reason.
+  getAccessLogSettings(signal?: AbortSignal): Promise<AccessLogSettingsView>;
+  putAccessLogSettings(body: { settings: AccessLogSettings; resourceVersion: string; confirmRelax?: boolean; reason?: string }): Promise<AccessLogSettingsView>;
+  putRetention(body: { settings: HostRetentionSettings; resourceVersion: string; confirmShorten?: boolean; reason?: string }): Promise<HostRetention>;
+  listApiTokens(signal?: AbortSignal): Promise<ApiTokenList>;
+  createApiToken(body: { name: string; access: ApiToken["access"]; expiresHours?: number }): Promise<ApiTokenMade>;
+  revokeApiToken(id: string): Promise<ApiToken>;
   // Every certificate in use, the worst first, for readers of the platform; 503 when the
   // installation reads none.
   certificates(signal?: AbortSignal): Promise<CertificateList>;
@@ -190,4 +275,25 @@ export interface Backend {
   getDefaults(): Promise<DefaultsView>;
   previewDefaults(settings: DefaultsSettings): Promise<DefaultsPreview>;
   putDefaults(body: DefaultsPut): Promise<DefaultsView>;
+  // The host edition's configuration file; served when info.hostConfig. Read by every account,
+  // written by admin accounts. A write carries the whole document over the digest last read:
+  // 409 when the file changed since, or when it relaxes without confirmRelax and a reason; 422
+  // when it would not be accepted. check writes nothing and says what a write would relax.
+  hostConfig(): Promise<HostConfig>;
+  checkHostConfig(document: Record<string, unknown>): Promise<HostConfigCheck>;
+  // What restoring a kept file would do, judged as the restore is (it may name paths a
+  // written document may not); 404 for an id that is not kept.
+  checkHostRestore(id: string): Promise<HostConfigCheck>;
+  putHostConfig(body: HostConfigWrite): Promise<HostConfigWritten>;
+  // The files writes replaced, newest first, the last 50; restoring one is a write like the
+  // others, over the digest of the file last read.
+  hostHistory(): Promise<{ items: HostConfigHistoryEntry[] }>;
+  hostHistoryEntry(id: string): Promise<HostConfig>;
+  restoreHostConfig(id: string, base: string, relax?: { reason: string }): Promise<HostConfigWritten>;
+  // Uploaded certificates (keys never returned) and CA files; a configuration written through
+  // the console may name only these. Deleting one the file in effect names is 409; replacing
+  // one it names is 409 PROBLEM_RELAXES unless confirmRelax and a reason come with it.
+  hostFiles(kind: HostFileKind): Promise<{ items: HostFile[] }>;
+  putHostFile(kind: HostFileKind, name: string, body: HostFileUpload): Promise<HostFile>;
+  deleteHostFile(kind: HostFileKind, name: string): Promise<void>;
 }

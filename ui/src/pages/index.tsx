@@ -17,6 +17,8 @@ const Captcha = named(() => import("./captcha/Captcha.tsx"), "Captcha");
 const RateLimit = named(() => import("./cc/RateLimit.tsx"), "RateLimit");
 const SignIn = named(() => import("./auth/SignIn.tsx"), "SignIn");
 const WaitingRoom = named(() => import("./room/WaitingRoom.tsx"), "WaitingRoom");
+const AccessLog = named(() => import("./accesslog/AccessLog.tsx"), "AccessLog");
+const Host = named(() => import("./host/Host.tsx"), "Host");
 const Gateways = named(() => import("./gateways/Gateways.tsx"), "Gateways");
 const GatewayDetail = named(() => import("./gateways/Gateways.tsx"), "GatewayDetail");
 const PolicyEdit = named(() => import("./PolicyEdit.tsx"), "PolicyEdit");
@@ -45,8 +47,10 @@ function route(view: View) {
     case "captcha": return <Captcha />;
     case "auth": return <SignIn />;
     case "gateways": return <Gateways />;
+    case "access-log": return <AccessLog />;
     case "gateway": return <GatewayDetail namespace={view.namespace} name={view.name} />;
     case "settings": return <Settings tab={view.tab} />;
+    case "host": return <Host tab={view.tab} />;
     case "policy": return <PolicyEdit kind={view.kind} namespace={view.namespace} name={view.name} />;
     case "policy-new": return <PolicyNew kind={view.kind} namespace={view.namespace} />;
   }

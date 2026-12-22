@@ -1,7 +1,7 @@
 import { Alert, Button, Checkbox, Input, InputNumber, Message, Modal, Radio, Select, Table } from "@arco-design/web-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { DefaultsField, DefaultsPreview, DefaultsRevision, DefaultsSettings, DefaultsView } from "../../api/types.ts";
-import { Async, Badge, Empty, LoadError, Panel } from "../../components/ui.tsx";
+import { Async, Badge, Empty, LoadError, Panel, Tip } from "../../components/ui.tsx";
 import { asApiError, isGlobalAdmin, useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import {
@@ -51,9 +51,8 @@ interface Previewed {
 function Field({ title, help, children }: { title: string; help?: ReactNode; children: ReactNode }) {
   return (
     <div className="set-f">
-      <span>{title}</span>
+      <span>{title}{help && <Tip>{help}</Tip>}</span>
       {children}
-      {help && <span className="faint set-help">{help}</span>}
     </div>
   );
 }

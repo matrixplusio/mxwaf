@@ -199,11 +199,13 @@ func (e *Extras) Add(o *Extras) {
 
 // Region counts are by code (a country, or a country's subdivision); what the
 // mmdb could not place is unknown, what was never looked up (outside a
-// minute's top networks) unresolved.
+// minute's top networks) unresolved, a private source internal (never
+// counted as unknown).
 type Region struct {
 	Codes      Counts `json:"codes,omitempty"`
 	Unknown    int64  `json:"unknown,omitempty"`
 	Unresolved int64  `json:"unresolved,omitempty"`
+	Internal   int64  `json:"internal,omitempty"`
 }
 
 // MaxRegionCodes is the most codes an hour row keeps of each kind.
@@ -224,6 +226,7 @@ func (r *Region) Add(o *Region) {
 	}
 	r.Unknown = satAdd(r.Unknown, o.Unknown)
 	r.Unresolved = satAdd(r.Unresolved, o.Unresolved)
+	r.Internal = satAdd(r.Internal, o.Internal)
 }
 
 // Regions are the two kinds: all requests and blocked ones.

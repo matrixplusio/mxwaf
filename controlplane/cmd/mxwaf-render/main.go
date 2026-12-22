@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,6 +49,14 @@ func main() {
 	flag.StringVar(&ads.Gateway, "ads-gateway", "", "write the bootstrap of a proxy that takes its configuration from the control plane, for this gateway (namespace.name), and exit")
 	flag.StringVar(&ads.NodeID, "ads-node", "", "with -ads-gateway: this proxy's id")
 	flag.StringVar(&ads.Host, "ads-host", "", "with -ads-gateway: the control plane's xDS host, also the name its certificate carries")
+	flag.Func("ads-address", "with -ads-gateway: the IP the control plane's xDS service is reached at, instead of resolving -ads-host, which then names the server for TLS alone (on a host: 127.0.0.1)", func(v string) error {
+		addr, err := netip.ParseAddr(v)
+		if err != nil {
+			return err
+		}
+		ads.Address = addr
+		return nil
+	})
 	flag.UintVar(&adsPort, "ads-port", 18000, "with -ads-gateway: the control plane's xDS port")
 	flag.StringVar(&ads.CertFile, "ads-cert", "", "with -ads-gateway: the proxy's client certificate, as a path inside its container")
 	flag.StringVar(&ads.KeyFile, "ads-key", "", "with -ads-gateway: the proxy's client key, as a path inside its container")
@@ -57,7 +66,7 @@ func main() {
 	flag.Int64Var(&ads.MaxConnections, "max-connections", render.DefaultMaxConnections, "the most client connections one proxy holds at once; new ones beyond it are refused")
 	allowDegraded := flag.Bool("allow-degraded", false, "write the configuration even when some routes are not as configured (degraded, pinned or unavailable); without it that is an error")
 	gateway := flag.String("gateway", "", "gateway to render; may be left out when the file has only one")
-	flag.Var(&rules, "rules", "a rule file or directory as PATH or PATH=SHA256, PATH being where the gateway finds it; repeat for several; any given replaces the defaults as a whole (the gateway image's rule set and mxwaf-defaults.conf), so list the rule set too when adding a file")
+	flag.Var(&rules, "rules", "a rule file or directory as PATH or PATH=SHA256, PATH being where the gateway finds it; repeat for several; any given replaces the defaults as a whole (the gateway image's rule set, mxwaf-setup.conf and mxwaf-defaults.conf), so list the rule set too when adding a file")
 	ruleInventory := flag.String("rule-inventory", "", "the rule inventory (mxwaf-rules inventory) of exactly the rule files loaded; with it, rule exclusions are judged by what each rule does, without it by rule id ranges")
 	var stats render.Stats
 	var statsPort uint

@@ -5,7 +5,7 @@ import type { ApiError } from "../../api/backend.ts";
 import type { Page, Route, RouteSummary, WAFPolicy, WAFPolicySpec } from "../../api/types.ts";
 import { RoomArt } from "../../components/art/ExtrasArt.tsx";
 import { I } from "../../components/icons.tsx";
-import { Async, Badge, Empty, ErrorBox, PageHead, Panel, WiredEmpty } from "../../components/ui.tsx";
+import { Async, Badge, Empty, ErrorBox, PageHead, Panel, Tip, WiredEmpty } from "../../components/ui.tsx";
 import { asApiError, useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { withField } from "../../lib/policy.ts";
@@ -126,28 +126,23 @@ function Editor({ row, policies, onClose, onSaved }: { row: Row; policies: Page<
             ? t(`修改 WAFPolicy ${ns}/${own.metadata.name}，只对这个应用生效。`, `Edits WAFPolicy ${ns}/${own.metadata.name}, for this application only.`)
             : t(`这个应用还没有自己的策略，保存时新建 WAFPolicy ${ns}/${newPolicyName(name) ?? ""}，只设置等候室。`, `This application has no policy of its own; saving creates WAFPolicy ${ns}/${newPolicyName(name) ?? ""}, setting the waiting room only.`)}
         </p>
-        <label className="wr-f"><span>{t("等候室", "Waiting room")}</span>
-          <Radio.Group type="button" size="small" value={choice} onChange={(v: Choice) => setChoice(v)}
-            options={[{ label: t("继承", "Inherit"), value: "inherit" }, { label: t("关闭", "Off"), value: "off" }, { label: t("开启", "On"), value: "on" }]} />
-          <span className="faint wr-help">
-            {choice === "inherit"
+        <div className="wr-f"><span>{t("等候室", "Waiting room")}<Tip>{choice === "inherit"
               ? t("由命名空间或网关的策略决定；那里没设就是关闭。", "Left to the namespace or Gateway policy; off if none sets it.")
               : choice === "off"
                 ? t("明确关闭，上层策略的等候室对这个应用也不生效。", "Off explicitly: a room set on a broader layer does not hold for this application either.")
-                : t("接口（API）路由最好不开：调用方多半不会排队。", "Better left off for API routes: most callers do not queue.")}
-          </span>
-        </label>
+                : t("接口（API）路由最好不开：调用方多半不会排队。", "Better left off for API routes: most callers do not queue.")}</Tip></span>
+          <Radio.Group type="button" size="small" value={choice} onChange={(v: Choice) => setChoice(v)}
+            options={[{ label: t("继承", "Inherit"), value: "inherit" }, { label: t("关闭", "Off"), value: "off" }, { label: t("开启", "On"), value: "on" }]} />
+        </div>
         {choice === "on" && (
           <>
-            <label className="wr-f"><span>{t("同时在线人数", "Active users")}</span>
+            <label className="wr-f"><span>{t("同时在线人数", "Active users")}<Tip>{t("整个应用的人数，各代理平分（向上取整）各自计数。", "For the whole application; the proxies split it (rounded up) and each counts its share.")}</Tip></span>
               <InputNumber style={{ width: 220 }} min={1} max={MAX_USERS} precision={0} value={users} error={users !== undefined && (users < 1 || users > MAX_USERS)}
                 placeholder="1 – 1,000,000" onChange={(n) => setUsers(typeof n === "number" && Number.isFinite(n) ? n : undefined)} />
-              <span className="faint wr-help">{t("整个应用的人数，各代理平分（向上取整）各自计数。", "For the whole application; the proxies split it (rounded up) and each counts its share.")}</span>
             </label>
-            <label className="wr-f"><span>{t("空闲超时（分钟）", "Idle timeout (minutes)")}</span>
+            <label className="wr-f"><span>{t("空闲超时（分钟）", "Idle timeout (minutes)")}<Tip>{t(`多久没有请求就算离开、让出位置：${MIN_IDLE_MINUTES} 到 ${MAX_IDLE_MINUTES} 分钟，留空为 ${DEFAULT_IDLE_MINUTES} 分钟。`, `How long without a request before someone counts as gone: ${MIN_IDLE_MINUTES} to ${MAX_IDLE_MINUTES} minutes, ${DEFAULT_IDLE_MINUTES} if left empty.`)}</Tip></span>
               <InputNumber style={{ width: 220 }} min={MIN_IDLE_MINUTES} max={MAX_IDLE_MINUTES} precision={0} value={idle} placeholder={t(`${DEFAULT_IDLE_MINUTES}（默认）`, `${DEFAULT_IDLE_MINUTES} (default)`)}
                 onChange={(n) => setIdle(typeof n === "number" && Number.isFinite(n) ? n : undefined)} />
-              <span className="faint wr-help">{t(`多久没有请求就算离开、让出位置：${MIN_IDLE_MINUTES} 到 ${MAX_IDLE_MINUTES} 分钟，留空为 ${DEFAULT_IDLE_MINUTES} 分钟。`, `How long without a request before someone counts as gone: ${MIN_IDLE_MINUTES} to ${MAX_IDLE_MINUTES} minutes, ${DEFAULT_IDLE_MINUTES} if left empty.`)}</span>
               {oddIdle && <span className="faint wr-help">{t(`策略里现在写的是 ${current?.idleTimeout}，保存时按整分钟写入。`, `The policy now says ${current?.idleTimeout}; saving writes whole minutes.`)}</span>}
             </label>
           </>

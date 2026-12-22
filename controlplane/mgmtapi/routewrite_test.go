@@ -98,8 +98,10 @@ func TestRouteCreate(t *testing.T) {
 		token, body string
 		want        int
 	}{
-		"no permission":     {"bob-token", goodRoute, 403},
-		"filters":           {"alice-token", withRouteSpec(`{"parentRefs":[{"name":"edge"}],"rules":[{"filters":[{"type":"RequestMirror"}],` + backend + `}]}`), 400},
+		"no permission": {"bob-token", goodRoute, 403},
+		// Read now (the wizard's redirect), refused as not that.
+		"filters":           {"alice-token", withRouteSpec(`{"parentRefs":[{"name":"edge"}],"rules":[{"filters":[{"type":"RequestMirror"}],` + backend + `}]}`), 422},
+		"mirror filter":     {"alice-token", withRouteSpec(`{"parentRefs":[{"name":"edge"}],"rules":[{"filters":[{"type":"RequestMirror","requestMirror":{"backendRef":{"name":"x","port":80}}}],` + backend + `}]}`), 400},
 		"other namespace":   {"alice-token", withRouteSpec(`{"parentRefs":[{"name":"edge"}],"rules":[{"backendRefs":[{"name":"web","namespace":"bank","port":80}]}]}`), 400},
 		"timeouts":          {"alice-token", withRouteSpec(`{"parentRefs":[{"name":"edge"}],"rules":[{"timeouts":{"request":"1s"},` + backend + `}]}`), 400},
 		"header match":      {"alice-token", withRouteSpec(`{"parentRefs":[{"name":"edge"}],"rules":[{"matches":[{"headers":[{"name":"x","value":"y"}]}],` + backend + `}]}`), 400},
@@ -536,5 +538,200 @@ func TestRouteViewEditable(t *testing.T) {
 	}
 	if w := edit("wide"); w["editable"] != false || w["wizardSpec"] != nil || !strings.Contains(w["reason"].(string), "kubectl") {
 		t.Errorf("wide: %v", w)
+	}
+}
+
+// redirectStored is the wizard's HTTP-to-HTTPS route as the API server
+// stores it: group, kind and the every-path match defaulted.
+func redirectStored(ns, name, section string, hosts ...gatewayv1.Hostname) *gatewayv1.HTTPRoute {
+	return &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, ResourceVersion: "3"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+				Group: ptr(gatewayv1.Group(gatewayGroup)), Kind: ptr(gatewayv1.Kind("Gateway")), Name: "edge", SectionName: ptr(gatewayv1.SectionName(section)),
+			}}},
+			Hostnames: hosts,
+			Rules: []gatewayv1.HTTPRouteRule{{
+				Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: ptr(gatewayv1.PathMatchPathPrefix), Value: ptr("/")}}},
+				Filters: []gatewayv1.HTTPRouteFilter{{Type: gatewayv1.HTTPRouteFilterRequestRedirect, RequestRedirect: &gatewayv1.HTTPRequestRedirectFilter{Scheme: ptr("https"), StatusCode: ptr(301)}}},
+			}},
+		},
+	}
+}
+
+func TestRouteRedirectShape(t *testing.T) {
+	ok := `{"parentRefs":[{"name":"edge","sectionName":"http"}],"hostnames":["web.example.test"],"rules":[{"filters":[{"type":"RequestRedirect","requestRedirect":{"scheme":"https","statusCode":301}}]}]}`
+	var rt wizardRoute
+	if err := decodeStrict([]byte(ok), &rt); err != nil || len(wizardProblems(rt)) != 0 || !rt.redirects() {
+		t.Fatalf("%v %v", err, wizardProblems(rt))
+	}
+	for name, c := range map[string]struct {
+		from, to string
+		strict   bool
+	}{
+		"down to http":   {`"scheme":"https"`, `"scheme":"http"`, false},
+		"302":            {`"statusCode":301`, `"statusCode":302`, false},
+		"no status":      {`,"statusCode":301`, ``, false},
+		"with a backend": {`}]}]}`, `}],"backendRefs":[{"name":"web","port":80}]}]}`, false},
+		"no hostnames":   {`"hostnames":["web.example.test"],`, ``, false},
+		"no listener":    {`,"sectionName":"http"`, ``, false},
+		"a port":         {`"sectionName":"http"`, `"sectionName":"http","port":80`, false},
+		"one path":       {`"rules":[{`, `"rules":[{"matches":[{"path":{"type":"PathPrefix","value":"/admin"}}],`, false},
+		"two rules":      {`}]}]}`, `}]},{"filters":[{"type":"RequestRedirect","requestRedirect":{"scheme":"https","statusCode":301}}]}]}`, false},
+		"two filters":    {`"filters":[{`, `"filters":[{"type":"RequestRedirect","requestRedirect":{"scheme":"https","statusCode":301}},{`, false},
+		"another host":   {`"scheme":"https"`, `"scheme":"https","hostname":"evil.test"`, true},
+		"another path":   {`"scheme":"https"`, `"scheme":"https","path":{"type":"ReplaceFullPath","replaceFullPath":"/"}}`, true},
+		"another port":   {`"scheme":"https"`, `"scheme":"https","port":8443`, true},
+		"header filter":  {`"type":"RequestRedirect","requestRedirect":{"scheme":"https","statusCode":301}`, `"type":"RequestHeaderModifier","requestHeaderModifier":{"set":[{"name":"x","value":"y"}]}`, true},
+	} {
+		spec := strings.Replace(ok, c.from, c.to, 1)
+		if spec == ok {
+			t.Fatalf("%s: nothing replaced", name)
+		}
+		var rt wizardRoute
+		err := decodeStrict([]byte(spec), &rt)
+		if c.strict {
+			if err == nil {
+				t.Errorf("%s: decoded", name)
+			}
+			continue
+		}
+		if err != nil || len(wizardProblems(rt)) == 0 {
+			t.Errorf("%s: %v %v", name, err, wizardProblems(rt))
+		}
+	}
+	// As stored, it reads back as one the wizard can replace.
+	spec, _ := json.Marshal(redirectStored("shop", "web-http", "http", "web.example.test").Spec)
+	if why := routeWrites.editable(spec); why != "" {
+		t.Errorf("stored redirect not editable: %s", why)
+	}
+}
+
+func TestRouteRedirectGuard(t *testing.T) {
+	gw := func(name string, ls ...gatewayv1.Listener) *gatewayv1.Gateway {
+		return &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: name}, Spec: gatewayv1.GatewaySpec{Listeners: ls}}
+	}
+	http80 := gatewayv1.Listener{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType}
+	alt80 := gatewayv1.Listener{Name: "alt", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Hostname: ptr(gatewayv1.Hostname("*.alt.test"))}
+	https443 := gatewayv1.Listener{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType}
+	main := wizardStored() // shop/web on edge/https, web.example.test
+	main.Spec.Hostnames = []gatewayv1.Hostname{"web.example.test"}
+	anyListener := wizardStored()
+	anyListener.Name, anyListener.Spec.Hostnames = "any", []gatewayv1.Hostname{"any.example.test"}
+	anyListener.Spec.ParentRefs[0].SectionName = nil
+	anyListener.Spec.Rules[0].BackendRefs[0].Name = "any"
+	plain := wizardStored()
+	plain.Name, plain.Spec.Hostnames = "plain", []gatewayv1.Hostname{"plain.example.test"}
+	plain.Spec.ParentRefs[0].SectionName = ptr(gatewayv1.SectionName("alt"))
+	plain.Spec.Rules[0].BackendRefs[0].Name = "plain"
+	scheme := runtime.NewScheme()
+	if err := gatewayv1.Install(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	stored := redirectStored("shop", "blog-http", "http", "blog.example.test")
+	rd := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		gw("edge", http80, alt80, https443), gw("bare", http80), main, anyListener, plain, stored).Build()
+	redirect := func(gateway, section, host string) []byte {
+		return []byte(`{"parentRefs":[{"name":"` + gateway + `","sectionName":"` + section + `"}],"hostnames":["` + host + `"],"rules":[{"filters":[{"type":"RequestRedirect","requestRedirect":{"scheme":"https","statusCode":301}}]}]}`)
+	}
+	forward := func(section, host, service string) []byte {
+		sec := ""
+		if section != "" {
+			sec = `,"sectionName":"` + section + `"`
+		}
+		return []byte(`{"parentRefs":[{"name":"edge"` + sec + `}],"hostnames":["` + host + `"],"rules":[{"backendRefs":[{"name":"` + service + `","port":8080}]}]}`)
+	}
+	req := httptest.NewRequest("POST", "/", nil)
+	put := httptest.NewRequest("PUT", "/", nil)
+	for name, c := range map[string]struct {
+		r      *http.Request
+		route  string
+		spec   []byte
+		status int
+	}{
+		"beside its HTTPS route":           {req, "web-http", redirect("edge", "http", "web.example.test"), 0},
+		"on the HTTPS listener":            {req, "web-http", redirect("edge", "https", "web.example.test"), 409},
+		"on no such listener":              {req, "web-http", redirect("edge", "nope", "web.example.test"), 409},
+		"no HTTPS to go to":                {req, "web-http", redirect("bare", "http", "web.example.test"), 409},
+		"no such Gateway":                  {req, "web-http", redirect("gone", "http", "web.example.test"), 409},
+		"over a route on every listener":   {req, "any-http", redirect("edge", "http", "any.example.test"), 409},
+		"over a route on the same port":    {req, "plain-http", redirect("edge", "http", "plain.example.test"), 409},
+		"a second redirect":                {req, "blog-http2", redirect("edge", "alt", "blog.example.test"), 409},
+		"HTTPS route beside a redirect":    {req, "blog", forward("https", "blog.example.test", "blog"), 0},
+		"plain route over a redirect":      {req, "blog", forward("alt", "blog.example.test", "blog"), 409},
+		"every-listener route on redirect": {req, "blog", forward("", "blog.example.test", "blog"), 409},
+		"the HTTPS route edited":           {put, "web", forward("https", "web.example.test", "web"), 0},
+		"the redirect replaced":            {put, "blog-http", redirect("edge", "http", "blog.example.test"), 0},
+	} {
+		status, why := guardRoute(c.r, guardContext{rd: rd, op: opOf(c.r)}, "shop", c.route, c.spec)
+		if status != c.status {
+			t.Errorf("%s: %d %q", name, status, why)
+		}
+	}
+	// The HTTPS route edited once its redirect exists.
+	rd2 := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw("edge", http80, https443), main, redirectStored("shop", "web-http", "http", "web.example.test")).Build()
+	if status, why := guardRoute(put, guardContext{rd: rd2, op: opReplace}, "shop", "web", forward("https", "web.example.test", "web")); status != 0 {
+		t.Errorf("HTTPS route beside its redirect: %d %q", status, why)
+	}
+}
+
+// Another tenant's names on a shared Gateway count on every port: neither
+// its HTTPS-only name taken on port 80 by a redirect, nor its redirect's
+// users caught on 443 (review H-1, H-2); a redirect goes to 443 (M-1).
+func TestRouteRedirectAcrossNamespaces(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := gatewayv1.Install(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	shared := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "infra", Name: "edge"}, Spec: gatewayv1.GatewaySpec{Listeners: []gatewayv1.Listener{
+		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType},
+	}}}
+	alt := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "infra", Name: "alt"}, Spec: gatewayv1.GatewaySpec{Listeners: []gatewayv1.Listener{
+		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{Name: "https", Port: 8443, Protocol: gatewayv1.HTTPSProtocolType},
+	}}}
+	infra := gatewayv1.Namespace("infra")
+	victim := wizardStored() // shop/web, HTTPS only
+	victim.Spec.ParentRefs[0].Namespace = &infra
+	orphan := redirectStored("shop", "blog-http", "http", "blog.example.test") // its HTTPS route gone
+	orphan.Spec.ParentRefs[0].Namespace = &infra
+	phish := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "evil", Name: "phish"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "phish"}}}
+	rd := fake.NewClientBuilder().WithScheme(scheme).WithObjects(shared, alt, victim, orphan, phish).Build()
+	acct := accounts.Account{Name: "mallory", Role: accounts.Admin, Namespaces: []string{"evil", "infra"}}
+	req := httptest.NewRequest("POST", "/", nil)
+	areq := req.WithContext(context.WithValue(req.Context(), userKey, User{Name: "mallory", account: &acct}))
+	redirect := func(gw, host string) []byte {
+		return []byte(`{"parentRefs":[{"name":"` + gw + `","namespace":"infra","sectionName":"http"}],"hostnames":["` + host + `"],"rules":[{"filters":[{"type":"RequestRedirect","requestRedirect":{"scheme":"https","statusCode":301}}]}]}`)
+	}
+	for name, spec := range map[string][]byte{
+		"redirect over another tenant's HTTPS name": redirect("edge", "web.example.test"),
+		"wildcard redirect over others' names":      redirect("edge", "*.example.test"),
+		"forward under another tenant's redirect":   []byte(`{"parentRefs":[{"name":"edge","namespace":"infra","sectionName":"https"}],"hostnames":["blog.example.test"],"rules":[{"backendRefs":[{"name":"phish","port":8080}]}]}`),
+		"HTTPS not on 443":                          redirect("alt", "own.example.test"),
+	} {
+		var rt wizardRoute
+		if err := decodeStrict(spec, &rt); err != nil || len(wizardProblems(rt)) != 0 {
+			t.Fatalf("%s: shape %v %v", name, err, wizardProblems(rt))
+		}
+		if status, why := guardRoute(areq, guardContext{rd: rd, op: opCreate}, "evil", "grab", spec); status != http.StatusConflict {
+			t.Errorf("%s: %d %q", name, status, why)
+		}
+	}
+	// Its own name, apart from everyone's: allowed.
+	if status, why := guardRoute(areq, guardContext{rd: rd, op: opCreate}, "evil", "grab", redirect("edge", "own.example.test")); status != 0 {
+		t.Errorf("own name: %d %q", status, why)
 	}
 }

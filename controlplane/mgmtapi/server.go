@@ -11,18 +11,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/matrixplusio/mxwaf/controlplane/accounts"
 	"github.com/matrixplusio/mxwaf/controlplane/alerting"
+	"github.com/matrixplusio/mxwaf/controlplane/filemode"
+	"github.com/matrixplusio/mxwaf/controlplane/geoip"
 	"github.com/matrixplusio/mxwaf/controlplane/kube"
+	"github.com/matrixplusio/mxwaf/controlplane/loginsec"
 	"github.com/matrixplusio/mxwaf/controlplane/policy"
 	"golang.org/x/net/netutil"
 	"golang.org/x/time/rate"
@@ -61,6 +66,9 @@ type Config struct {
 	// (file mode): read-only, with Authn a StaticToken; Reader, Snapshots
 	// and Authz are then those of the file.
 	File FileSource
+	// Host, with File, is the configuration file of a host, which accounts
+	// may edit through the /host paths (docs/design/host.md).
+	Host *filemode.Runner
 	// UI, when set, serves the web UI on every path outside /api: the
 	// sign-in page and what it needs to anyone, the rest to a session only.
 	// It needs Accounts.
@@ -92,6 +100,10 @@ type Config struct {
 	// Without them every caller behind such a proxy shares its address, and
 	// so the limits and locks counted by source.
 	TrustedProxies []netip.Prefix
+	// AllowedHosts are, in file mode, the names and addresses besides the
+	// loopback ones the API answers requests to (ParseAllowedHosts), for a
+	// console reached from other machines or through the gateway.
+	AllowedHosts []string
 	// AuthPolicies: the cluster serves the AuthPolicy resource, and the API
 	// reads and writes it. SignIn: the installation allows sign-in providers
 	// (an OIDC key and allow-list), reported by /info.
@@ -112,12 +124,38 @@ type Config struct {
 	Traffic         TrafficQuerier
 	TrafficEnabled  bool
 	TrafficKeySince func() time.Time
+	// TrafficSwitch, if set (a host), keeps the statistics' switch under
+	// /settings/traffic, and TrafficOn says whether the gateways were last
+	// built with them; it needs Audit.
+	TrafficSwitch TrafficSwitchStore
+	TrafficOn     func() bool
+	// TrafficBlocked, when not empty, is why the switch turned on has no
+	// effect on this host: no-key or no-event-log.
+	TrafficBlocked string
+	// GeoIP, if set (a host), keeps the region database under
+	// /settings/geoip; it needs Audit.
+	GeoIP GeoIPStore
 	// AuditLog, if set, answers the audit log's queries from the account
 	// database's copy (AuditLog); without it they answer 503, saying so.
 	AuditLog AuditQuerier
 	// Appearance, if set, keeps the visitor pages' look, read and changed
 	// under /settings/appearance; it needs Audit.
 	Appearance AppearanceStore
+	// AppearanceLeftOut, if set (a host), names the gateways running
+	// without the stored look, said in GET /settings/appearance.
+	AppearanceLeftOut func() []string
+	// Retention, if set (a host), keeps how long events and the audit
+	// copy are kept, changed under PUT /settings/retention; it needs Audit.
+	Retention RetentionStore
+	// AccessLog, if set (a host), is searched under /host/access-log and
+	// its use reported with the retentions.
+	AccessLog AccessLogSource
+	// AccessLogSettings, if set (a host), keeps what the access log keeps
+	// beyond its fixed fields, under /settings/access-log; it needs Audit.
+	AccessLogSettings AccessLogSettingsStore
+	// AccessLogDecisions, if set, adds the WAF's decisions to the access
+	// log's entries; without it a search says they are not available.
+	AccessLogDecisions AccessLogDecisions
 	// Defaults, if set, keeps the installation's defaults, read, previewed
 	// and changed under /settings/defaults; it needs Audit and Snapshots.
 	Defaults DefaultsStore
@@ -134,7 +172,14 @@ type Config struct {
 	Alerting *Alerting
 	// Quota, if set, answers the quota views; without it they answer 503.
 	Quota *QuotaSource
-	Log   logr.Logger
+	// LoginSecurity, if set, holds the sign-in rules in effect and keeps
+	// them, read and changed under /settings/login-security; it needs
+	// Audit. Without it the built-in rules are in effect.
+	LoginSecurity *loginsec.Holder
+	// TOTPProblem says why two-step verification is unavailable when the
+	// store has no key: what /settings/login-security and the session tell.
+	TOTPProblem string
+	Log         logr.Logger
 }
 
 const (
@@ -152,7 +197,7 @@ var ErrFileMode = errors.New("file mode is read-only and authenticated by a stat
 // Handler returns the API. Checks run in the contract's order:
 // authentication, authorisation, then the request itself.
 func Handler(cfg Config) (http.Handler, error) {
-	if (cfg.Forwarder != nil || cfg.Releases != nil || cfg.Appearance != nil || cfg.Alerting != nil) && (cfg.Audit == nil || isNil(cfg.Audit)) {
+	if (cfg.Forwarder != nil || cfg.Releases != nil || cfg.Appearance != nil || cfg.Retention != nil || cfg.Alerting != nil || cfg.LoginSecurity != nil || cfg.TrafficSwitch != nil || cfg.GeoIP != nil) && (cfg.Audit == nil || isNil(cfg.Audit)) {
 		return nil, ErrNoAudit
 	}
 	if cfg.UI != nil && cfg.Accounts == nil {
@@ -160,7 +205,13 @@ func Handler(cfg Config) (http.Handler, error) {
 	}
 	waf, access := wafPolicies, accessPolicies
 	if cfg.File != nil {
-		if _, ok := cfg.Authn.(*StaticToken); !ok || cfg.Forwarder != nil {
+		_, static := cfg.Authn.(*StaticToken)
+		if h, ok := cfg.Authn.(*HostAuthn); ok && cfg.Host != nil {
+			// A host's API tokens sit beside its static token, never in
+			// place of it.
+			_, static = h.static.(*StaticToken)
+		}
+		if !static || cfg.Forwarder != nil {
 			return nil, ErrFileMode
 		}
 		fm := fileMode{source: cfg.File}
@@ -171,10 +222,13 @@ func Handler(cfg Config) (http.Handler, error) {
 	}
 	s := &server{cfg: cfg, pages: newPager(), sources: newKeyedLimiter(5, 10), callers: newKeyedLimiter(20, 50),
 		writers: newKeyedLimiter(1, 5), allWrites: rate.NewLimiter(20, 40), refusedLog: newKeyedLimiter(1, 3),
-		logins: newKeyedLimiter(1.0/6, 10), allLogins: rate.NewLimiter(20, 40),
+		exports: newKeyedLimiter(exportRate, exportBurst), logins: newKeyedLimiter(1.0/6, 10), allLogins: rate.NewLimiter(20, 40),
 		forwarding: make(chan struct{}, maxForwarding)}
 	mux := http.NewServeMux()
 	route := func(pattern string, methods map[string]http.HandlerFunc) {
+		if routeSeen != nil {
+			routeSeen(pattern, slices.Collect(maps.Keys(methods)))
+		}
 		mux.HandleFunc(apiPrefix+pattern, func(w http.ResponseWriter, r *http.Request) {
 			h, ok := methods[r.Method]
 			if !ok {
@@ -219,6 +273,9 @@ func Handler(cfg Config) (http.Handler, error) {
 		route("/namespaces/{namespace}/ipgroups/{name}", item)
 		route("/ipgroups/global", map[string]http.HandlerFunc{"GET": s.globalIPGroups})
 	}
+	if cfg.File != nil && cfg.Host != nil {
+		s.hostRoutes(route)
+	}
 	route("/namespaces/{namespace}/gateways/{name}/rules", map[string]http.HandlerFunc{"GET": s.rules})
 	route("/gateways", map[string]http.HandlerFunc{"GET": s.listGateways})
 	// Within the callers' cap on concurrent queries: a Gateway's view reads
@@ -244,17 +301,54 @@ func Handler(cfg Config) (http.Handler, error) {
 		route("/namespaces/{namespace}/"+k.resource, map[string]http.HandlerFunc{"GET": s.listPolicies(k)})
 		route("/namespaces/{namespace}/"+k.resource+"/{name}", map[string]http.HandlerFunc{"GET": s.getPolicy(k)})
 	}
-	if cfg.File == nil {
-		route("/namespaces", map[string]http.HandlerFunc{"GET": s.listNamespaces})
+	// A host's control plane has accounts, events and the audit log like a
+	// cluster's, over the file's one namespace.
+	if cfg.File == nil || cfg.Host != nil {
 		route("/namespaces/{namespace}/events", map[string]http.HandlerFunc{"GET": s.eventLimited(s.namespaceEvents)})
 		route("/namespaces/{namespace}/events/uninspected-summary", map[string]http.HandlerFunc{"GET": s.eventLimited(s.namespaceSummary)})
 		route("/namespaces/{namespace}/events/counts", map[string]http.HandlerFunc{"GET": s.eventLimited(s.namespaceCounts)})
 		route("/events/counts", map[string]http.HandlerFunc{"GET": s.eventLimited(s.platformCounts)})
-		route("/namespaces/{namespace}/quota", map[string]http.HandlerFunc{"GET": s.eventLimited(s.namespaceQuota)})
-		route("/quota", map[string]http.HandlerFunc{"GET": s.eventLimited(s.platformQuota)})
 		route("/namespaces/{namespace}/gateways/{name}/events", map[string]http.HandlerFunc{"GET": s.eventLimited(s.gatewayEvents)})
 		route("/namespaces/{namespace}/gateways/{name}/events/uninspected-summary", map[string]http.HandlerFunc{"GET": s.eventLimited(s.gatewaySummary)})
-		route("/namespaces/{namespace}/gateways/{name}/behavior/releases", map[string]http.HandlerFunc{"GET": s.listReleases, "POST": s.release})
+		route("/audit", map[string]http.HandlerFunc{"GET": s.eventLimited(s.listAudit)})
+		route("/audit/daily", map[string]http.HandlerFunc{"GET": s.eventLimited(s.auditDaily)})
+		route("/settings/event-output", map[string]http.HandlerFunc{"GET": s.eventLimited(s.eventOutput)})
+		route("/settings/certificates", map[string]http.HandlerFunc{"GET": s.eventLimited(s.certificates)})
+		alertingRoutes := map[string]http.HandlerFunc{"GET": s.getAlerting}
+		if cfg.Alerting != nil {
+			alertingRoutes["PUT"] = s.putAlerting
+		}
+		route("/settings/alerting", alertingRoutes)
+		route("/settings/alerting/test", map[string]http.HandlerFunc{"POST": s.testAlerting})
+		route("/settings/alerting/history", map[string]http.HandlerFunc{"GET": s.alertingHistory})
+		appearance := map[string]http.HandlerFunc{"GET": s.getAppearance}
+		if cfg.Appearance != nil {
+			appearance["PUT"] = s.putAppearance
+		}
+		route("/settings/appearance", appearance)
+		retentionRoutes := map[string]http.HandlerFunc{"GET": s.eventLimited(s.retention)}
+		if cfg.Retention != nil {
+			retentionRoutes["PUT"] = s.putRetention
+		}
+		route("/settings/retention", retentionRoutes)
+		if cfg.File != nil {
+			route("/quota", map[string]http.HandlerFunc{"GET": s.eventLimited(s.fileQuota)})
+		}
+		if cfg.Accounts != nil {
+			route("/accounts", map[string]http.HandlerFunc{"GET": s.listAccounts, "POST": s.createAccount})
+			route("/accounts/{name}", map[string]http.HandlerFunc{"PUT": s.updateAccount, "DELETE": s.deleteAccount})
+			route("/accounts/{name}/password", map[string]http.HandlerFunc{"PUT": s.resetPassword})
+			route("/accounts/{name}/totp", map[string]http.HandlerFunc{"DELETE": s.resetTOTP})
+			route("/accounts/{name}/unlock", map[string]http.HandlerFunc{"POST": s.unlockAccount})
+			route("/accounts/{name}/sessions/end", map[string]http.HandlerFunc{"POST": s.endAccountSessions})
+			route("/settings/login-security", map[string]http.HandlerFunc{"GET": s.getLoginSecurity, "PUT": s.putLoginSecurity})
+			route("/settings/login-security/restore", map[string]http.HandlerFunc{"POST": s.restoreLoginSecurity})
+			s.tokenRoutes(route)
+		}
+	}
+	// Traffic statistics are read in a cluster and on a host alike; a host
+	// also keeps their switch and its region database itself.
+	if cfg.File == nil || cfg.Host != nil {
 		route("/traffic/summary", map[string]http.HandlerFunc{"GET": s.trafficEndpoint(nil, true, false, s.trafficSummary)})
 		route("/traffic/series", map[string]http.HandlerFunc{"GET": s.trafficEndpoint([]string{"step", "metrics"}, true, false, s.trafficSeries)})
 		route("/traffic/top", map[string]http.HandlerFunc{"GET": s.trafficEndpoint([]string{"dimension", "limit"}, true, false, s.trafficTop)})
@@ -263,35 +357,27 @@ func Handler(cfg Config) (http.Handler, error) {
 		route("/traffic/rate", map[string]http.HandlerFunc{"GET": s.trafficEndpoint([]string{"last"}, false, false, s.trafficRate)})
 		route("/traffic/modules", map[string]http.HandlerFunc{"GET": s.trafficEndpoint(nil, true, false, s.trafficModules)})
 		route("/traffic/attackers", map[string]http.HandlerFunc{"GET": s.trafficEndpoint([]string{"limit"}, true, true, s.trafficAttackers)})
-		route("/audit", map[string]http.HandlerFunc{"GET": s.eventLimited(s.listAudit)})
-		route("/audit/daily", map[string]http.HandlerFunc{"GET": s.eventLimited(s.auditDaily)})
-		appearance := map[string]http.HandlerFunc{"GET": s.getAppearance}
-		if cfg.Appearance != nil {
-			appearance["PUT"] = s.putAppearance
+		if cfg.TrafficSwitch != nil {
+			route("/settings/traffic", map[string]http.HandlerFunc{"GET": s.getTrafficSwitch, "PUT": s.putTrafficSwitch})
 		}
-		route("/settings/appearance", appearance)
+		if cfg.GeoIP != nil {
+			route("/settings/geoip", map[string]http.HandlerFunc{"GET": s.getGeoIP})
+			route("/settings/geoip/download", map[string]http.HandlerFunc{"POST": s.downloadGeoIP})
+			route("/settings/geoip/upload", map[string]http.HandlerFunc{"POST": s.uploadGeoIP})
+		}
+	}
+	if cfg.File == nil {
+		route("/namespaces", map[string]http.HandlerFunc{"GET": s.listNamespaces})
+		route("/namespaces/{namespace}/quota", map[string]http.HandlerFunc{"GET": s.eventLimited(s.namespaceQuota)})
+		route("/quota", map[string]http.HandlerFunc{"GET": s.eventLimited(s.platformQuota)})
+		route("/namespaces/{namespace}/gateways/{name}/behavior/releases", map[string]http.HandlerFunc{"GET": s.listReleases, "POST": s.release})
 		defaultsRoutes := map[string]http.HandlerFunc{"GET": s.getDefaults}
 		if cfg.Defaults != nil {
 			defaultsRoutes["PUT"] = s.putDefaults
 		}
 		route("/settings/defaults", defaultsRoutes)
 		route("/settings/defaults/preview", map[string]http.HandlerFunc{"POST": s.eventLimited(s.previewDefaults)})
-		route("/settings/retention", map[string]http.HandlerFunc{"GET": s.eventLimited(s.retention)})
-		route("/settings/certificates", map[string]http.HandlerFunc{"GET": s.eventLimited(s.certificates)})
 		route("/settings/error-pages", map[string]http.HandlerFunc{"GET": s.errorPages})
-		route("/settings/event-output", map[string]http.HandlerFunc{"GET": s.eventLimited(s.eventOutput)})
-		alertingRoutes := map[string]http.HandlerFunc{"GET": s.getAlerting}
-		if cfg.Alerting != nil {
-			alertingRoutes["PUT"] = s.putAlerting
-		}
-		route("/settings/alerting", alertingRoutes)
-		route("/settings/alerting/test", map[string]http.HandlerFunc{"POST": s.testAlerting})
-		route("/settings/alerting/history", map[string]http.HandlerFunc{"GET": s.alertingHistory})
-		if cfg.Accounts != nil {
-			route("/accounts", map[string]http.HandlerFunc{"GET": s.listAccounts, "POST": s.createAccount})
-			route("/accounts/{name}", map[string]http.HandlerFunc{"PUT": s.updateAccount, "DELETE": s.deleteAccount})
-			route("/accounts/{name}/password", map[string]http.HandlerFunc{"PUT": s.resetPassword})
-		}
 	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { problem(w, r, http.StatusNotFound, "") })
 	guarded := func(api http.Handler) http.Handler {
@@ -301,10 +387,14 @@ func Handler(cfg Config) (http.Handler, error) {
 		return api
 	}
 	if cfg.File != nil {
-		return s.common(fileHost(guarded(s.sessionRoutes(s.authenticateAny(fileReadOnly(mux)))))), nil
+		return s.common(fileHost(guarded(s.sessionRoutes(s.authenticateAny(fileReadOnly(mux, cfg.Host != nil)))), cfg.AllowedHosts)), nil
 	}
 	return s.common(guarded(s.sessionRoutes(s.authenticateAny(mux)))), nil
 }
+
+// routeSeen, when set, is told every route registered: the tests walk
+// them all, so that one added later is checked without being listed.
+var routeSeen func(pattern string, methods []string)
 
 type server struct {
 	cfg        Config
@@ -314,6 +404,9 @@ type server struct {
 	writers    *keyedLimiter
 	allWrites  *rate.Limiter
 	refusedLog *keyedLimiter
+	// exports limits the access log's exports per caller: each is kept in
+	// the audit copy whatever its class's rate.
+	exports *keyedLimiter
 	// logins limits sign-ins and password changes per source, allLogins
 	// all of them together: each costs a password hash.
 	logins       *keyedLimiter
@@ -352,7 +445,10 @@ func (s *server) common(next http.Handler) http.Handler {
 		var b [16]byte
 		_, _ = rand.Read(b[:])
 		ctx := context.WithValue(r.Context(), requestIDKey, hex.EncodeToString(b[:]))
-		r = r.WithContext(context.WithValue(ctx, sourceKey, s.clientAddr(r)))
+		client := s.clientAddr(r)
+		// The store keeps where a session was opened from with it.
+		ctx = accounts.WithClient(context.WithValue(ctx, sourceKey, client), client, r.UserAgent())
+		r = r.WithContext(ctx)
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -378,8 +474,23 @@ func (s *server) authenticateFile(next http.Handler) http.Handler {
 		token, ok := bearer(r)
 		var u User
 		var err error = ErrUnauthenticated
+		// An API token is looked up in the database: a source that already
+		// failed too often does not get to make it look up more. The
+		// static token is compared whatever (see above).
+		if ok && accounts.LooksLikeToken(token) && s.sources.exhausted(sourceOf(r)) {
+			w.Header().Set("Retry-After", "1")
+			problem(w, r, http.StatusTooManyRequests, "")
+			return
+		}
 		if ok {
 			u, err = s.cfg.Authn.Authenticate(r.Context(), token)
+		}
+		if errors.Is(err, errTokensUnreachable) {
+			// Not the caller's failure: not counted against its source, and
+			// not a 401, which would read as a revoked token (review L-3).
+			w.Header().Set("Retry-After", "5")
+			problem(w, r, http.StatusServiceUnavailable, "API tokens cannot be checked now: the account database is not reached")
+			return
 		}
 		if err != nil {
 			if !s.sources.allow(sourceOf(r)) {
@@ -594,7 +705,7 @@ func (s *server) info(w http.ResponseWriter, r *http.Request) {
 	}
 	// File mode has no behavior layer, so route actions, rate rules and
 	// releases are never sent there.
-	writeJSON(w, http.StatusOK, map[string]any{"mode": mode, "writable": s.cfg.Forwarder != nil, "eventStore": s.cfg.Events != nil && s.cfg.Snapshots != nil,
+	writeJSON(w, http.StatusOK, map[string]any{"mode": mode, "writable": s.cfg.Forwarder != nil, "hostConfig": s.cfg.File != nil && s.cfg.Host != nil, "eventStore": s.cfg.Events != nil && s.cfg.Snapshots != nil,
 		"accounts": s.cfg.Accounts != nil, "routeActions": s.cfg.File == nil && policy.RouteBehaviorActions(),
 		"behaviorRate":     s.cfg.File == nil && policy.BehaviorRateEnabled(),
 		"behaviorRelease":  s.cfg.File == nil && s.cfg.Releases != nil && policy.BehaviorReleaseEnabled(),
@@ -602,12 +713,28 @@ func (s *server) info(w http.ResponseWriter, r *http.Request) {
 		"signIn":           s.cfg.File == nil && s.cfg.AuthPolicies && s.cfg.SignIn,
 		"routeKinds":       s.routeKindsServed(),
 		"readOnlyPolicies": s.readOnlyPolicyResources(),
-		"auditLog":         s.cfg.File == nil && s.cfg.AuditLog != nil,
-		"appearance":       s.cfg.File == nil && s.cfg.Appearance != nil,
+		"auditLog":         (s.cfg.File == nil || s.cfg.Host != nil) && s.cfg.AuditLog != nil,
+		"appearance":       (s.cfg.File == nil || s.cfg.Host != nil) && s.cfg.Appearance != nil,
+		"retentionWrite":   s.cfg.Retention != nil,
+		"accessLog":        s.cfg.File != nil && s.cfg.Host != nil && s.cfg.AccessLog != nil,
+		"apiTokens":        s.hasTokens(),
 		// IP groups are served, and writable when writes are.
 		"ipGroups": s.cfg.File == nil && s.cfg.Kinds["IPGroup"],
 		"defaults": s.cfg.File == nil && s.cfg.Defaults != nil,
-		"traffic":  map[string]bool{"enabled": s.cfg.File == nil && s.cfg.TrafficEnabled, "regions": s.cfg.File == nil && s.trafficRegionsLoaded(r.Context())}})
+		// The sign-in rules can be read and changed; two-step verification
+		// can be set up.
+		"loginSecurity": s.cfg.Accounts != nil && s.cfg.LoginSecurity != nil,
+		"twoStep":       s.cfg.Accounts != nil && s.twoStepState().Available,
+		"traffic":       map[string]bool{"enabled": s.trafficOn(), "regions": (s.cfg.File == nil || s.cfg.Host != nil) && s.trafficRegionsLoaded(r.Context()), "switchable": s.cfg.TrafficSwitch != nil}})
+}
+
+// trafficOn is the installation's switch: Helm's in a cluster, on a host
+// whether the gateways were last built with the statistics.
+func (s *server) trafficOn() bool {
+	if s.cfg.File == nil {
+		return s.cfg.TrafficEnabled
+	}
+	return s.cfg.Host != nil && s.cfg.TrafficOn != nil && s.cfg.TrafficOn()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -699,7 +826,7 @@ func serve(ctx context.Context, lis net.Listener, certFile, keyFile string, h ht
 		getCert = watcher.GetCertificate
 	}
 	srv := &http.Server{
-		Handler:           http.MaxBytesHandler(h, 1<<20),
+		Handler:           bodyLimit(h),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -756,4 +883,19 @@ func (s *server) auditUnauthenticated(r *http.Request) {
 		return
 	}
 	s.cfg.Audit.Record(f)
+}
+
+// bodyLimit bounds every request body to 1 MiB, as http.MaxBytesHandler
+// would, except a region database's upload, which its handler bounds to
+// what a database may be.
+func bodyLimit(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit := int64(1 << 20)
+		if r.Method == http.MethodPost && r.URL.Path == GeoIPUploadPath {
+			limit = geoip.MaxSent
+		}
+		r2 := *r
+		r2.Body = http.MaxBytesReader(w, r.Body, limit)
+		h.ServeHTTP(w, &r2)
+	})
 }

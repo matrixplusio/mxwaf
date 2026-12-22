@@ -161,6 +161,11 @@ func ResolveFrom[S Spec[S]](base S, policies []Policy[S], attachments []Attachme
 		return refLess(a.Ref(), b.Ref()) < 0
 	})
 
+	// By target, so each attachment looks at the policies that may cover
+	// it, not at all of them: a policy per route made this quadratic.
+	vx := indexMetas(len(valid), func(i int) Meta { return valid[i].Meta })
+	rx := indexMetas(len(rejected), func(i int) Meta { return rejected[i] })
+
 	matched := make([]bool, len(valid))
 	lostTo := make(map[int]int)
 
@@ -205,7 +210,7 @@ func ResolveFrom[S Spec[S]](base S, policies []Policy[S], attachments []Attachme
 		// most specific first.
 		var chain []int
 		var lastScope Scope
-		for i := range valid {
+		for _, i := range vx.candidates(att) {
 			if !valid[i].Meta.matches(att) {
 				continue
 			}
@@ -220,8 +225,8 @@ func ResolveFrom[S Spec[S]](base S, policies []Policy[S], attachments []Attachme
 			lastScope = valid[i].Meta.Target.Scope
 			chain = append(chain, i)
 		}
-		for _, m := range rejected {
-			if m.matches(att) {
+		for _, j := range rx.candidates(att) {
+			if m := rejected[j]; m.matches(att) {
 				eff.NotApplied = append(eff.NotApplied, m.Ref())
 			}
 		}
@@ -344,4 +349,36 @@ func mergeChain[S Spec[S]](valid []Policy[S], chain []int, base, defaults S, suf
 		m.spec = b.bare()
 	}
 	return m
+}
+
+// metaIndex lists, by what they target, the positions of policies.
+type metaIndex struct {
+	gateway, route map[ObjectRef][]int
+	namespace      map[string][]int
+}
+
+func indexMetas(n int, meta func(int) Meta) metaIndex {
+	x := metaIndex{gateway: map[ObjectRef][]int{}, route: map[ObjectRef][]int{}, namespace: map[string][]int{}}
+	for i := 0; i < n; i++ {
+		m := meta(i)
+		switch m.Target.Scope {
+		case ScopeGateway:
+			k := ObjectRef{Namespace: m.Namespace, Name: m.Target.Name}
+			x.gateway[k] = append(x.gateway[k], i)
+		case ScopeNamespace:
+			x.namespace[m.Namespace] = append(x.namespace[m.Namespace], i)
+		case ScopeRoute:
+			k := ObjectRef{Namespace: m.Namespace, Name: m.Target.Name}
+			x.route[k] = append(x.route[k], i)
+		}
+	}
+	return x
+}
+
+// candidates are the positions of the policies that may cover a, in
+// ascending order, as a loop over all of them would meet them.
+func (x metaIndex) candidates(a Attachment) []int {
+	out := append(append(slices.Clone(x.route[a.Route]), x.namespace[a.Route.Namespace]...), x.gateway[a.Gateway]...)
+	slices.Sort(out)
+	return out
 }

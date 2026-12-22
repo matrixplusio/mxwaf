@@ -227,3 +227,35 @@ func TestTrafficMissingPartsAndFolding(t *testing.T) {
 		t.Errorf("folded minute not marked: %v %+v", err, pres)
 	}
 }
+
+// The events' retention the traffic API bounds queries by follows a changed
+// setting at the next round, and stays when the setting cannot be read.
+func TestTrafficEventRetentionFollows(t *testing.T) {
+	s, rd, _ := trafficStores(t)
+	ctx := context.Background()
+	read := func() time.Duration {
+		t.Helper()
+		st, err := rd.TrafficState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.EventRetention
+	}
+	if got := read(); got != 7*24*time.Hour {
+		t.Fatalf("at the start: %v", got)
+	}
+	s.opts.RetentionNow = func() (time.Duration, bool) { return 720 * time.Hour, true }
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got != 720*time.Hour {
+		t.Errorf("after the setting changed: %v", got)
+	}
+	s.opts.RetentionNow = func() (time.Duration, bool) { return -1, false }
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got != 720*time.Hour {
+		t.Errorf("an unreadable setting changed it: %v", got)
+	}
+}

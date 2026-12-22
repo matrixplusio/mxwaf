@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	appsv1 "k8s.io/api/apps/v1"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/matrixplusio/mxwaf/controlplane/sitelocation"
+
+	appsv1 "k8s.io/api/apps/v1"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -101,6 +104,8 @@ type gatewayView struct {
 	// installation's look not fitting its configuration. From its condition
 	// controller.ConditionPageLook, by type and reason alone.
 	PageLookLeftOut bool `json:"pageLookLeftOut,omitempty"`
+	// Location is where the Gateway's sites are, for the dashboard.
+	Location *sitelocation.Location `json:"location,omitempty"`
 }
 
 type proxyCount struct {
@@ -196,6 +201,7 @@ func (s *server) gatewayView(gw *gatewayv1.Gateway) gatewayView {
 				v.TrustedProxies = append(v.TrustedProxies, p.String())
 			}
 			v.TrustedProxiesFrom = snap.TrustedProxiesFrom
+			v.Location = snap.Location
 		}
 	}
 	return v

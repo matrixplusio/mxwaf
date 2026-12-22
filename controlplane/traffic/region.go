@@ -51,6 +51,12 @@ func ValidRegionCode(code string) bool { return regionCode.MatchString(code) }
 func placeNetworks(r Resolver, nets []Network, other int64, into *Region) (found, notFound int) {
 	into.Unresolved = satAdd(into.Unresolved, other)
 	for _, n := range nets {
+		if internal(n.Prefix) {
+			// No database places a private address; counted apart so
+			// a page behind a VPN or NAT can say why it shows no map.
+			into.Internal = satAdd(into.Internal, n.Count)
+			continue
+		}
 		code := ""
 		if r != nil {
 			if c, s, ok := r.Lookup(n.Prefix); ok {
@@ -73,6 +79,16 @@ func placeNetworks(r Resolver, nets []Network, other int64, into *Region) (found
 	return found, notFound
 }
 
+// cgnat is the shared address space (RFC 6598), private in all but name.
+var cgnat = netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64}), 10)
+
+// internal says whether a source network is one no database can place:
+// private (RFC 1918, RFC 4193), loopback, link-local or shared.
+func internal(p netip.Prefix) bool {
+	a := p.Addr().Unmap()
+	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || cgnat.Contains(a)
+}
+
 // RegionItem is one code of a regions answer.
 type RegionItem struct {
 	Code  string `json:"code"`
@@ -82,8 +98,9 @@ type RegionItem struct {
 // ScopeRegions turns stored counts into a scope's answer: countries for the
 // world (subdivisions added into their country), or one country's
 // subdivisions. For a country, what was placed in it at country level only
-// is unknown; what was placed nowhere is the world's unknown.
-func ScopeRegions(r *Region, country string) (items []RegionItem, unknown, unresolved int64) {
+// is unknown; what was placed nowhere is the world's unknown. Internal
+// sources belong to no country: counted for the world alone.
+func ScopeRegions(r *Region, country string) (items []RegionItem, unknown, unresolved, internal int64) {
 	byCode := map[string]int64{}
 	unknown = 0
 	for code, n := range r.Codes {
@@ -99,7 +116,7 @@ func ScopeRegions(r *Region, country string) (items []RegionItem, unknown, unres
 		}
 	}
 	if country == "" {
-		unknown = r.Unknown
+		unknown, internal = r.Unknown, r.Internal
 	}
 	t := Top{}
 	for k, n := range byCode {
@@ -111,5 +128,5 @@ func ScopeRegions(r *Region, country string) (items []RegionItem, unknown, unres
 	if items == nil {
 		items = []RegionItem{}
 	}
-	return items, unknown, r.Unresolved
+	return items, unknown, r.Unresolved, internal
 }

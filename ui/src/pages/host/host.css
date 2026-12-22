@@ -1,0 +1,54 @@
+/* The host edition's configuration pages. */
+.host-gap { margin-top: var(--sp-4); }
+.host-form { display: grid; gap: var(--sp-3); }
+.host-f { display: grid; gap: 6px; font-size: var(--fs-13); font-weight: 500; }
+.host-f > .faint { font-weight: 400; font-size: var(--fs-12); }
+.host-note { font-size: var(--fs-12); margin: 0; }
+.host-list { margin: 0; padding-left: 1.2em; display: grid; gap: 2px; }
+/* A delete or a match change can list many entries; keep the confirm button on screen. */
+.host-scroll { max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
+.host-bad { color: var(--bad); font-size: var(--fs-13); }
+.host-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+.host-actions .faint { font-size: var(--fs-12); }
+.host-pending { position: sticky; top: var(--sp-2); z-index: 3; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08); }
+.host-held { color: var(--warn); font-size: var(--fs-12); }
+.host-save { position: sticky; bottom: var(--sp-4); margin-top: var(--sp-4); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08); z-index: 2; }
+.host-raw { max-height: 480px; overflow: auto; padding: var(--sp-3); background: var(--surface-3); border-radius: var(--r-m); font-size: var(--fs-12); margin: 0; white-space: pre; }
+.host-sub { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+.host-mode { display: inline-flex; align-items: center; gap: 6px; }
+.host-mode .faint { font-size: var(--fs-12); }
+
+.host-listener { border: 1px solid var(--border); border-radius: var(--r-m); padding: var(--sp-3); }
+.host-listener + .host-listener { margin-top: var(--sp-3); }
+.host-listener > header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-2); }
+.host-listener > header .grow { flex: 1; }
+.host-certs { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.host-chip { font-size: var(--fs-12); padding: 0 8px; border-radius: 10px; background: var(--surface-3); color: var(--text-2); }
+.host-backend { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.host-wrap { word-break: break-all; }
+
+.host-eps { display: grid; gap: var(--sp-2); }
+.host-ep { display: grid; grid-template-columns: 1fr 120px 32px; gap: var(--sp-2); }
+.host-path { display: flex; gap: var(--sp-2); }
+.host-pem textarea { font-size: var(--fs-12); }
+
+.host-adv { border: 1px solid var(--border); border-radius: var(--r-m); padding: var(--sp-2) var(--sp-3); }
+.host-adv > summary { cursor: pointer; font-size: var(--fs-13); font-weight: 500; }
+.host-adv[open] > summary { margin-bottom: var(--sp-3); }
+.host-adv > .host-f + .host-params { margin-top: var(--sp-3); }
+.host-adv > .host-note { display: block; margin-top: var(--sp-3); }
+.host-params { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
+
+/* The sites view. */
+.host-view { display: flex; align-items: center; gap: var(--sp-2); }
+.host-view .host-layout { margin-left: auto; }
+.host-site { grid-template-rows: auto auto 1fr; }
+.host-site:hover { transform: none; }
+.host-site .foot { align-self: end; }
+.host-site .hd { justify-content: space-between; align-items: flex-start; }
+.host-site-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px var(--sp-3); margin: 0; font-size: var(--fs-12); }
+.host-site-meta dt { color: var(--text-3); }
+.host-site-meta dd { margin: 0; min-width: 0; }
+.host-hosts { display: grid; gap: 2px; }
+.host-chip svg { width: 12px; height: 12px; vertical-align: -1px; margin-right: 2px; }
+.host-entry { display: flex; align-items: center; gap: var(--sp-2); font-weight: 400; }

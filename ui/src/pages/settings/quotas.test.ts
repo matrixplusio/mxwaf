@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { NamespaceQuota, QuotaUse } from "../../api/types.ts";
-import { columnsOf, comparePressure, limitText, nearOrOver, orderKinds, overText, percentText, quotaFailure, quotaLabel, usage, usedText, worstFirst } from "./quotas.ts";
+import { columnsOf, comparePressure, hostLabel, hostLimitText, hostUsage, limitText, nearOrOver, orderKinds, overText, percentText, quotaFailure, quotaLabel, usage, usedText, worstFirst } from "./quotas.ts";
 
 const t = (_zh: string, en: string) => en;
 const q = (kind: string, used: number, limit: number, over = 0): QuotaUse => ({ kind, used, limit, over });
@@ -84,4 +84,26 @@ test("failures: 404 and 503 are not available, 403 not allowed, 429 busy", () =>
   assert.equal(quotaFailure(429), "busy");
   assert.equal(quotaFailure(500), "other");
   assert.equal(quotaFailure(0), "other");
+});
+
+test("a host's grid takes the totals first, then the namespace's other kinds", () => {
+  const m = hostUsage({
+    namespaces: [{ namespace: "default", quotas: [{ kind: "routes", used: 5, limit: 512, over: 0 }, { kind: "wafpolicies", used: 1, limit: 0, over: 0 }] }],
+    total: [{ kind: "routes", used: 7, limit: 512, over: 0 }, { kind: "access_entries_total", used: 3, limit: 65536, over: 0 }],
+  });
+  assert.deepEqual([...m.keys()], ["routes", "wafpolicies", "access_entries_total"]);
+  assert.equal(m.get("routes")!.used, 5);
+  assert.equal(hostUsage({ namespaces: [] }).size, 0);
+});
+
+test("a host's labels, limits and closed routes", () => {
+  const zh = (z: string) => z;
+  assert.equal(hostLabel("routes", zh), "路由（含 TCP）");
+  assert.equal(hostLabel("endpoints", zh), "后端地址");
+  assert.equal(hostLabel("gateways_total", zh), "网关");
+  assert.equal(hostLimitText(q("routes", 7, 10000), zh), "单个网关最多 10,000");
+  assert.equal(hostLimitText(q("gateways_total", 1, 64), zh), "全部最多 64");
+  assert.equal(hostLimitText(q("routes", 7, 0), zh), "不限");
+  assert.equal(overText(q("access_entries", 5, 4, 2), t)!.badge, "2 routes closed");
+  assert.equal(usedText(q("access_entries", 5, 400000), t), "5 / 400,000 entries");
 });

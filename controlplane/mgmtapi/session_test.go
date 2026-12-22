@@ -34,6 +34,21 @@ type testStore struct {
 	accounts map[string]accounts.Account
 	sessions map[string]string
 	created  []string
+	// stale are the sessions not proven again lately; the rest are, by
+	// the password, or by signing in for those in signedIn.
+	stale, signedIn map[string]bool
+}
+
+func (s *testStore) Proven(_ context.Context, id string) (accounts.Proof, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, live := s.sessions[id]; !live || s.stale[id] {
+		return accounts.ProofNone, nil
+	}
+	if s.signedIn[id] {
+		return accounts.ProofSignIn, nil
+	}
+	return accounts.ProofPassword, nil
 }
 
 func testAccounts() *testStore {
@@ -87,6 +102,9 @@ func (s *testStore) ChangePassword(_ context.Context, id, current, next, _ strin
 	if current != testPassword {
 		return "", &accounts.Refused{Reason: "password"}
 	}
+	if next == current {
+		return "", accounts.ErrSamePassword
+	}
 	if err := accounts.CheckPassword(name, next); err != nil {
 		return "", err
 	}
@@ -137,11 +155,20 @@ func sessionServer(t *testing.T, fw *fakeForwarder, audit *[]string) (http.Handl
 
 type asked struct {
 	session, csrf, origin, token, contentType, body string
+	// peer and ua, when set, are the request's remote address and
+	// User-Agent.
+	peer, ua string
 }
 
 func ask(h http.Handler, method, target string, a asked) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, "https://cp.test"+target, strings.NewReader(a.body))
 	r.RemoteAddr = "192.0.2.50:1"
+	if a.peer != "" {
+		r.RemoteAddr = a.peer
+	}
+	if a.ua != "" {
+		r.Header.Set("User-Agent", a.ua)
+	}
 	if a.session != "" {
 		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: a.session})
 	}
@@ -307,14 +334,23 @@ func TestPasswordChangeFirst(t *testing.T) {
 	if w := ask(h, "GET", sessionPath, asked{session: mustChangeSession}); w.Code != 200 || !strings.Contains(w.Body.String(), `"mustChangePassword":true`) {
 		t.Errorf("session: %d %s", w.Code, w.Body)
 	}
-	if w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, contentType: "application/json", body: `{"current":"` + testPassword + `","new":"a much longer one"}`}); w.Code != 403 {
+	if w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, contentType: "application/json", body: `{"current":"` + testPassword + `","new":"a much longer one"}`}); w.Code != 403 || !strings.Contains(w.Body.String(), problemStalePage) {
 		t.Errorf("without the CSRF token: %d", w.Code)
 	}
-	if w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, csrf: csrf, contentType: "application/json", body: `{"current":"nope","new":"a much longer one"}`}); w.Code != 403 {
+	if w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, csrf: csrf, contentType: "application/json", body: `{"current":"nope","new":"a much longer one"}`}); w.Code != 403 || !strings.Contains(w.Body.String(), problemWrongPassword) {
 		t.Errorf("wrong current: %d", w.Code)
 	}
-	if w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, csrf: csrf, contentType: "application/json", body: `{"current":"` + testPassword + `","new":"short"}`}); w.Code != 400 {
-		t.Errorf("weak: %d", w.Code)
+	if w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, csrf: csrf, contentType: "application/json", body: `{"current":"` + testPassword + `","new":"short"}`}); w.Code != 400 || !strings.Contains(w.Body.String(), problemWeakPassword) ||
+		!strings.Contains(w.Body.String(), `"reason":"length"`) || !strings.Contains(w.Body.String(), `"minLength":12`) {
+		t.Errorf("weak: %d %s", w.Code, w.Body)
+	}
+	// Which rule was broken is said (walk 2026-12-21), and no more is added.
+	if w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, csrf: csrf, contentType: "application/json", body: `{"current":"` + testPassword + `","new":"my mxwaf console key"}`}); w.Code != 400 ||
+		!strings.Contains(w.Body.String(), `"reason":"product-name"`) || strings.Contains(w.Body.String(), "differ from the current") {
+		t.Errorf("named rule: %d %s", w.Code, w.Body)
+	}
+	if w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, csrf: csrf, contentType: "application/json", body: `{"current":"` + testPassword + `","new":"` + testPassword + `"}`}); w.Code != 400 || !strings.Contains(w.Body.String(), problemSamePassword) {
+		t.Errorf("the same one: %d %s", w.Code, w.Body)
 	}
 	w := ask(h, "PUT", passwordPath, asked{session: mustChangeSession, csrf: csrf, contentType: "application/json", body: `{"current":"` + testPassword + `","new":"a much longer one"}`})
 	if w.Code != 200 {
@@ -542,5 +578,18 @@ func TestClientAddr(t *testing.T) {
 	}
 	if codes[429] == 0 || codes[401] != 10 {
 		t.Errorf("one /64 behind the proxy: %v", codes)
+	}
+}
+
+// Creating an account and resetting a password name the broken rule too.
+func TestAccountProblemNamesTheRule(t *testing.T) {
+	s := &server{}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/api/v1/accounts", nil)
+	if !s.accountProblem(w, r, accounts.CheckPasswordMin("bob", "bob-cobalt-lantern", 14)) {
+		t.Fatal("not answered")
+	}
+	if b := w.Body.String(); w.Code != 400 || !strings.Contains(b, problemWeakPassword) || !strings.Contains(b, `"reason":"account-name"`) || !strings.Contains(b, `"minLength":14`) {
+		t.Errorf("%d %s", w.Code, b)
 	}
 }

@@ -17,6 +17,7 @@ ARG VERSION=dev
 # Static, no cgo: the runtime image has no C library.
 RUN LDFLAGS="-buildid= -X github.com/matrixplusio/mxwaf/controlplane/version.Version=${VERSION}" \
  && CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o /out/mxwaf-controlplane ./cmd/mxwaf-controlplane \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o /out/mxwaf-controlplane-file ./cmd/mxwaf-controlplane-file \
  && CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o /out/mxwaf-render ./cmd/mxwaf-render \
  && CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o /out/mxwaf-challenge ./cmd/mxwaf-challenge \
  && CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o /out/mxwaf-events ./cmd/mxwaf-events \
@@ -46,6 +47,9 @@ RUN npm ci --ignore-scripts && npm run build && cp -r dist /ui
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=build /out/mxwaf-controlplane /usr/local/bin/mxwaf-controlplane
+# File mode, for running from a configuration file without Kubernetes:
+# docker run --entrypoint /usr/local/bin/mxwaf-controlplane-file ...
+COPY --from=build /out/mxwaf-controlplane-file /usr/local/bin/mxwaf-controlplane-file
 # The gateway's init container writes its bootstrap with this, from the same
 # code the control plane is tested with.
 COPY --from=build /out/mxwaf-render /usr/local/bin/mxwaf-render

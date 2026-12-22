@@ -16,9 +16,9 @@ Whoever writes policies (the control plane, a UI, an operator) needs to know whi
 mxwaf-rules inventory <规则路径 / rule path>...
 ```
 
-路径的写法与顺序同模块配置里的 `rules` 行。网关镜像在构建时生成两份：`/etc/mxwaf/crs/inventory.json` 对应默认的加载方式（`crs-setup.conf`、`rules/`、之后的 `mxwaf-defaults.conf`），`inventory-crs-only.json` 对应只加载规则集本身。用哪一份，看哪一份的 `sources` 与配置的 `rules` 行完全一致。
+路径的写法与顺序同模块配置里的 `rules` 行。网关镜像在构建时生成两份：`/etc/mxwaf/crs/inventory.json` 对应默认的加载方式（`crs-setup.conf`、`mxwaf-setup.conf`、`rules/`、之后的 `mxwaf-defaults.conf`），`inventory-crs-only.json` 对应只加载规则集本身。用哪一份，看哪一份的 `sources` 与配置的 `rules` 行完全一致。
 
-The paths are given as, and in the order of, the module configuration's `rules` lines. The gateway image generates two at build time: `/etc/mxwaf/crs/inventory.json` for the default layout (`crs-setup.conf`, `rules/`, then `mxwaf-defaults.conf`) and `inventory-crs-only.json` for the rule set alone. The one to use is the one whose `sources` are exactly the configuration's `rules` lines.
+The paths are given as, and in the order of, the module configuration's `rules` lines. The gateway image generates two at build time: `/etc/mxwaf/crs/inventory.json` for the default layout (`crs-setup.conf`, `mxwaf-setup.conf`, `rules/`, then `mxwaf-defaults.conf`) and `inventory-crs-only.json` for the rule set alone. The one to use is the one whose `sources` are exactly the configuration's `rules` lines.
 
 ---
 
@@ -45,7 +45,7 @@ The paths are given as, and in the order of, the module configuration's `rules` 
 | `control` | 规则只读 `TX` 变量或什么都不读：设变量、累加分数、控制流程；排除它会改变别的规则的行为。**这是按规则的形式判断的**，`false` 不等于排除它没有副作用，见 `steers` |
 | `steers` | 规则带有改变请求处理方式的 `ctl`：请求体怎么解析、引擎模式、别的规则看哪些规则或值。规则可以看请求、同时这样做（CRS 901350 让类型不明的请求体按表单解析），排除它可能改变检查的范围。判断偏宽：排除某些这类规则反而会收紧 |
 | `removed` | 规则文件里自己移除了它；这时 `blocks`、`control`、`steers` 为 `false`，`releases`、`agrees` 为空 |
-| `releases` | 排除或移除这条规则后，语义层在 `block` / `combine` 下不再拦的发现种类（见 `semantic.md` 第 4 节） |
+| `releases` | 排除或移除这条规则后，语义层在 `block` / `combine` 下不再拦的发现种类：这条规则编号所属类别的种类（[crs-coverage.md](crs-coverage.md)），不按标签推；不属于任何类别、或类别还没有发现来源的规则为空（见 `semantic.md` 第 4 节） |
 | `agrees` | 这条规则命中时，`combine` 认为与之一致的发现种类；只有记录日志、在请求阶段（不是阶段 5）的规则才有 |
 
 写策略的一方判断「排除这条规则是否放宽」时，应把 `blocks`、`control`、`steers` 任一为 `true` 或 `releases` 非空都算作放宽。
@@ -62,7 +62,7 @@ The paths are given as, and in the order of, the module configuration's `rules` 
 | `control` | The rule reads only `TX` variables or nothing: it sets variables, adds up scores or steers evaluation. Excluding it changes what other rules do. **Judged from the rule's form**: `false` does not mean excluding it has no effect; see `steers` |
 | `steers` | The rule carries a `ctl` that changes how the request is processed: how its body is parsed, the engine mode, which rules or values other rules see. A rule can look at the request and do this (CRS 901350 has a body of no known type read as a form), so excluding it can change what is inspected. Judged broadly: excluding some such rules tightens instead |
 | `removed` | The rule files remove it themselves; then `blocks`, `control` and `steers` are `false` and `releases` and `agrees` are empty |
-| `releases` | The kinds of semantic finding that no longer block under `block` / `combine` once this rule is excluded or removed (see `semantic.md` section 4) |
+| `releases` | The kinds of semantic finding that no longer block under `block` / `combine` once this rule is excluded or removed: those of the category the rule's id belongs to ([crs-coverage.md](crs-coverage.md)), not inferred from its tags; empty for a rule in no category, or in one nothing reports findings for yet (see `semantic.md` section 4) |
 | `agrees` | The kinds of finding that `combine` takes this rule's match to agree with; only rules that log, in a request phase (not phase 5), have any |
 
 Whoever writes policies should count excluding a rule as a relaxation when any of `blocks`, `control` and `steers` is `true` or `releases` is not empty.

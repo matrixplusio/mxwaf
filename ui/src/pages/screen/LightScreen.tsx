@@ -4,14 +4,15 @@ import { I } from "../../components/icons.tsx";
 import { LogoSymbol } from "../../components/Logo.tsx";
 import { KpiIcon, NotEnabled, NotWired, Skeleton, useDraft } from "../../components/ui.tsx";
 import { useApp } from "../../lib/app.tsx";
-import { regionLabel } from "../../lib/traffic.ts";
+import { isPrivateAddress, regionLabel } from "../../lib/traffic.ts";
 import { useLang } from "../../lib/i18n.tsx";
 import { href } from "../../lib/route.ts";
 import { useTick } from "../stats/common.tsx";
 import { rank } from "../stats/data.ts";
 import { go, LiveBars, RankList } from "../stats/widgets.tsx";
-import { DotMap, type MapSource } from "./DotMap.tsx";
-import { Freshness, PartialEmpty, PartialMark, Placeholder, ScopeNote, useWallBlocked, useWallTraffic, type ScreenState } from "./parts.tsx";
+import { DotMap } from "./DotMap.tsx";
+import { Attribution } from "../settings/trafficTab.tsx";
+import { Freshness, PartialEmpty, PartialMark, Placeholder, ScopeNote, useTrafficOff, useWallBlocked, useWallPlaces, useWallTraffic, type ScreenState } from "./parts.tsx";
 import { SAMPLE_TARGET, samplePlace, sampleSources } from "./sample.ts";
 import "./screen.css";
 
@@ -32,7 +33,7 @@ export function LightScreen({ title, tools, state }: { title: string; tools: Rea
   const traffic = useWallTraffic(data?.namespaces, now - DAY * 3_600_000, 90);
   const day = traffic.summary;
   const qps = traffic.rate?.values.slice(-90) ?? [];
-  const off = t("流量统计没有开启（controlplane.traffic.enabled）", "Traffic statistics are off (controlplane.traffic.enabled)");
+  const { off, na } = useTrafficOff();
 
   const ev = useMemo(() => data?.events ?? [], [data]);
   const capped = data?.capped ?? false;
@@ -51,15 +52,20 @@ export function LightScreen({ title, tools, state }: { title: string; tools: Rea
   const place = (e: { client: string | null; region?: { country?: string; subdivision?: string } }) => {
     if (draft) return e.client ? samplePlace(e.client)[lang] : "—";
     const code = e.region?.subdivision ?? e.region?.country;
-    return code ? regionLabel(code, lang) : "—";
+    if (code) return regionLabel(code, lang);
+    return isPrivateAddress(e.client) ? t("内网", "Private") : "—";
   };
 
-  // Sample geography for the sample backend's real-looking events only; with no events the
-  // map stays idle rather than inventing sources.
-  const sources = useMemo<MapSource[]>(() => {
+  // Sources by the region database's country, the sites where their Gateway says; the sample's
+  // for the sample backend.
+  const real = useWallPlaces(ev, Boolean(draft));
+  const places = useMemo(() => {
+    if (!draft) return real;
     const rows = rank(ev, (e) => e.client, 8);
-    return draft && rows.length ? sampleSources(rows).map((s) => ({ lon: s.lon, lat: s.lat, count: s.count, label: `${s.ip} · ${s.place[lang]}` })) : [];
-  }, [draft, ev, lang]);
+    const sources = rows.length ? sampleSources(rows).map((s) => ({ lon: s.lon, lat: s.lat, count: s.count, label: `${s.ip} · ${s.place[lang]}` })) : [];
+    return { sources, site: { ...SAMPLE_TARGET, name: "" }, geo: null };
+  }, [draft, real, ev, lang]);
+  const sources = places.sources;
 
   // Rows that arrive on a refresh slide in; the ones already shown stay still.
   const seen = useRef<Set<string>>(new Set());
@@ -113,14 +119,14 @@ export function LightScreen({ title, tools, state }: { title: string; tools: Rea
             <KpiIcon name="users" tone="brand" />
             <div>
               <span className="l" title={traffic.on ? t("估算值：按「地址 + UA」", "An estimate, from address and user agent") : off}>{t("独立访客 · 24 小时（估算）", "Unique visitors · 24 h (est.)")}</span>
-              <b>{day ? <CountUp value={day.visitors} format={whole} /> : dash}</b>
+              <b>{day ? <CountUp value={day.visitors} format={whole} /> : na}</b>
             </div>
           </div>
           <div className="sl-kpi">
             <KpiIcon name="pulse" tone="ok" />
             <div>
               <span className="l" title={traffic.on ? undefined : off}>{t("请求 · 24 小时", "Requests · 24 h")}</span>
-              <b>{day ? <>{day.partial && "≥"}<CountUp value={day.requests} format={whole} /></> : dash}</b>
+              <b>{day ? <>{day.partial && "≥"}<CountUp value={day.requests} format={whole} /></> : na}</b>
             </div>
           </div>
           <div className="sl-kpi" title={capped ? t("只统计了已加载的事件", "Counted over the loaded events only") : undefined}>
@@ -152,24 +158,27 @@ export function LightScreen({ title, tools, state }: { title: string; tools: Rea
         <main className="sl-map">
           <div className="sl-map-h">
             <h3>{t("攻击来源", "Attack sources")}</h3>
-            <NotWired hint={t("事件里还没有地理位置；来源位置与防护站点位置都是示意", "Events carry no geography yet; source and site positions are illustrative")} />
+            {draft
+              ? <NotWired hint={t("示例数据：来源位置与防护站点位置都是示意", "Sample data: source and site positions are illustrative")} />
+              : !places.site && <NotWired hint={info.hostConfig ? t("没设站点位置：在「站点与路由 → 网关设置」里选", "No site location: pick one under Sites and routes → Gateway settings") : t("没设站点位置：GatewayPolicy 的 spec.location", "No site location: a GatewayPolicy's spec.location")} />}
           </div>
           <DotMap
             sources={sources}
-            target={SAMPLE_TARGET}
-            targetLabel={t("防护站点", "Protected site")}
+            target={places.site}
+            targetLabel={places.site?.name || t("防护站点", "Protected site")}
             label={t("攻击来源地图", "Map of attack sources")}
           />
           {sources.length === 0 && (
             <p className="sl-map-cap">
               <I name="globe" />
-              {draft && partial
+              {partial
                 ? t("数据不完整：已读到的部分里没有攻击来源", "Data incomplete: no attack sources in what could be read")
-                : draft
-                ? t("近 48 小时没有攻击来源；有拦截后来源会连线到防护站点", "No attack sources in 48 hours; sources will be drawn to the protected site")
-                : t("来源地理位置未接入；接入后攻击来源会画在地图上", "Source geography is not wired yet; attack sources will be drawn here")}
+                : !draft && !info.traffic?.regions
+                ? (info.traffic?.switchable ? t("没有可用的地区库：在「设置 → 流量统计」里下载", "No region database: download one under Settings → Traffic statistics") : t("没有地区库，来源画不到地图上", "No region database; sources cannot be placed"))
+                : t("近 48 小时没有可定位的攻击来源", "No attack source to place in 48 hours")}
             </p>
           )}
+          {places.geo?.attribution && <Attribution geo={places.geo} className="sl-credit" />}
         </main>
 
         <aside className="sl-card sl-right">
@@ -203,7 +212,7 @@ export function LightScreen({ title, tools, state }: { title: string; tools: Rea
 
       <footer className="sl-qps">
         <span className="l"><I name="gauge" />{t("实时 QPS", "Live QPS")}</span>
-        <b className="num">{traffic.rate?.current != null ? <CountUp value={traffic.rate.current} format={whole} /> : dash}</b>
+        <b className="num">{traffic.rate?.current != null ? <CountUp value={traffic.rate.current} format={whole} /> : na}</b>
         <div className="bars">
           {qps.length ? <LiveBars values={qps} height={36} label={t("实时 QPS", "Live QPS")} /> : <span className="sl-qps-idle"><i /><em>{traffic.on ? t("正在读取每 5 秒的请求速率", "Reading the rate every 5 s") : off}</em></span>}
         </div>

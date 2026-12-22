@@ -14,6 +14,7 @@ import { loadPolicyHits, startOfToday } from "./hitData.ts";
 import { IpLists } from "./IpLists.tsx";
 import { SAMPLE_RULES } from "./sample.ts";
 import { IpGroups } from "./Groups.tsx";
+import { HostGroups } from "./HostGroups.tsx";
 
 function GroupsTab() {
   const { t } = useLang();
@@ -29,7 +30,32 @@ function GroupsTab() {
   return <IpGroups />;
 }
 
+// On a host the lists are part of the configuration file (gateway.access and route.access),
+// edited with the site they guard; the IP groups they name are edited here.
+function HostAcl() {
+  const { t } = useLang();
+  return (
+    <>
+      <section className="panel">
+        <div className="state">
+          <div className="state-t">
+            <div>{t("主机版的黑白名单在「站点与路由」里改", "On a host, allow and deny lists are under Sites and routes")}</div>
+            <div className="faint">{t("名单写在配置文件里：编辑网关设全站的放行与拒绝名单，编辑路由可再收窄；名单可按名字引用下面的 IP 组。自定义规则主机版暂不支持。", "They are part of the configuration file: edit the gateway for lists that cover every site, and a route to narrow them further; lists may name the IP groups below. Custom rules are not available on a host yet.")}</div>
+          </div>
+          <Button type="primary" size="small" href={href.host("sites")}>{t("去站点与路由", "Go to Sites and routes")}</Button>
+        </div>
+      </section>
+      <HostGroups />
+    </>
+  );
+}
+
 export function Acl({ tab }: { tab: "rules" | "lists" | "groups" }) {
+  const { info } = useApp();
+  return info.hostConfig ? <HostAcl /> : <AclPage tab={tab} />;
+}
+
+function AclPage({ tab }: { tab: "rules" | "lists" | "groups" }) {
   const { t } = useLang();
   const { backend, namespace, info } = useApp();
   const draft = useDraft();

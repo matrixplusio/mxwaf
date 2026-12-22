@@ -79,10 +79,11 @@ MXWAF builds the ingress gateway and the web application firewall into one compo
 - **事件**：写到标准输出、Kafka，或内置的事件存储（PostgreSQL，只存安全事件，默认保留 7 天）。/ **Events**: to standard output, to Kafka, or to the bundled event store (PostgreSQL, security events only, kept 7 days by default).
 - **告警**：Webhook、邮件、飞书、企业微信。/ **Alerts**: webhooks, email, Feishu, WeCom.
 - **多租户**：按命名空间授权、配额与用量、审计日志。/ **Multi-tenancy**: authorization by namespace, quotas and usage, an audit log.
+- **Linux 主机版**：不用 Kubernetes，二进制加 systemd，配置文件由管理界面读写（站点、路由、证书、名单、跳转、监听器参数），带访问日志（查询、按请求 ID 关联 WAF 事件、导出）、流量统计与地区库、两步验证与 API 令牌。/ **Linux host edition**: no Kubernetes, binaries and systemd, with the configuration file read and written by the console (sites, routes, certificates, lists, redirects, listener parameters), an access log (search, WAF events joined by request ID, export), traffic statistics with a region database, two-step verification and API tokens.
 
-0.1 不包含：外部处理（ext_proc）适配、GraphQL 解析。部分页面标「未实现」。非容器（文件配置）环境在 0.1 为实验性、未验证，勿用于生产。
+0.1 不包含：外部处理（ext_proc）适配、GraphQL 解析。部分页面标「未实现」。主机版只在 Rocky Linux 9 上实测过，其他系统见 [packaging/host/README.md](packaging/host/README.md)。
 
-Not in 0.1: the external processing (ext_proc) adapter and GraphQL parsing. Some pages are marked "not implemented". The non-container (file-based) configuration is experimental and unverified in 0.1, not for production.
+Not in 0.1: the external processing (ext_proc) adapter and GraphQL parsing. Some pages are marked "not implemented". The host edition is tested on Rocky Linux 9 only; for other systems see [packaging/host/README.md](packaging/host/README.md).
 
 ## 截图 / Screenshots
 
@@ -164,6 +165,16 @@ spec:
   mode: Block
 ```
 
+### Linux 主机 / On a Linux host
+
+主机版没有预构建的包，用 `scripts/package-host.sh` 出包，在目标机上运行安装脚本；首个管理员口令在 `/etc/mxwaf/admin-password`，管理界面默认只在本机 `https://127.0.0.1:9444`。完整步骤见 [packaging/host/README.md](packaging/host/README.md)。
+
+There are no prebuilt host packages: build one with `scripts/package-host.sh` and run the installer on the target host; the first administrator's password is in `/etc/mxwaf/admin-password`, and the console listens on `https://127.0.0.1:9444` on the host by default. The full steps are in [packaging/host/README.md](packaging/host/README.md).
+
+```sh
+sudo ./packaging/host/install.sh
+```
+
 ## 文档 / Documentation
 
 | 文档 / Document | 内容 / Contents |
@@ -174,6 +185,7 @@ spec:
 | [docs/upgrading.md](docs/upgrading.md) | 升级说明 / Upgrading |
 | [docs/metrics.md](docs/metrics.md) | 指标 / Metrics |
 | [docs/release.md](docs/release.md) | 发布与验签 / Releases and signature checks |
+| [packaging/host/README.md](packaging/host/README.md) | 主机版安装 / Installing the host edition |
 | [docs/design/](docs/design/) | 各部分的设计 / Design of each part |
 
 ## 路线图 / Roadmap
@@ -187,7 +199,8 @@ spec:
 - 钉钉告警 / DingTalk alerts
 - 日志推送 / Log shipping
 - 管理接口的 MCP 服务端 / An MCP server for the management API
-- 传统环境的二进制部署 / Binary deployment on traditional hosts
+- 主机版多机集群 / Clusters of hosts for the host edition
+- 控制台 SSO 登录 / SSO sign-in to the console
 - 外部处理（ext_proc）适配与 GraphQL 解析 / The external processing (ext_proc) adapter and GraphQL parsing
 
 ## 参与贡献 / Contributing

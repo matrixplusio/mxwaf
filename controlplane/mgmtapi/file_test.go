@@ -367,3 +367,41 @@ func TestEmptyListsAreNotNull(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowedHosts(t *testing.T) {
+	got, err := ParseAllowedHosts(" WAF.Example.internal ,10.0.0.5,[fd00::1], ::2 ")
+	if err != nil || !reflect.DeepEqual(got, []string{"waf.example.internal", "10.0.0.5", "fd00::1", "::2"}) {
+		t.Fatalf("parsed %q, %v", got, err)
+	}
+	for _, bad := range []string{"*.example.com", "waf.example.", "waf.example:443", "-a.example", "a_b.example", "0.0.0.0", "::", "fe80::1%eth0", "::ffff:10.0.0.5", "a..b"} {
+		if _, err := ParseAllowedHosts(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	allowed := got
+	for host, want := range map[string]bool{
+		"waf.example.internal": true, "WAF.example.internal:8443": true, "10.0.0.5": true, "10.0.0.5:443": true, "[fd00::1]:443": true, "[FD00::1]": true, "[::2]": true,
+		"waf.example.internal.": false, "x.waf.example.internal": false, "waf.example.internal:": false, "010.0.0.5": false, "10.0.0.5.": false,
+		"[fd00::1%1]": false, "[::ffff:10.0.0.5]": false, "[10.0.0.5]": false, "fd00::1": false, "evil.example": false, "": false,
+	} {
+		if listedHost(host, allowed) != want {
+			t.Errorf("Host %q: listed %v", host, !want)
+		}
+	}
+	if listedHost("waf.example.internal", nil) {
+		t.Error("an empty list lets a name in")
+	}
+
+	tok, _ := fileServer(t)
+	h := mustHandler(t, Config{Authn: tok, File: fileSources[t.Name()], Log: logr.Discard(), AllowedHosts: allowed})
+	for host, want := range map[string]int{"waf.example.internal": 200, "localhost": 200, "evil.example": 421} {
+		r := httptest.NewRequest("GET", "/api/v1/info", nil)
+		r.Host, r.RemoteAddr = host, "127.0.0.1:40000"
+		r.Header.Set("Authorization", "Bearer "+goodToken)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("Host %q: %d, want %d", host, w.Code, want)
+		}
+	}
+}

@@ -1,0 +1,64 @@
+# MXWAF event shipper, host edition: receives the WAF module's events on a
+# local datagram socket and sends them to the event store.
+[Unit]
+Description=MXWAF event shipper
+Documentation=file:///opt/mxwaf/current/packaging/host/README.md
+After=mxwaf-eventstore.service
+Wants=mxwaf-eventstore.service
+# Before the gateway, so that its socket is there when the gateway starts.
+Before=mxwaf-gateway.service
+
+[Service]
+Type=simple
+# The gateway's user: the module in the gateway sends to the socket, which
+# this process makes in its runtime directory, mode 0750.
+User=mxwaf-gw
+Group=mxwaf-gw
+EnvironmentFile=/etc/sysconfig/mxwaf
+RuntimeDirectory=mxwaf-events
+RuntimeDirectoryMode=0750
+ExecStart=/opt/mxwaf/current/bin/mxwaf-events \
+  -socket /run/mxwaf-events/events/events.sock \
+  -store-url https://127.0.0.1:8444/v1/events \
+  -store-ca /etc/mxwaf-pki/gateway/ca.crt \
+  -store-gateway ${MXWAF_GATEWAY} \
+  -store-cert /etc/mxwaf-pki/gateway/tls.crt \
+  -store-key /etc/mxwaf-pki/gateway/tls.key \
+  -metrics-listen 127.0.0.1:9102 \
+  $MXWAF_EVENTS_EXTRA
+Restart=on-failure
+RestartSec=5s
+# -drain (10s) and the final flush (15s) fit in this.
+TimeoutStopSec=30s
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+# System calls, other processes and IPC beyond what a network service needs
+# are refused, so a compromised service has less to work with.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

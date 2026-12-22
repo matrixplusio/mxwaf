@@ -120,24 +120,55 @@ func (m *MMDB) read(f *os.File, size int64) (r *maxminddb.Reader, err error) {
 	if n, _ := f.Read(make([]byte, 1)); n != 0 {
 		return nil, errors.New("the region database changed while it was read")
 	}
+	return OpenMMDB(buf)
+}
+
+// OpenMMDB opens a region database held in memory and checks the whole of
+// it, as the store does before it uses one: the console checks a database it
+// is given the same way, so that what it puts in place the store takes.
+func OpenMMDB(buf []byte) (r *maxminddb.Reader, err error) {
 	// A reader bug on odd data must refuse the file, not stop the store.
 	defer func() {
 		if recover() != nil {
-			r, err = nil, errors.New("not a sound region database")
+			r, err = nil, errors.New("its data is damaged")
 		}
 	}()
 	r, err = maxminddb.OpenBytes(buf)
 	if err != nil {
-		return nil, errors.New("not a region database")
+		return nil, errors.New("it is not a MaxMind DB (.mmdb) file")
 	}
+	return checkMMDB(r)
+}
+
+// OpenMMDBFile checks a database file as OpenMMDB checks one held in
+// memory, reading it through a mapping rather than a copy. The path must
+// be one no one else may replace (a file of a directory only this process
+// writes).
+func OpenMMDBFile(path string) (r *maxminddb.Reader, err error) {
+	defer func() {
+		if recover() != nil {
+			r, err = nil, errors.New("its data is damaged")
+		}
+	}()
+	r, err = maxminddb.Open(path)
+	if err != nil {
+		return nil, errors.New("it is not a MaxMind DB (.mmdb) file")
+	}
+	return checkMMDB(r)
+}
+
+// checkMMDB checks an opened database, closing it when it fails.
+func checkMMDB(r *maxminddb.Reader) (*maxminddb.Reader, error) {
 	// The file is the user's and parsed as untrusted: the whole tree and data
 	// section are checked once here rather than trusted at each lookup. The
 	// library's own message may quote the file, so it is not passed on.
 	if r.Verify() != nil {
-		return nil, errors.New("not a sound region database")
+		_ = r.Close()
+		return nil, errors.New("its data is damaged")
 	}
 	if v := r.Metadata.IPVersion; v != 4 && v != 6 {
-		return nil, fmt.Errorf("the region database has IP version %d", v)
+		_ = r.Close()
+		return nil, fmt.Errorf("its IP version is %d, not 4 or 6", v)
 	}
 	return r, nil
 }

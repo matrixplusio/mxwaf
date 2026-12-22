@@ -180,3 +180,5 @@
 .atk-rate-chip.good { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
 @media (max-width: 760px) { .atk-rate-row { grid-template-columns: 1fr auto; } .atk-rate-meter { grid-column: 1 / -1; } }
 @media (prefers-reduced-motion: reduce) { .atk-rate-meter .fill { transition: none; } }
+.atk-rid { border-bottom: 1px solid var(--border); }
+.atk-rid-bad { color: var(--bad); font-size: 12px; }

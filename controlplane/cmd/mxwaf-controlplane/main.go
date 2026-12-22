@@ -54,6 +54,7 @@ import (
 	"github.com/matrixplusio/mxwaf/controlplane/eventstore"
 	"github.com/matrixplusio/mxwaf/controlplane/keyrotation"
 	"github.com/matrixplusio/mxwaf/controlplane/kube"
+	"github.com/matrixplusio/mxwaf/controlplane/loginsec"
 	"github.com/matrixplusio/mxwaf/controlplane/metricsauth"
 	"github.com/matrixplusio/mxwaf/controlplane/mgmtapi"
 	"github.com/matrixplusio/mxwaf/controlplane/policy"
@@ -81,7 +82,7 @@ func main() {
 	flag.StringVar(&xdsKey, "xds-key", "", "key of the xDS service (PEM); required")
 	flag.StringVar(&xdsClientCA, "xds-client-ca", "", "CA that proxies' client certificates must chain to (PEM); required. A proxy's certificate common name is gw-<hash of the gateway's namespace/name>, the one gateway it may receive")
 	var rules ruleFlags
-	flag.Var(&rules, "rules", "a rule file the WAF module loads, as PATH or PATH=SHA256 (its path inside the gateway image, and optionally its digest); repeat for several, in loading order; any given replaces the defaults as a whole (the gateway image's rule set and mxwaf-defaults.conf), so list the rule set too when adding a file")
+	flag.Var(&rules, "rules", "a rule file the WAF module loads, as PATH or PATH=SHA256 (its path inside the gateway image, and optionally its digest); repeat for several, in loading order; any given replaces the defaults as a whole (the gateway image's rule set, mxwaf-setup.conf and mxwaf-defaults.conf), so list the rule set too when adding a file")
 	var leaderElect bool
 	// Metrics are off unless asked for.
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "address of the metrics endpoint, served over HTTPS with the xDS certificate to bearer tokens allowed to GET /metrics; 0 turns it off")
@@ -105,6 +106,8 @@ func main() {
 	trustedProxies := flag.String("api-trusted-proxies", "", "with --api-bind-address: comma-separated CIDRs of the proxies in front of the API (an Ingress, a load balancer) whose X-Forwarded-For is believed, its last entry only, so that limits and sign-in locks count each client and not the proxy; the proxies' own addresses only, never a range with clients in it, every address in which can name any source; empty believes none")
 	uiState := flag.String("ui-state-configmap", "", "with --ui-dir: a ConfigMap in this pod's namespace, which this control plane may get and patch, recording that the UI's accounts were made, so that an emptied account table does not get a new first administrator; required with --ui-dir")
 	accountDSN := flag.String("ui-account-dsn-file", "", "with --ui-dir: file holding the connection string of the UI's account database, as the role owning schema mxwaf_ui (sslmode=verify-full); required with --ui-dir")
+	loginSecMap := flag.String("login-security-configmap", "", "with --ui-dir: a ConfigMap in this pod's namespace, made beforehand and empty (the chart makes it), that keeps the sign-in rules (session lifetimes, sessions per account, the lock after failures, the limit per source, the shortest password, two-step verification for every account), written through the management API by global administrator accounts and read again every 10s; the control plane may get, list, watch and update it by that name only. Empty keeps the built-in rules")
+	totpKeyFile := flag.String("totp-key-file", "", "with --ui-dir: file holding the key, 32 bytes in base64, that two-step verification secrets are sealed with (the chart mounts it from a Secret); read once at start. Empty, or a file that does not read, leaves two-step verification unavailable: accounts using it cannot sign in, the others sign in with their password")
 	adminPassword := flag.String("ui-admin-password-file", "", "with --ui-dir: file holding the first administrator's password, used only while there is no account; it must be changed at the first sign-in")
 	eventStoreDSN := flag.String("event-store-dsn-file", "", "with --api-bind-address: file holding the read-only connection string of the event store's database (sslmode=verify-full); empty serves no event queries")
 	challengeService := flag.String("challenge-service", "", "the challenge service (docs/design/challenge.md) as host:port, which every gateway that can challenge (keys, and a route with the behaviour layer on) routes /.mxwaf/challenge to; empty for none")
@@ -557,7 +560,7 @@ func main() {
 		}
 		// The control plane's own ConfigMaps are not parameters: naming one
 		// would let a class's parametersRef point at it.
-		reserved := map[string]string{*releaseMap: "--behavior-release-configmap", *uiState: "--ui-state-configmap", *roomHoldsMap: "--waiting-room-holds-configmap", *appearanceMap: "--appearance-configmap", *alertingMap: "--alerting-configmap", *defaultsMap: "--defaults-configmap"}
+		reserved := map[string]string{*releaseMap: "--behavior-release-configmap", *uiState: "--ui-state-configmap", *roomHoldsMap: "--waiting-room-holds-configmap", *appearanceMap: "--appearance-configmap", *alertingMap: "--alerting-configmap", *defaultsMap: "--defaults-configmap", *loginSecMap: "--login-security-configmap"}
 		for _, d := range prov.Defaults.OpenAPIConfigMaps {
 			reserved[d] = "an interface definition"
 		}
@@ -651,6 +654,20 @@ func main() {
 			// stored; written as the control plane, its Role naming this
 			// ConfigMap alone.
 			settings.appearance = &mgmtapi.KubeAppearance{Reader: mgr.GetAPIReader(), Writer: mgr.GetClient(), Namespace: podNamespace, Name: *appearanceMap}
+		}
+		if *loginSecMap != "" {
+			if !validConfigMapName(*loginSecMap) {
+				log.Error(nil, "--login-security-configmap is not a ConfigMap name")
+				os.Exit(2)
+			}
+			// Read from the API server every few seconds: one small object,
+			// and its Role names it alone.
+			settings.loginSecurity = &loginsec.Holder{Store: &loginsec.Store{Reader: mgr.GetAPIReader(), Writer: mgr.GetClient(), Namespace: podNamespace, Name: *loginSecMap},
+				Log: ctrl.Log.WithName("login-security")}
+		}
+		settings.totpKey, settings.totpProblem = loadTOTPKey(*totpKeyFile, "--totp-key-file")
+		if ls, key := settings.loginSecurity, settings.totpKey; ls != nil {
+			ls.TOTPAvailable = func() bool { return key != nil }
 		}
 		if platform != nil {
 			settings.platform = platform
@@ -866,6 +883,11 @@ type apiSettings struct {
 	parameters     *mgmtapi.ParameterConfigMaps
 	auditRetention time.Duration
 	auditLimits    mgmtapi.AuditLimits
+	// loginSecurity holds the sign-in rules; totpKey seals two-step
+	// secrets, totpProblem saying why there is none.
+	loginSecurity *loginsec.Holder
+	totpKey       *accounts.TOTPKey
+	totpProblem   string
 }
 
 func addAPI(mgr ctrl.Manager, addr, cert, key, uiDir, eventStoreDSN, accountDSN, adminPassword, uiState string, trusted []netip.Prefix, store *snapshot.Store, proxies *xds.Server, rel mgmtapi.ReleaseStore,
@@ -952,7 +974,12 @@ func addAPI(mgr ctrl.Manager, addr, cert, key, uiDir, eventStoreDSN, accountDSN,
 		deferred := &accounts.Deferred{}
 		accountStore = deferred
 		if err := mgr.Add(apiRunnable(func(ctx context.Context) error {
-			openAccounts(ctx, cfg, password, mark, deferred, auditLog)
+			openAccounts(ctx, cfg, password, mark, deferred, auditLog, func(pg *accounts.PG) {
+				if settings.loginSecurity != nil {
+					pg.UseLimits(settings.loginSecurity)
+				}
+				pg.UseTOTPKey(settings.totpKey)
+			})
 			return nil
 		})); err != nil {
 			return err
@@ -1010,7 +1037,11 @@ func addAPI(mgr ctrl.Manager, addr, cert, key, uiDir, eventStoreDSN, accountDSN,
 		EventStatus:       eventStatus,
 		Alerting:          settings.alerting,
 		Quota:             settings.quota,
+		TOTPProblem:       settings.totpProblem,
 		Log:               ctrl.Log.WithName("api"),
+	}
+	if settings.loginSecurity != nil {
+		cfg.LoginSecurity = settings.loginSecurity
 	}
 	if auditLog != nil {
 		cfg.AuditLog = auditLog
@@ -1020,7 +1051,15 @@ func addAPI(mgr ctrl.Manager, addr, cert, key, uiDir, eventStoreDSN, accountDSN,
 		return err
 	}
 	log := ctrl.Log.WithName("api")
-	return mgr.Add(apiRunnable(func(ctx context.Context) error { return mgmtapi.Serve(ctx, addr, cert, key, h, log) }))
+	return mgr.Add(apiRunnable(func(ctx context.Context) error {
+		if ls := settings.loginSecurity; ls != nil {
+			// Read in the background: until what is stored is known,
+			// signing in and setting passwords answer 503 and the rest
+			// is served (reviews H-A, H-1).
+			go ls.Run(ctx)
+		}
+		return mgmtapi.Serve(ctx, addr, cert, key, h, log)
+	}))
 }
 
 // releaseSource is where the reconciler finds releases, or nil when the
@@ -1093,12 +1132,13 @@ func accountConfig(dsnFile, passwordFile string) (*pgxpool.Config, string, error
 // openAccounts connects to the account database, creates the first
 // administrator while there is no account, and hands the store over;
 // until then it tries again, with a growing pause.
-func openAccounts(ctx context.Context, cfg *pgxpool.Config, password string, mark *initMarker, to *accounts.Deferred, audit *mgmtapi.AuditLog) {
+func openAccounts(ctx context.Context, cfg *pgxpool.Config, password string, mark *initMarker, to *accounts.Deferred, audit *mgmtapi.AuditLog, setup func(*accounts.PG)) {
 	log := ctrl.Log.WithName("api")
 	wait := 2 * time.Second
 	for {
 		pg, err := tryAccounts(ctx, cfg.Copy(), password, mark)
 		if err == nil {
+			setup(pg)
 			to.Set(pg)
 			if audit != nil {
 				audit.SetDB(pg)

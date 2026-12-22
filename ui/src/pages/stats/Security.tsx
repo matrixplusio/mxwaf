@@ -11,6 +11,7 @@ import { atLeast, Incomplete, StatsTabs, useTick } from "./common.tsx";
 import { bucketize, categoryOf, distinct, loadBlocked, loadPasses, moduleOf, rank, sinceHours, type Module } from "./data.ts";
 import { trafficSample } from "./sample.ts";
 import { go, RankList, RingLegend, Trend } from "./widgets.tsx";
+import { dateTime } from "../../lib/time.ts";
 
 interface ModCell {
   icon: IconName;
@@ -190,7 +191,7 @@ export function Security() {
                       {recent.map((e) => {
                         const m = moduleOf(e);
                         return (
-                          <a key={`${e.request_id}-${e.time}`} href={log} className={fresh.has(e.request_id) ? "new" : undefined} title={`${new Date(e.time).toLocaleString()} · ${e.method} ${e.host}${e.path}`}>
+                          <a key={`${e.request_id}-${e.time}`} href={log} className={fresh.has(e.request_id) ? "new" : undefined} title={`${dateTime(e.time)} · ${e.method} ${e.host}${e.path}`}>
                             <Badge tone={modTone[m]} icon={null}>{modName[m]}</Badge>
                             <span className="what">
                               <span>{m === "attack" ? label(categoryOf(e)) : e.route ?? e.host}{e.outcome === "flagged" && <span className="faint"> · {t("观测", "observed")}</span>}</span>

@@ -100,9 +100,12 @@ func TestAccessTotalBoundsManyGateways(t *testing.T) {
 	if most > DefaultAccessTotal {
 		t.Errorf("held %d entries at most, past the total of %d", most, DefaultAccessTotal)
 	}
-	// Measured about 67 MiB held, 129 MiB at the peak (docs/design/controlplane.md).
-	if held > 96<<20 || peak-min(peak, before) > 192<<20 {
-		t.Errorf("held %d MiB, peak %d MiB; at most 96 and 192", held>>20, (peak-min(peak, before))>>20)
+	// Measured about 67 MiB held, 129 MiB at the peak (docs/design/controlplane.md);
+	// the visitor pages since put some 9 KB on each of the 2048 listeners
+	// here (95 MiB held, 181 at the peak with the access refusal's page;
+	// 104 and 195 with the default site and error pages).
+	if held > 128<<20 || peak-min(peak, before) > 256<<20 {
+		t.Errorf("held %d MiB, peak %d MiB; at most 128 and 256", held>>20, (peak-min(peak, before))>>20)
 	}
 	runtime.KeepAlive(snaps)
 }

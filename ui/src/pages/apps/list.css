@@ -91,6 +91,7 @@
 .wz { display: grid; gap: var(--sp-4); }
 .wz-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); }
 .wz-row .atk-field { margin: 0; }
+.wz-redirect { display: flex; align-items: center; gap: var(--sp-3); }
 .wz-preview summary { cursor: pointer; color: var(--text-2); font-size: var(--fs-13); }
 .wz-preview pre { margin: var(--sp-2) 0 0; padding: var(--sp-3) var(--sp-4); max-height: 240px; overflow: auto; background: var(--surface-2); border-radius: var(--r-m); font-size: var(--fs-12, 12px); }
 @media (max-width: 640px) { .wz-row { grid-template-columns: 1fr; } }

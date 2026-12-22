@@ -11,21 +11,43 @@ button, input { font: inherit; color: inherit; }
 svg.g { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
 .auth { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(440px, 1fr); }
-@media (max-width: 900px) { .auth { grid-template-columns: minmax(0, 1fr); } .auth-brand { display: none; } }
 
 /* ---------- Brand side: always deep, in both themes ---------- */
 .auth-brand { --logo-ink: #ffffff; --logo-red: #eb4c4c; position: relative; overflow: hidden; padding: 48px 56px; display: flex; flex-direction: column; color: #e8ecf5; background: linear-gradient(160deg, #0b1630 0%, #0e1a33 45%, #091124 100%); }
-.auth-grid { position: absolute; inset: 0; background-image: linear-gradient(rgb(255 255 255 / 0.05) 1px, transparent 1px), linear-gradient(90deg, rgb(255 255 255 / 0.05) 1px, transparent 1px); background-size: 44px 44px; mask-image: radial-gradient(ellipse at 62% 48%, #000 25%, transparent 72%); animation: drift 30s linear infinite; }
-.auth-glow { position: absolute; width: 620px; height: 620px; right: -160px; bottom: -220px; border-radius: 50%; background: radial-gradient(circle, rgb(22 93 255 / 0.55), transparent 64%); animation: breathe 9s ease-in-out infinite; }
-.auth-rings { position: absolute; width: min(56%, 460px); right: 6%; top: 14%; opacity: 0.9; }
-.auth-rings circle.r1, .auth-rings circle.r2, .auth-rings circle.r3 { fill: none; stroke: rgb(140 170 255 / 0.18); stroke-width: 1; }
-.auth-rings circle.r2 { stroke-dasharray: 4 7; animation: spin 60s linear infinite; transform-origin: 200px 200px; }
-.auth-rings .sweep { transform-origin: 200px 200px; animation: spin 7s linear infinite; }
-.auth-rings .sweep path { fill: rgb(60 126 255 / 0.10); }
-.auth-rings .core { fill: rgb(9 17 36 / 0.9); stroke: rgb(170 200 255 / 0.35); stroke-width: 1.5; }
-.auth-rings .mx-logo { animation: fade 700ms 300ms ease-out both; }
-.auth-rings .dot { fill: rgb(255 120 110 / 0.9); animation: blink 2.4s ease-in-out infinite; }
-.auth-rings .d2 { animation-delay: 0.8s; } .auth-rings .d3 { animation-delay: 1.6s; }
+.auth-grid { position: absolute; inset: 0; background-image: linear-gradient(rgb(255 255 255 / 0.05) 1px, transparent 1px), linear-gradient(90deg, rgb(255 255 255 / 0.05) 1px, transparent 1px); background-size: 44px 44px; -webkit-mask-image: radial-gradient(ellipse at 62% 48%, #000 25%, transparent 72%); mask-image: radial-gradient(ellipse at 62% 48%, #000 25%, transparent 72%); }
+.auth-glow { position: absolute; width: 520px; height: 520px; right: -200px; bottom: -260px; border-radius: 50%; background: radial-gradient(circle, rgb(22 93 255 / 0.3), transparent 64%); animation: breathe 9s ease-in-out infinite; }
+/* Centred over the brand panel; shrinks with the height too, so a short window does not push it into the title. */
+.auth-gate { position: absolute; left: 50%; top: 15%; width: min(92%, 98vh, 760px); transform: translateX(-50%); overflow: visible; }
+.auth-gate .lane line { stroke-width: 1.5; }
+.auth-gate .lane .in { stroke: url(#auth-lane-in); stroke-dasharray: 3 7; animation: march 1.2s linear infinite; }
+.auth-gate .lane .out { stroke: url(#auth-lane-out); }
+.auth-gate .lane .out.shut { stroke: rgb(140 170 255 / 0.08); }
+.auth-gate .column { fill: url(#auth-column); }
+.auth-gate .panel { fill: rgb(9 17 36 / 0.92); stroke: rgb(170 200 255 / 0.14); }
+.auth-gate .px { fill: #8caaff; }
+.auth-gate .scan rect { fill: #cfe0ff; }
+.auth-gate .scan { opacity: 0; animation: scan 4s linear infinite; }
+/* Every lane runs the same 8 s story; the lanes start 2 s apart. Longhands only, so the delays below survive. */
+.auth-gate .req, .auth-gate .alarm, .auth-gate .pass, .auth-gate .hit { animation-duration: 8s; animation-timing-function: linear; animation-iteration-count: infinite; animation-fill-mode: both; }
+.auth-gate .l0 { animation-delay: 0.4s; } .auth-gate .l1 { animation-delay: 2.4s; }
+.auth-gate .l2 { animation-delay: 4.4s; } .auth-gate .l3 { animation-delay: 6.4s; }
+.auth-gate .req text { font: 500 12px var(--font-mono, ui-monospace, Menlo, monospace); fill: #cfdcff; }
+.auth-gate .req .pill { fill: rgb(60 126 255 / 0.16); stroke: rgb(140 180 255 / 0.55); }
+.auth-gate .req .alarm { fill: rgb(235 76 76 / 0.22); stroke: #eb4c4c; opacity: 0; animation-name: alarm; }
+.auth-gate .req.ok { animation-name: pass; }
+.auth-gate .req.bad { animation-name: stop; }
+.auth-gate .pass rect { fill: #8cb4ff; }
+.auth-gate .pass { opacity: 0; animation-name: lit; }
+.auth-gate .hit rect { fill: #eb4c4c; }
+.auth-gate .hit { opacity: 0; animation-name: lit; }
+.auth-gate .deny rect { fill: rgb(235 76 76 / 0.16); stroke: rgb(235 76 76 / 0.7); }
+.auth-gate .deny text { font: 700 11px var(--font-mono, ui-monospace, Menlo, monospace); fill: #ff9c9c; }
+.auth-gate .tag rect { fill: rgb(9 17 36 / 0.9); stroke: rgb(170 200 255 / 0.35); }
+.auth-gate .tag circle { fill: #3ccf7e; animation: breathe 3s ease-in-out infinite; }
+.auth-gate .tag text { font: 500 11px var(--font-mono, ui-monospace, Menlo, monospace); fill: #cfdcff; letter-spacing: 1px; }
+.auth-gate .server rect { fill: rgb(9 17 36 / 0.9); stroke: rgb(170 200 255 / 0.45); }
+.auth-gate .server circle { fill: #3ccf7e; }
+.auth-gate .server line { stroke: rgb(170 200 255 / 0.4); stroke-width: 2; }
 .auth-logo { position: relative; align-self: flex-start; height: 40px; width: auto; margin-left: -5px; }
 .auth-pitch { position: relative; margin-top: auto; max-width: 520px; animation: rise 600ms 100ms cubic-bezier(0.34, 0.69, 0.1, 1) both; }
 .auth-pitch h1 { margin: 0; font-size: 36px; line-height: 1.28; font-weight: 650; letter-spacing: -0.02em; }
@@ -45,6 +67,10 @@ svg.g { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
 
 .auth-form { display: grid; gap: 18px; }
 .auth-head-mark { width: 44px; height: 44px; margin: -6px 0 6px -2px; }
+/* The card shows the mark only when the brand panel, which carries it, is hidden. */
+@media (min-width: 901px) { .auth-head-mark { display: none; } }
+/* After .auth-brand, or its display wins and the panel never hides. */
+@media (max-width: 900px) { .auth { grid-template-columns: minmax(0, 1fr); } .auth-brand { display: none; } }
 .auth-head h2 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.01em; }
 .auth-head p { margin: 6px 0 0; color: var(--text-2); font-size: 13px; }
 .auth-field { display: grid; gap: 6px; }
@@ -83,15 +109,34 @@ svg.g { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
 .auth-rules { list-style: none; margin: -4px 0 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; font-size: 12px; color: var(--text-3); }
 .auth-rules li { display: flex; align-items: center; gap: 6px; transition: color 160ms; }
 .auth-rules li.met { color: var(--ok); }
+.auth-rules li.wide { grid-column: 1 / -1; }
 .auth-rule-mark { width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--border-strong); display: grid; place-items: center; }
 .auth-rules li.met .auth-rule-mark { border-color: var(--ok); background: var(--ok-bg); }
 .auth-rule-mark svg.g { width: 11px; height: 11px; stroke-width: 3; }
 
 @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 @keyframes spin { to { transform: rotate(360deg); } }
-@keyframes drift { to { background-position: 44px 44px, 44px 44px; } }
 @keyframes breathe { 50% { opacity: 0.7; transform: scale(1.06); } }
-@keyframes blink { 50% { opacity: 0.25; } }
+/* Pills are drawn ending at x = 0 and slide at one speed: the leading edge meets the gate at 30%. */
+@keyframes pass { 0% { transform: translateX(60px); opacity: 0; } 6% { opacity: 1; } 65% { transform: translateX(690px); opacity: 1; } 72%, 100% { transform: translateX(690px); opacity: 0; } }
+@keyframes stop { 0% { transform: translateX(60px); opacity: 0; } 6% { opacity: 1; } 30% { transform: translateX(350px); } 32% { transform: translateX(343px); } 34% { transform: translateX(350px); } 50% { transform: translateX(350px); opacity: 1; } 58%, 100% { transform: translateX(350px); opacity: 0; } }
+@keyframes alarm { 0%, 29% { opacity: 0; } 31%, 100% { opacity: 1; } }
+@keyframes lit { 0%, 29% { opacity: 0; } 32% { opacity: 1; } 44% { opacity: 0.7; } 56%, 100% { opacity: 0; } }
+@keyframes scan { 0% { transform: translateY(0); opacity: 0; } 10%, 90% { opacity: 0.8; } 100% { transform: translateY(284px); opacity: 0; } }
+@keyframes march { to { stroke-dashoffset: -10; } }
 @keyframes fade { from { opacity: 0; } }
 @keyframes shake { 20%, 60% { transform: translateX(-4px); } 40%, 80% { transform: translateX(4px); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+/* Still, show one frame of the story: a request through, an attack stopped at the gate. */
+@media (prefers-reduced-motion: reduce) {
+  .auth-gate .req.ok.l0 { transform: translateX(560px); opacity: 1; }
+  .auth-gate .req.bad.l1 { transform: translateX(350px); opacity: 1; }
+  .auth-gate .req .alarm.l1 { opacity: 1; }
+  .auth-gate .hit.l1 { opacity: 1; }
+}
+
+/* Two-step sign-in */
+.auth-code { letter-spacing: 0.2em; font-family: var(--font-mono, ui-monospace, monospace); }
+.auth-alt { border: 0; background: none; color: var(--brand); cursor: pointer; padding: 0; justify-self: center; font-size: 13px; }
+.auth-alt:hover { text-decoration: underline; }
+.auth-small { margin: 0; text-align: center; font-size: 12px; color: var(--text-3); }

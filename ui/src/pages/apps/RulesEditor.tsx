@@ -1,5 +1,6 @@
 import { Button, Input, Select } from "@arco-design/web-react";
 import { I } from "../../components/icons.tsx";
+import { Tip } from "../../components/ui.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { MAX_BACKENDS, MAX_MATCHES, MAX_RULES, emptyRule, type PathType, type RuleForm } from "../../lib/wizard.ts";
 
@@ -66,7 +67,7 @@ export function RulesEditor({ rules, onChange, bad, fixedBackends, namespace }: 
       {!fixedBackends && rules.length < MAX_RULES && (
         <Button size="small" type="outline" icon={<I name="plus" />} onClick={() => onChange([...rules, emptyRule()])}>{t("加一条规则", "Add a rule")}</Button>
       )}
-      <span className="help">{t(`后端只能是命名空间 ${namespace} 里的 Service。跨命名空间、集群外后端、过滤器与超时请用 kubectl。`, `Backends are Services of ${namespace}. Other namespaces, external backends, filters and timeouts take kubectl.`)}</span>
+      <span className="help"><Tip>{t(`后端只能是命名空间 ${namespace} 里的 Service。跨命名空间、集群外后端、过滤器与超时请用 kubectl。`, `Backends are Services of ${namespace}. Other namespaces, external backends, filters and timeouts take kubectl.`)}</Tip></span>
     </div>
   );
 }

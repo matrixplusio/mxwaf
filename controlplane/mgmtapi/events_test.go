@@ -435,3 +435,67 @@ func TestPlatformCounts(t *testing.T) {
 		t.Errorf("route without a namespace: %d", w.Code)
 	}
 }
+
+// A request id narrows a list to that request, within the scope the caller
+// has anyway: it never reaches another namespace or gateway.
+func TestEventsByRequestID(t *testing.T) {
+	ev := &fakeEvents{}
+	h := eventServer(t, fakeAuthz{canList: true, "alice get gateways/events infra edge": true, "alice list wafpolicies  ": true}, ev)
+	const id = "0f8fad5b-d9cb-469f-a165-70867728950e"
+	if w := call(h, "GET", "/api/v1/namespaces/shop/events?requestId="+id, "alice-token"); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	q := ev.queries[0]
+	if q.RequestID != id || q.Namespace != "shop" || !q.Tenant || len(q.Gateways) != 1 || q.Gateways[0] != "infra.edge" {
+		t.Errorf("%+v", q)
+	}
+	ev.queries = nil
+	if w := call(h, "GET", "/api/v1/namespaces/infra/gateways/edge/events?requestId="+id, "alice-token"); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if q := ev.queries[0]; q.RequestID != id || q.Namespace != "" || len(q.Gateways) != 1 || q.Gateways[0] != "infra.edge" {
+		t.Errorf("%+v", q)
+	}
+	// No request id opens what the caller may not list.
+	ev.queries = nil
+	for _, path := range []string{"other/events", "team/gateways/gw/events"} {
+		if w := call(h, "GET", "/api/v1/namespaces/"+path+"?requestId="+id, "alice-token"); w.Code != http.StatusForbidden {
+			t.Errorf("%s: %d", path, w.Code)
+		}
+	}
+	for name, raw := range map[string]string{
+		"too long":  strings.Repeat("a", 65),
+		"quote":     url.QueryEscape("' OR '1'='1"),
+		"percent":   url.QueryEscape("abc%"),
+		"underline": "a_b",
+		"space":     url.QueryEscape("a b"),
+		"non-ascii": url.QueryEscape("ａbc"),
+		"twice":     id + "&requestId=" + id,
+	} {
+		if w := call(h, "GET", "/api/v1/namespaces/shop/events?requestId="+raw, "alice-token"); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, w.Code)
+		}
+	}
+	// Counts and the summary take no request id.
+	for _, path := range []string{"/api/v1/namespaces/shop/events/counts", "/api/v1/events/counts",
+		"/api/v1/namespaces/shop/events/uninspected-summary", "/api/v1/namespaces/infra/gateways/edge/events/uninspected-summary"} {
+		if w := call(h, "GET", path+"?requestId="+id, "alice-token"); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d", path, w.Code)
+		}
+	}
+	if len(ev.queries) != 0 {
+		t.Errorf("the store was asked: %+v", ev.queries)
+	}
+	// A page's token is bound to the request id it was made for.
+	ev.items = []eventstore.Event{{ID: 7, Time: time.Now(), Type: "decision"}}
+	w := call(h, "GET", "/api/v1/namespaces/shop/events?limit=1&requestId="+id, "alice-token")
+	var body struct {
+		Continue string `json:"continue"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Continue == "" {
+		t.Fatalf("%s %v", w.Body, err)
+	}
+	if w := call(h, "GET", "/api/v1/namespaces/shop/events?limit=1&continue="+url.QueryEscape(body.Continue), "alice-token"); w.Code != http.StatusBadRequest {
+		t.Errorf("token reused without the request id: %d", w.Code)
+	}
+}

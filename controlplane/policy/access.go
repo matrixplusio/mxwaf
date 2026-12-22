@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -256,6 +257,8 @@ func canonical(list []string) []string {
 	return slices.Compact(out)
 }
 
+var errNotAddress = errors.New("not an IP address or CIDR prefix")
+
 // parsePrefix accepts a CIDR prefix or a single address. A prefix with host
 // bits set is refused rather than masked: "10.0.0.1/8" is more likely a
 // mistake than a way of writing 10.0.0.0/8.
@@ -263,7 +266,9 @@ func parsePrefix(s string) (netip.Prefix, error) {
 	if !strings.Contains(s, "/") {
 		a, err := netip.ParseAddr(s)
 		if err != nil {
-			return netip.Prefix{}, err
+			// Said in the format's own words: netip's error quotes the
+			// parser (ParseAddr("…")), which the console shows as is.
+			return netip.Prefix{}, errNotAddress
 		}
 		if a.Zone() != "" {
 			return netip.Prefix{}, fmt.Errorf("zones are not allowed")
@@ -278,7 +283,7 @@ func parsePrefix(s string) (netip.Prefix, error) {
 	}
 	p, err := netip.ParsePrefix(s)
 	if err != nil {
-		return netip.Prefix{}, err
+		return netip.Prefix{}, errNotAddress
 	}
 	if p.Addr().Is4In6() {
 		return netip.Prefix{}, fmt.Errorf("write IPv4 prefixes in IPv4 form")

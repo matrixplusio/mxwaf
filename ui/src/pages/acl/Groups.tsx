@@ -4,7 +4,7 @@ import { useState } from "react";
 import type { ApiError } from "../../api/backend.ts";
 import type { GlobalIpGroup, IpGroup, IpGroupSpec, IpGroupSummary, IpGroupUsage } from "../../api/types.ts";
 import { I } from "../../components/icons.tsx";
-import { Async, Badge, Empty, ErrorBox, Panel } from "../../components/ui.tsx";
+import { Async, Badge, Empty, ErrorBox, Panel, Tip } from "../../components/ui.tsx";
 import { asApiError, isGlobalAdmin, readOnlyText, useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { NAME_RE, type Weakening } from "../../lib/policy.ts";
@@ -106,7 +106,7 @@ function GroupModal({ namespace, group, onClose, onSaved }: { namespace: string;
         </label>
         <label>
           <span>{t("地址或网段（每行一个，最多 1024 个）", "Addresses or prefixes (one a line, at most 1024)")}</span>
-          <Input.TextArea className="mono" value={text} autoSize={{ minRows: 6, maxRows: 14 }} placeholder={"192.0.2.0/24\n2001:db8::/32"} onChange={setText} />
+          <Input.TextArea className="mono ta-grow" value={text} placeholder={"192.0.2.0/24\n2001:db8::/32"} onChange={setText} />
         </label>
         {group && group.usedByCount > 0 && (
           <p className="faint">{t(`被 ${group.usedByCount} 处访问策略引用，保存后它们一起更新。`, `Named ${group.usedByCount} times by access policies; they all follow the save.`)}</p>
@@ -192,7 +192,7 @@ function GroupTable({ namespace, rows, writable, why, onChanged }: { namespace: 
   return (
     <>
       <div className="toolbar">
-        <span className="faint acl-hint">{t("访问策略按名字引用 IP 组，改一处，引用它的策略一起更新", "Access policies name IP groups, so one change reaches every policy naming them")}</span>
+        <Tip>{t("访问策略按名字引用 IP 组，改一处，引用它的策略一起更新", "Access policies name IP groups, so one change reaches every policy naming them")}</Tip>
         <span className="grow" />
         {writable
           ? <Button size="small" type="primary" icon={<I name="plus" />} disabled={rows.length >= MAX_GROUPS} onClick={() => setEditing("+new")}>{t("新建 IP 组", "New IP group")}</Button>
@@ -256,7 +256,7 @@ export function IpGroups() {
           <Panel title={t("全局 IP 组", "Global IP groups")} sub={t(`在控制面命名空间 ${g.ns} 里，所有命名空间的访问策略都能引用；只有全部命名空间的管理员能改`, `In the control plane's namespace ${g.ns}; access policies of every namespace can name them, and only administrators of all namespaces change them`)} flush>
             {g.full
               ? <GroupTable namespace={g.ns} rows={g.full} writable={globalWritable} why={t("只有全部命名空间的管理员能改全局组", "Only administrators of all namespaces change global groups")} onChanged={global.reload} />
-              : <><p className="faint acl-hint">{t("这里只列名字与条目数；被引用后，组里的地址会出现在引用方的路由视图与策略状态里，不是保密信息。", "Names and counts only here; once named, a group's addresses show in the referring routes' views and policy status, so they are not secret.")}</p><GlobalSummary rows={g.sum.items} /></>}
+              : <><p className="faint acl-hint">{t("只列名字与条目数", "Names and counts only")}<Tip>{t("被引用后，组里的地址会出现在引用方的路由视图与策略状态里，不是保密信息。", "Once named, a group's addresses show in the referring routes' views and policy status, so they are not secret.")}</Tip></p><GlobalSummary rows={g.sum.items} /></>}
           </Panel>
         )}
       </Async>

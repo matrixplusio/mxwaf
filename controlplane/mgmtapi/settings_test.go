@@ -721,7 +721,7 @@ func TestAuditCopyRowBounds(t *testing.T) {
 	}
 	log.purge(db)
 	// Each bound at least its minimum.
-	if strings.Join(db.trims, " ") != fmt.Sprintf("refused:%d signin:%d normal:%d", MinAuditLimits.Refused, MinAuditLimits.SignIn, MinAuditLimits.Normal) {
+	if strings.Join(db.trims, " ") != fmt.Sprintf("refused:%d signin:%d read:%d normal:%d", MinAuditLimits.Refused, MinAuditLimits.SignIn, DefaultAuditLimits.Read, MinAuditLimits.Normal) {
 		t.Fatalf("%v", db.trims)
 	}
 	count := map[string]int{}

@@ -77,9 +77,12 @@ type StoreCounts struct {
 // (the chart's eventStore values): shown by the management API, changed
 // with helm upgrade only.
 type StoreLimits struct {
-	RetentionSeconds int64   `json:"retentionSeconds"`
-	MaxBytes         int64   `json:"maxBytes"`
-	PassesStopAt     float64 `json:"passesStopAt,omitempty"`
+	RetentionSeconds int64 `json:"retentionSeconds"`
+	// RetentionUnreadable says the retention setting cannot be read:
+	// nothing is deleted by age until it can, RetentionSeconds is the flag's.
+	RetentionUnreadable bool    `json:"retentionUnreadable,omitempty"`
+	MaxBytes            int64   `json:"maxBytes"`
+	PassesStopAt        float64 `json:"passesStopAt,omitempty"`
 	// Traffic, with statistics on.
 	MinuteRetentionSeconds int64 `json:"minuteRetentionSeconds,omitempty"`
 	HourRetentionSeconds   int64 `json:"hourRetentionSeconds,omitempty"`
@@ -87,7 +90,8 @@ type StoreLimits struct {
 }
 
 func (s *Store) limits() *StoreLimits {
-	l := &StoreLimits{RetentionSeconds: int64(s.opts.Retention / time.Second), MaxBytes: s.opts.MaxBytes, PassesStopAt: s.opts.PassesStopAt}
+	keep, ok := s.retention()
+	l := &StoreLimits{RetentionSeconds: int64(keep / time.Second), RetentionUnreadable: !ok, MaxBytes: s.opts.MaxBytes, PassesStopAt: s.opts.PassesStopAt}
 	if t := s.opts.Traffic; t != nil {
 		l.MinuteRetentionSeconds, l.HourRetentionSeconds, l.SummaryMaxBytes = int64(t.MinuteRetention/time.Second), int64(t.HourRetention/time.Second), t.MaxBytes
 	}

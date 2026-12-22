@@ -6,11 +6,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -61,6 +63,10 @@ type GatewaySource struct {
 	PlatformNamespace string
 	// Gatherer is the control plane's own metrics (metrics.Registry).
 	Gatherer prometheus.Gatherer
+	// Expected, on a host where there are no Gateway objects (Reader nil),
+	// names the gateways of the file in effect: one with no proxy connected
+	// to the control plane is in trouble, as a Gateway not Programmed is.
+	Expected func() []string
 
 	mu      sync.Mutex
 	samples map[string][]sample
@@ -95,11 +101,28 @@ var counters = []struct {
 	{"mxwaf_config_refused_total", "配置构建失败 %v 次 / the configuration failed to build %v times", SeverityCritical},
 }
 
+// platformCounters are the control plane's own, with no gateway label:
+// each is one platform alert when it grew within counterWindow. They are
+// what a host, which has no Prometheus rules, is told the sign-in rules by
+// (review H-A, L-B).
+var platformCounters = []struct {
+	metric, summary string
+	severity        string
+}{
+	{"mxwaf_controlplane_login_security_read_errors_total", "登录规则读不到或不合法 %v 次：没读到之前登录与设口令回 503，之后按内置与上次读到的更严者执行 / the sign-in settings could not be read or were not valid %v times: until a first reading, signing in and setting passwords answer 503; after it, the stricter of the built-in rules and the last ones read are in effect", SeverityCritical},
+	{"mxwaf_controlplane_second_step_suspensions_total", "两步验证暂停 %v 次：有人知道某账号的口令或持有其会话、在猜验证码（审计日志「two-step sign-in suspended」写明账号），请改口令 / two-step sign-in suspended %v times: someone who knows an account's password, or holds its session, is guessing its codes (the audit log's \"two-step sign-in suspended\" says which): change its password", SeverityWarning},
+	{"mxwaf_controlplane_account_locks_total", "账号锁定 %v 次：某来源对某账号口令或验证码错太多次，被锁在该账号外（审计日志带 locked 的记录写明账号与来源） / accounts locked %v times: a source got an account's password or codes wrong too many times and was locked out of it (the audit log's records marked locked name the account and the source)", SeverityWarning},
+	{"mxwaf_controlplane_recovery_proof_changes_total", "凭恢复码换了恢复码或验证器 %v 次：若不是本人所为，有人拿到恢复码后把第二因素换成了自己的（审计日志 factor 为 recovery 的「recovery codes renewed」「two-step rebind」记录写明账号），请确认本人，否则重置其两步验证与口令 / the recovery codes were renewed or the authenticator rebound %v times on a recovery code's proof: unless the owner did it, whoever had a recovery code made the second factor theirs (the audit log's \"recovery codes renewed\" and \"two-step rebind\" records with factor recovery name the account): ask the owner, else reset its two-step verification and password", SeverityWarning},
+}
+
 func (s *GatewaySource) Check(ctx context.Context, now time.Time, _ Rules) ([]Condition, error) {
 	var out []Condition
-	gws, err := Gateways(ctx, s.Reader, s.ControllerName)
-	if err != nil {
-		return nil, err
+	var gws []gatewayv1.Gateway
+	if s.Reader != nil {
+		var err error
+		if gws, err = Gateways(ctx, s.Reader, s.ControllerName); err != nil {
+			return nil, err
+		}
 	}
 	for _, g := range gws {
 		c := meta.FindStatusCondition(g.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
@@ -124,6 +147,15 @@ func (s *GatewaySource) Check(ctx context.Context, now time.Time, _ Rules) ([]Co
 	for _, f := range fams {
 		byName[f.GetName()] = f
 	}
+	if s.Expected != nil {
+		connected := byGateway(byName["mxwaf_xds_connected_proxies"], true)
+		for _, gw := range s.Expected() {
+			if connected[gw] <= 0 {
+				out = append(out, Condition{Category: CategoryGateway, Scope: gw + " (connected)", Severity: SeverityCritical,
+					Summary: "网关没有代理连上控制面 / no proxy of the gateway is connected to the control plane", For: 2 * time.Minute, Platform: true, Kind: KindProgrammed})
+			}
+		}
+	}
 	for _, g := range gauges {
 		for gw, v := range byGateway(byName[g.metric], false) {
 			if v > 0 {
@@ -147,6 +179,21 @@ func (s *GatewaySource) Check(ctx context.Context, now time.Time, _ Rules) ([]Co
 				out = append(out, Condition{Category: CategoryGateway, Scope: gw + " (" + shortName(c.metric) + ")", Severity: c.severity,
 					Summary: fmt.Sprintf(c.summary, inc, inc), Metric: c.metric, Platform: s.platformKey(gw), Kind: shortName(c.metric)})
 			}
+		}
+	}
+	for _, c := range platformCounters {
+		f := byName[c.metric]
+		if f == nil {
+			continue
+		}
+		v := 0.0
+		for _, m := range f.GetMetric() {
+			v += m.GetCounter().GetValue()
+		}
+		seen[c.metric] = true
+		if inc := s.increase(c.metric, now, v); inc > 0 {
+			out = append(out, Condition{Category: CategoryGateway, Scope: "control plane (" + shortName(c.metric) + ")", Severity: c.severity,
+				Summary: fmt.Sprintf(c.summary, inc, inc), Metric: c.metric, Platform: true, Kind: shortName(c.metric)})
 		}
 	}
 	for k := range s.samples {
@@ -179,6 +226,10 @@ func (s *GatewaySource) increase(k string, now time.Time, v float64) float64 {
 // platformKey says whether a gateway as the metrics name it, namespace.name
 // or namespace/name, is in the platform's namespace.
 func (s *GatewaySource) platformKey(gw string) bool {
+	if s.Expected != nil {
+		// A host has no tenants: every gateway is the platform's.
+		return true
+	}
 	if s.PlatformNamespace == "" {
 		return false
 	}
@@ -231,13 +282,26 @@ type CertificateSource struct {
 	PlatformNamespace string
 	// Files are the control plane's own certificates (xDS, API), by name.
 	Files map[string]string
-	Every time.Duration
+	// Listed, on a host where there are no Gateway objects (Reader nil),
+	// gives the certificates the file in effect names, read from disk as
+	// Files are; each is the platform's, and counted for its gateway.
+	Listed func() []ListedCertificate
+	Every  time.Duration
 
 	mu     sync.Mutex
 	at     time.Time
 	last   *CertificateList
 	failed time.Time
 	err    error
+}
+
+// ListedCertificate is a certificate a host's file names: its listener's
+// gateway (namespace/name), its name there, and where it is on disk.
+type ListedCertificate struct {
+	Gateway, Namespace, Name, Path string
+	// PEM, when set, is the certificate in effect, read in place of Path:
+	// what the gateway serves, not what a file holds now.
+	PEM []byte
 }
 
 // CertificateList is what one read found: the certificates, those each
@@ -421,7 +485,7 @@ func (s *CertificateSource) read(ctx context.Context) (CertificateList, error) {
 	sort.Strings(names)
 	for _, n := range names {
 		c := Certificate{File: n, Platform: true}
-		b, err := os.ReadFile(s.Files[n])
+		b, err := readCertFile(s.Files[n])
 		if err != nil {
 			c.Problem = CertificateMissing
 		} else {
@@ -430,6 +494,22 @@ func (s *CertificateSource) read(ctx context.Context) (CertificateList, error) {
 		out = append(out, c)
 	}
 	if s.Reader == nil {
+		if s.Listed != nil {
+			for _, l := range s.Listed() {
+				c := Certificate{Namespace: l.Namespace, Name: l.Name, Gateways: []string{l.Gateway}, GatewaysTotal: 1, Platform: true}
+				b, err := l.PEM, error(nil)
+				if b == nil {
+					b, err = readCertFile(l.Path)
+				}
+				if err != nil || len(b) == 0 {
+					c.Problem = CertificateMissing
+				} else {
+					c.leaf(b)
+				}
+				by[l.Gateway] = append(by[l.Gateway], len(out))
+				out = append(out, c)
+			}
+		}
 		return CertificateList{Items: out, byGateway: by}, nil
 	}
 	gws, err := Gateways(ctx, s.Reader, s.ControllerName)
@@ -615,4 +695,31 @@ func (s *EventLossSource) Check(ctx context.Context, _ time.Time, _ Rules) ([]Co
 		out = append(out, Condition{Category: CategoryEvents, Scope: scope, Severity: l.severity, Summary: l.summary, For: 10 * time.Minute, Platform: p.Gateway == "", Kind: p.Code})
 	}
 	return out, nil
+}
+
+// maxCertFile bounds a certificate file read for its expiry.
+const maxCertFile = 1 << 20
+
+// readCertFile reads a certificate file that is a regular file of at
+// most maxCertFile: a FIFO or a device put in its place does not hang or
+// fill the reader (review L-6). Links are followed, as certificates are
+// often reached through one.
+func readCertFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxCertFile {
+		return nil, fmt.Errorf("%s: not a regular file of at most %d bytes", path, maxCertFile)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxCertFile+1))
+	if err == nil && len(b) > maxCertFile {
+		err = fmt.Errorf("%s: longer than %d bytes", path, maxCertFile)
+	}
+	return b, err
 }

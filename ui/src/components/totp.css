@@ -1,0 +1,27 @@
+/* Two-step verification setup: shared by the sign-in page and the console, written against
+   tokens.css only, since the sign-in page has no component library. */
+.totp { display: grid; gap: 14px; font-size: 13px; }
+.totp-steps { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--text-2); }
+.totp-qr { justify-self: center; width: 196px; height: 196px; display: grid; place-items: center; border-radius: 12px; border: 1px solid var(--border); background: #fff; padding: 6px; }
+.totp-qr svg { width: 100%; height: 100%; display: block; }
+.totp-wait { background: linear-gradient(90deg, var(--surface-2), var(--surface-3), var(--surface-2)); background-size: 200% 100%; animation: totp-shine 1.2s linear infinite; }
+@keyframes totp-shine { to { background-position: -200% 0; } }
+.totp-secret { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: 8px; }
+.totp-secret code { font-size: 13px; letter-spacing: 0.04em; word-break: break-all; user-select: all; }
+.totp-faint { color: var(--text-3); font-size: 12px; margin: 0; text-align: center; }
+.totp-field { display: grid; gap: 6px; font-weight: 500; }
+.totp-field input { height: 42px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font-size: 18px; letter-spacing: 0.3em; text-align: center; outline: none; }
+.totp-field input:focus { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.totp-primary { height: 40px; border: 0; border-radius: 8px; background: var(--brand); color: #fff; font-weight: 600; cursor: pointer; }
+.totp-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+.totp-btn { height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); cursor: pointer; }
+.totp-btn:hover { border-color: var(--brand); color: var(--brand); }
+.totp-link { border: 0; background: none; padding: 0; color: var(--brand); cursor: pointer; font: inherit; }
+.totp-error { padding: 10px 12px; border-radius: 8px; background: var(--bad-bg); color: var(--text); border: 1px solid color-mix(in srgb, var(--bad) 30%, transparent); }
+.totp-lead { margin: 0; color: var(--text-2); }
+.totp-codes { margin: 0; padding: 12px 12px 12px 36px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 18px; border-radius: 10px; border: 1px dashed var(--border-strong); background: var(--surface-2); font-size: 13px; }
+.totp-row { display: flex; gap: 8px; }
+.totp-warn { margin: 0; color: var(--warn); font-size: 12px; }
+.totp-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.totp.compact .totp-qr { width: 176px; height: 176px; }
+@media (max-width: 480px) { .totp-codes { grid-template-columns: minmax(0, 1fr); } }

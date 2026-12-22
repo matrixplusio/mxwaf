@@ -131,15 +131,17 @@ func accountsCommand(args []string, stdin io.Reader, out io.Writer) int {
 		fmt.Fprintln(out, `usage: mxwaf-controlplane accounts [-dsn-file FILE] unlock NAME
        mxwaf-controlplane accounts [-dsn-file FILE] [-password-file FILE] reset-password NAME
          (the new password on standard input, or in the file)
+       mxwaf-controlplane accounts [-dsn-file FILE] reset-totp NAME
 
 unlock ends every lock on the account and its failures; reset-password also
 sets a password that must be changed at the next sign-in, and ends the
-account's sessions.`)
+account's sessions; reset-totp turns the account's two-step verification
+off, its recovery codes with it, and ends its sessions.`)
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() != 2 || !accounts.ValidName(fs.Arg(1)) || (fs.Arg(0) != "unlock" && fs.Arg(0) != "reset-password") {
+	if fs.NArg() != 2 || !accounts.ValidName(fs.Arg(1)) || (fs.Arg(0) != "unlock" && fs.Arg(0) != "reset-password" && fs.Arg(0) != "reset-totp") {
 		fs.Usage()
 		return 2
 	}
@@ -162,9 +164,12 @@ account's sessions.`)
 	}
 	defer pg.Close()
 	name := fs.Arg(1)
-	if fs.Arg(0) == "unlock" {
+	switch fs.Arg(0) {
+	case "unlock":
 		err = pg.Unlock(ctx, name)
-	} else {
+	case "reset-totp":
+		err = pg.ResetTOTP(ctx, name)
+	default:
 		from := stdin
 		if *passwordFile != "" {
 			f, ferr := os.Open(*passwordFile)
@@ -187,4 +192,19 @@ account's sessions.`)
 	}
 	fmt.Fprintf(out, "%s: done for %s\n", fs.Arg(0), name)
 	return 0
+}
+
+// loadTOTPKey reads the two-step verification key, if one is named, and
+// says why there is none otherwise: without it two-step verification is
+// unavailable, and nothing else stops.
+func loadTOTPKey(path, flagName string) (*accounts.TOTPKey, string) {
+	if path == "" {
+		return nil, "no two-step verification key is configured (" + flagName + ")"
+	}
+	k, err := accounts.LoadTOTPKey(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "two-step verification is unavailable:", err)
+		return nil, "the two-step verification key file does not read: see the control plane's log"
+	}
+	return k, ""
 }

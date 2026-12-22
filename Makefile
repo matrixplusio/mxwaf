@@ -4,7 +4,7 @@
 #   make test      提交前的完整闸门 / the full gate before a commit is merged
 #   make fmt       格式化 / format the code
 
-.PHONY: hooks fmt fmt-check lint unit go-unit leakscan size-check vuln corpus inventory inventory-check chart-check version-check test ui-check
+.PHONY: hooks fmt fmt-check lint unit go-unit leakscan size-check vuln corpus inventory inventory-check chart-check version-check test ui-check eval-check
 
 # 钩子装进 .git/hooks 而不是改 core.hooksPath：改了它会顶掉使用者全局配置的钩子。
 # Hooks are linked into .git/hooks instead of setting core.hooksPath, which
@@ -71,11 +71,12 @@ INVENTORY := controlplane/inventory/default.json
 # Writes $(1). A failing generator, or a path not replaced by the image's,
 # fails the target instead of leaving an empty file or a local path behind.
 define gen-inventory
-mkdir -p target && cargo run -q --release -p mxwaf-rules -- inventory "$(CRS_DIR)/crs-setup.conf.example" "$(CRS_DIR)/rules" deploy/crs/mxwaf-defaults.conf > target/inventory.raw
+mkdir -p target && cargo run -q --release -p mxwaf-rules -- inventory "$(CRS_DIR)/crs-setup.conf.example" deploy/crs/mxwaf-setup.conf "$(CRS_DIR)/rules" deploy/crs/mxwaf-defaults.conf > target/inventory.raw
 sed -e 's|"path":"$(CRS_DIR)/crs-setup.conf.example"|"path":"/etc/mxwaf/crs/crs-setup.conf"|' \
     -e 's|"path":"$(CRS_DIR)/rules"|"path":"/etc/mxwaf/crs/rules"|' \
+    -e 's|"path":"deploy/crs/mxwaf-setup.conf"|"path":"/etc/mxwaf/crs/mxwaf-setup.conf"|' \
     -e 's|"path":"deploy/crs/mxwaf-defaults.conf"|"path":"/etc/mxwaf/crs/mxwaf-defaults.conf"|' target/inventory.raw > $(1)
-test "$$(grep -c '^{"path":"/etc/mxwaf/crs/' $(1))" = 3 && test "$$(grep -c '^{"path":' $(1))" = 3 \
+test "$$(grep -c '^{"path":"/etc/mxwaf/crs/' $(1))" = 4 && test "$$(grep -c '^{"path":' $(1))" = 4 \
   || { echo "inventory: the source paths were not all replaced by the gateway image's" >&2; rm -f $(1); exit 1; }
 endef
 
@@ -122,7 +123,7 @@ chart-check:
 	@helm template t $(CHART) --namespace x --set $(CHART_REQUIRED) | grep -q 'resources: \["horizontalpodautoscalers"\]' \
 	  || { echo "chart-check: the control plane may not manage HorizontalPodAutoscalers" >&2; exit 1; }
 	@# No ConfigMap permission may go beyond the names listed (GatewayClass parameters among them).
-	@helm template t $(CHART) --namespace x --set $(CHART_REQUIRED),gatewayClass.parameters.serviceType=ClusterIP,gatewayClass.parameters.replicas=1,gatewayClass.parameterConfigMaps[0]=t-conformance-parameters,gateway.openapi.configMaps[0]=defs,controlplane.api.enabled=true,controlplane.api.certSecret=api,controlplane.api.ui.enabled=true,controlplane.api.ui.adminSecret=admin,eventStore.enabled=true,eventStore.postgres.existingSecret=pg,gateway.tracing.enabled=true,gateway.tracing.otlp.service=obs/collector:4317,gateway.tracing.otlp.tls.caConfigMap=collector-ca,controlplane.auth.oidcAllowedHosts[0]=idp.example.com,challenge.enabled=true > target/rbac.yaml \
+	@helm template t $(CHART) --namespace x --set $(CHART_REQUIRED),gatewayClass.parameters.serviceType=ClusterIP,gatewayClass.parameters.replicas=1,gatewayClass.parameterConfigMaps[0]=t-conformance-parameters,gateway.openapi.configMaps[0]=defs,controlplane.api.enabled=true,controlplane.api.certSecret=api,controlplane.api.ui.enabled=true,controlplane.api.ui.adminSecret=admin,controlplane.api.ui.totpKeySecret=totp,eventStore.enabled=true,eventStore.postgres.existingSecret=pg,gateway.tracing.enabled=true,gateway.tracing.otlp.service=obs/collector:4317,gateway.tracing.otlp.tls.caConfigMap=collector-ca,controlplane.auth.oidcAllowedHosts[0]=idp.example.com,challenge.enabled=true > target/rbac.yaml \
 	  || { echo "chart-check: the chart does not render with every ConfigMap permission on" >&2; exit 1; }
 	@cd controlplane && go build -o ../target/rbaccheck ./tools/rbaccheck
 	@target/rbaccheck < target/rbac.yaml \
@@ -147,6 +148,14 @@ chart-check:
 	@grep -q 'name: t-controlplane-defaults' target/rbac.yaml && grep -q -- '--defaults-configmap=t-controlplane-defaults' target/rbac.yaml \
 	  && grep -A3 '"t-controlplane-defaults"\]' target/rbac.yaml | grep -q 'verbs: \["get", "list", "watch", "update", "patch"\]' \
 	  || { echo "chart-check: the defaults ConfigMap, its Role or its flag do not render" >&2; exit 1; }
+	@# The sign-in rules: their ConfigMap, kept, a Role by that name with no create, the flags; the key from the Secret given, never generated in the output.
+	@grep -A12 'name: t-controlplane-login-security$$' target/rbac.yaml | grep -q 'helm.sh/resource-policy: keep' \
+	  && grep -q -- '--login-security-configmap=t-controlplane-login-security' target/rbac.yaml && grep -q -- '--totp-key-file=/etc/mxwaf/totp/key' target/rbac.yaml \
+	  && grep -A3 '"t-controlplane-login-security"\]' target/rbac.yaml | grep -q 'verbs: \["get", "list", "watch", "update", "patch"\]' \
+	  && grep -A3 'name: totp-key$$' target/rbac.yaml | grep -q 'secretName: "totp"' && ! grep -q 'name: t-controlplane-totp-key' target/rbac.yaml \
+	  || { echo "chart-check: the sign-in rules' ConfigMap, its Role, its flags or the key's mount do not render" >&2; exit 1; }
+	@! helm template t $(CHART) --namespace x --set $(CHART_REQUIRED),controlplane.api.enabled=true,controlplane.api.certSecret=api,controlplane.api.ui.enabled=true,controlplane.api.ui.adminSecret=admin,eventStore.enabled=true,eventStore.postgres.existingSecret=pg -s templates/controlplane.yaml >/dev/null 2>&1 \
+	  || { echo "chart-check: the UI renders without a cluster and without controlplane.api.ui.totpKeySecret" >&2; exit 1; }
 	@# The API's roles for callers' own tokens: both rendered, nothing by wildcard, no Secrets, no RBAC, and bound to no one.
 	@helm template t $(CHART) --namespace x --set $(CHART_REQUIRED),controlplane.api.enabled=true,controlplane.api.certSecret=api --show-only templates/api-roles.yaml > target/api-roles.yaml
 	@[ "$$(grep -c '^  name: t-controlplane-api-' target/api-roles.yaml)" = 2 ] \
@@ -261,5 +270,15 @@ size-check:
 ui-check:
 	cd ui && { [ -d node_modules ] || npm ci --ignore-scripts; } && npm run build && npm test
 
-test: fmt-check lint unit go-unit inventory-check chart-check version-check leakscan size-check vuln ui-check
+# 评测工具在工作区之外，产品构建不含它：引擎接口一变它会悄悄编不过，所以在这里编、查，并跑它的脚本测试。
+# The evaluation tools are outside the workspace and not part of the product
+# build: a change to the engine's interface would break them unnoticed, so
+# they are built and linted here, and their scripts tested.
+EVAL := deploy/bench/cmp/semantic-eval
+eval-check:
+	cargo fmt --manifest-path $(EVAL)/Cargo.toml -- --check
+	cargo clippy --manifest-path $(EVAL)/Cargo.toml --locked --target-dir target/semantic-eval -- -D warnings
+	python3 -I $(EVAL)/test_tools.py
+
+test: fmt-check lint unit go-unit inventory-check chart-check version-check leakscan size-check vuln ui-check eval-check
 	@echo "all checks passed"

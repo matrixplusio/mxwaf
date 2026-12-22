@@ -50,7 +50,11 @@ func (s *server) accountProblem(w http.ResponseWriter, r *http.Request, err erro
 		problem(w, r, http.StatusConflict, err.Error())
 	case errors.Is(err, accounts.ErrLastAdmin), errors.Is(err, accounts.ErrReadOnly):
 		problem(w, r, http.StatusConflict, err.Error())
-	case errors.Is(err, accounts.ErrInvalid), errors.Is(err, accounts.ErrWeakPassword):
+	case errors.Is(err, accounts.ErrWeakPassword):
+		if !writeWeakPassword(w, r, err) {
+			problem(w, r, http.StatusBadRequest, err.Error())
+		}
+	case errors.Is(err, accounts.ErrInvalid):
 		problem(w, r, http.StatusBadRequest, err.Error())
 	default:
 		s.cfg.Log.Error(err, "changing accounts", "request", requestID(r))
@@ -63,6 +67,16 @@ func (s *server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	if !s.globalAdmin(w, r) {
 		return
 	}
+	if m, ok := s.selfService(); ok {
+		list, err := m.States(r.Context())
+		if !errors.Is(err, accounts.ErrNoSelfService) {
+			if s.accountProblem(w, r, err) {
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": list})
+			return
+		}
+	}
 	list, err := s.cfg.Accounts.List(r.Context())
 	if s.accountProblem(w, r, err) {
 		return
@@ -71,7 +85,7 @@ func (s *server) listAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) createAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.globalAdmin(w, r) {
+	if !s.globalAdmin(w, r) || !s.freshlyProven(w, r) || !s.passwordRulesKnown(w, r) {
 		return
 	}
 	var body struct {
@@ -106,6 +120,9 @@ func (s *server) updateAccount(w http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusNotFound, "")
 		return
 	}
+	if !s.freshlyProven(w, r) {
+		return
+	}
 	var c accounts.Change
 	if !readJSON(w, r, maxAccountBody, &c) {
 		return
@@ -122,9 +139,14 @@ func (s *server) resetPassword(w http.ResponseWriter, r *http.Request) {
 	if !s.globalAdmin(w, r) {
 		return
 	}
+	// The name first, as on the other /accounts/{name} operations: one that
+	// can be no account is answered before anything is recorded of it.
 	name := r.PathValue("name")
 	if !accounts.ValidName(name) {
 		problem(w, r, http.StatusNotFound, "")
+		return
+	}
+	if !s.freshlyProven(w, r) || !s.passwordRulesKnown(w, r) {
 		return
 	}
 	var body struct {
@@ -155,6 +177,9 @@ func (s *server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	// it is acting in, by a click meant for another row.
 	if a, _ := accountOf(r); a.Name == name {
 		problem(w, r, http.StatusConflict, "an account cannot delete itself")
+		return
+	}
+	if !s.freshlyProven(w, r) {
 		return
 	}
 	err := s.cfg.Accounts.Delete(r.Context(), name)

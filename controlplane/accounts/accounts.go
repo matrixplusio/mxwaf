@@ -37,6 +37,12 @@ type Account struct {
 	MustChangePassword bool      `json:"mustChangePassword"`
 	Created            time.Time `json:"created"`
 	Updated            time.Time `json:"updated"`
+	// TOTPEnabled: signing in takes a code after the password.
+	TOTPEnabled bool `json:"totpEnabled"`
+	// MustEnrollTOTP: every account must use two-step verification and
+	// this one does not yet; its session can only set it up. Of a session
+	// only, false in lists.
+	MustEnrollTOTP bool `json:"mustEnrollTOTP"`
 }
 
 // GlobalAdmin says whether the account may manage accounts.
@@ -107,13 +113,18 @@ type Refused struct {
 	Reason string
 	// Locked says this failure locked the account.
 	Locked bool
+	// Suspended says this wrong code suspended the account's second step
+	// (SecondStepSuspended), and Name is that account, for the record.
+	Suspended bool
+	Name      string
 }
 
 func (r *Refused) Error() string { return ErrBadCredentials.Error() }
 
 func (r *Refused) Unwrap() error { return ErrBadCredentials }
 
-// Lifetimes of a session, and how many an account may hold.
+// Lifetimes of a session, and how many an account may hold: the built-in
+// ones (DefaultLimits), which an installation may change.
 const (
 	IdleTimeout     = 30 * time.Minute
 	AbsoluteTimeout = 12 * time.Hour

@@ -70,6 +70,10 @@ func TestPasswordPolicy(t *testing.T) {
 		"Admin123456!":                false,
 		"!Qwerty123456":               false,
 		"1qaz2wsx3edc":                false,
+		"qwertyuiopasdfgh":            false,
+		"Poiuytrewq!lkjhgf":           false,
+		"zxcvbnm,./asdfghjkl":         false,
+		"Qz7kR2pXv9tLc4Hn":            true,
 		"123456789012":                false,
 		"987654321098":                false,
 		"abcdefghijkl":                false,
@@ -89,6 +93,47 @@ func TestPasswordPolicy(t *testing.T) {
 	// A name too short to look for is not looked for.
 	if err := CheckPassword("ab", "cobalt lantern abacus"); err != nil {
 		t.Error(err)
+	}
+}
+
+// Each refusal names the rule it broke (walk 2026-12-21), and the error is
+// still ErrWeakPassword for the callers that only ask whether.
+func TestPasswordReasons(t *testing.T) {
+	for _, c := range []struct{ name, pw, reason string }{
+		{"someone", "short", WeakLength},
+		{"someone", strings.Repeat("Qz7k", 257), WeakLength},
+		{"someone", "\xff\xfe invalid utf-8 here", WeakEncoding},
+		{"admin", "Admin@20261221", WeakAccountName},
+		{"admin", "4dm1n-cobalt-lantern", WeakAccountName},
+		{"someone", "my mxwaf console key", WeakProductName},
+		{"someone", "MXW4F harbour lamp", WeakProductName},
+		{"someone", "aaaaaaaabbbbbbbb", WeakFewCharacters},
+		{"someone", "Welcome2024!!", WeakCommonWord},
+		{"someone", "P@ssw0rd!2024", WeakCommonWord},
+		{"someone", "abcdefghijkl", WeakRun},
+		{"someone", "123456789012", WeakRun},
+		{"someone", "abcxyzabcxyz", WeakRepeat},
+		{"someone", "qwertyuiopasdfgh", WeakKeyboard},
+		{"someone", "Poiuytrewq!lkjhgf", WeakKeyboard},
+		{"someone", "ABCabc-123@#", WeakRepeat},
+		{"someone", "1qaz2wsx3edc!!", WeakKeyboard},
+		{"someone", "Welcome@2026##", WeakCommonWord},
+	} {
+		err := CheckPassword(c.name, c.pw)
+		reason, min := WeakReason(err)
+		if !errors.Is(err, ErrWeakPassword) || reason != c.reason || min != MinPassword {
+			t.Errorf("%q as %s: %v, %q %d, want %q", c.pw, c.name, err, reason, min, c.reason)
+		}
+	}
+	// The shortest length in force is given back, not the built-in one.
+	if reason, min := WeakReason(CheckPasswordMin("alice", "Qz7kR2pXv9", 14)); reason != WeakLength || min != 14 {
+		t.Errorf("min: %q %d", reason, min)
+	}
+	if reason, min := WeakReason(CheckPassword("someone", "Qz7kR2pXv9tLc4Hn")); reason != "" || min != 0 {
+		t.Errorf("a good one: %q %d", reason, min)
+	}
+	if reason, _ := WeakReason(ErrSamePassword); reason != "" {
+		t.Errorf("another error: %q", reason)
 	}
 }
 
@@ -186,7 +231,7 @@ func testPG(t *testing.T) *PG {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.pool.Exec(ctx, "DROP TABLE IF EXISTS audit_log; DROP TABLE IF EXISTS login_salt; DROP TABLE IF EXISTS login_names; DROP TABLE IF EXISTS login_sources; DROP TABLE IF EXISTS login_challenges_used; DROP TABLE IF EXISTS login_keys; DROP TABLE IF EXISTS login_failures; DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS accounts"); err != nil {
+	if _, err := p.pool.Exec(ctx, "DROP TABLE IF EXISTS audit_log; DROP TABLE IF EXISTS login_salt; DROP TABLE IF EXISTS login_names; DROP TABLE IF EXISTS login_sources; DROP TABLE IF EXISTS login_challenges_used; DROP TABLE IF EXISTS login_keys; DROP TABLE IF EXISTS login_failures; DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS totp_recovery; DROP TABLE IF EXISTS login_second_steps; DROP TABLE IF EXISTS api_tokens; DROP TABLE IF EXISTS accounts"); err != nil {
 		t.Fatal(err)
 	}
 	p.Close()
@@ -219,7 +264,7 @@ func TestPGSignIn(t *testing.T) {
 	if _, err := p.ChangePassword(ctx, id, "wrong", "a new and longer one", src); !errors.As(err, &refused) {
 		t.Errorf("wrong current: %v", err)
 	}
-	if _, err := p.ChangePassword(ctx, id, first, first, src); !errors.Is(err, ErrWeakPassword) {
+	if _, err := p.ChangePassword(ctx, id, first, first, src); !errors.Is(err, ErrSamePassword) {
 		t.Errorf("same: %v", err)
 	}
 	newID, err := p.ChangePassword(ctx, id, first, "a new and longer one", src)
@@ -670,5 +715,54 @@ func TestPGBootstrapWeakFirstPassword(t *testing.T) {
 	}
 	if _, err := p.ChangePassword(ctx, id, first, "mxwaf-admin-2027", src); !errors.Is(err, ErrWeakPassword) {
 		t.Errorf("the rules at the change: %v", err)
+	}
+}
+
+// The rules an installation may set: kinds of character asked for, and the
+// pattern rules turned off. The length and the names count either way.
+func TestPasswordRules(t *testing.T) {
+	for _, c := range []struct {
+		name, pw string
+		r        PasswordRules
+		reason   string
+		classes  int
+	}{
+		{"someone", "harbourlanterncobalt", PasswordRules{Min: 12, Classes: 2}, WeakCharClasses, 2},
+		{"someone", "harbour-lantern-cobalt", PasswordRules{Min: 12, Classes: 3}, WeakCharClasses, 3},
+		{"someone", "Harbour-lantern-cobalt", PasswordRules{Min: 12, Classes: 3}, "", 0},
+		{"someone", "Harbour-lantern-c0balt", PasswordRules{Min: 12, Classes: 4}, "", 0},
+		{"someone", "港口灯笼harbourlantern", PasswordRules{Min: 12, Classes: 2}, "", 0},
+		{"someone", "harbourlanterncobalt", PasswordRules{Min: 12, Classes: 9}, WeakCharClasses, 4},
+		{"someone", "harbourlanterncobalt", PasswordRules{Min: 12, Classes: -3}, WeakCharClasses, 4},
+		// Characters that do not show make up no kind (review L-2).
+		{"someone", "Harbourlantern1\u200b", PasswordRules{Min: 12, Classes: 4}, WeakCharClasses, 4},
+		{"someone", "Harbourlantern1\x00", PasswordRules{Min: 12, Classes: 4}, WeakCharClasses, 4},
+		{"someone", "Harbourlantern1\u00a0", PasswordRules{Min: 12, Classes: 4}, WeakCharClasses, 4},
+		{"someone", "Harbour lantern1", PasswordRules{Min: 12, Classes: 4}, "", 0},
+		{"someone", "Harbourlantern1。", PasswordRules{Min: 12, Classes: 4}, "", 0},
+		// Names come before kinds: the rule the owner can see first.
+		{"alice", "alice-harbour-lantern", PasswordRules{Min: 12, Classes: 4}, WeakAccountName, 0},
+		// Pattern rules off: a common word, a run, a keyboard walk pass;
+		// the length and the names do not.
+		{"someone", "Welcome@2026##", PasswordRules{Min: 12, AllowWeak: true}, "", 0},
+		{"someone", "abcdefghijkl", PasswordRules{Min: 12, AllowWeak: true}, "", 0},
+		{"someone", "aaaaaaaaaaaa", PasswordRules{Min: 12, AllowWeak: true}, "", 0},
+		{"someone", "Welcome@2026##", PasswordRules{Min: 12}, WeakCommonWord, 0},
+		{"admin", "Admin@20261221", PasswordRules{Min: 12, AllowWeak: true}, WeakAccountName, 0},
+		{"someone", "my mxwaf key!", PasswordRules{Min: 12, AllowWeak: true}, WeakProductName, 0},
+		{"someone", "short", PasswordRules{Min: 12, AllowWeak: true}, WeakLength, 0},
+		{"someone", "nine-char", PasswordRules{Min: 4, AllowWeak: true}, WeakLength, 0},
+		// Off, the kinds asked for still count.
+		{"someone", "welcome2026!", PasswordRules{Min: 12, AllowWeak: true, Classes: 4}, WeakCharClasses, 4},
+	} {
+		err := CheckPasswordRules(c.name, c.pw, c.r)
+		reason, _ := WeakReason(err)
+		if reason != c.reason || RefusedClasses(err) != c.classes || (c.reason == "") != (err == nil) {
+			t.Errorf("%q as %s with %+v: %v, %q %d", c.pw, c.name, c.r, err, reason, RefusedClasses(err))
+		}
+	}
+	// The built-in rules are the zero value of the two that may be set.
+	if DefaultLimits.PasswordRules() != (PasswordRules{Min: MinPassword}) {
+		t.Errorf("built-in: %+v", DefaultLimits.PasswordRules())
 	}
 }

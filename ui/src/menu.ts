@@ -1,4 +1,5 @@
 import type { IconName } from "./components/icons.tsx";
+import type { Info } from "./api/types.ts";
 import { href } from "./lib/route.ts";
 
 // The console's menu, apart from the shell so that it can be tested.
@@ -9,7 +10,9 @@ export interface MenuEntry {
   en: string;
   href?: string;
   soon?: boolean;
-  children?: { key: string; zh: string; en: string; href: string; soon?: boolean }[];
+  // Not in the host edition (docs/design/host.md): shown, marked, and not followed.
+  hostless?: boolean;
+  children?: { key: string; zh: string; en: string; href?: string; soon?: boolean; hostless?: boolean }[];
 }
 
 // The menu as WAF consoles commonly organise it; mxwaf's own pages (passes, gateways) sit where
@@ -37,3 +40,21 @@ export const MENU: MenuEntry[] = [
   { key: "gateways", icon: "server", zh: "网关节点", en: "Gateways", href: href.gateways },
   { key: "settings", icon: "gear", zh: "通用设置", en: "Settings", href: href.settings() },
 ];
+
+const ACCESS_LOG: MenuEntry = { key: "access-log", icon: "inbox", zh: "访问日志", en: "Access log", href: href.accessLog };
+
+// The menu for this control plane. On a host the applications are the configuration file's
+// sites, and what the host edition does not have is marked rather than hidden, so that the
+// menu reads the same on both.
+export function menuFor(info: Pick<Info, "hostConfig" | "accessLog"> | null | undefined): MenuEntry[] {
+  if (!info?.hostConfig) return MENU;
+  const off = new Set(["room", "captcha", "auth"]);
+  // A host keeping an access log has its page, after the gateways.
+  const base = info.accessLog ? MENU.flatMap((m) => (m.key === "gateways" ? [m, ACCESS_LOG] : [m])) : MENU;
+  return base.map((m) => {
+    if (m.key === "apps") return { ...m, zh: "站点与路由", en: "Sites and routes", href: href.host() };
+    if (off.has(m.key)) return { ...m, href: undefined, hostless: true };
+    if (!m.children) return m;
+    return { ...m, children: m.children.map((c) => (off.has(c.key) ? { ...c, href: undefined, hostless: true } : c)) };
+  });
+}

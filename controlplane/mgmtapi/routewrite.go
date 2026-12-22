@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -24,7 +25,9 @@ import (
 // hostnames, path matches and Services of the route's own namespace. What
 // else a route can do (filters, other namespaces' backends, external ones,
 // timeouts) stays with kubectl, so that the API, which writes as the control
-// plane for the UI's accounts, is no wider than the wizard. The fields with
+// plane for the UI's accounts, is no wider than the wizard. The one filter
+// is the wizard's "HTTP to HTTPS" route: a single rule that answers with a
+// 301 to https and nothing else, on an HTTP listener (guardRoute). The fields with
 // a default the API server fills in take only that default, so a route
 // written here reads back as one the API can replace.
 type wizardRoute struct {
@@ -44,7 +47,32 @@ type wizardParent struct {
 
 type wizardRule struct {
 	Matches     []wizardMatch   `json:"matches,omitempty"`
-	BackendRefs []wizardBackend `json:"backendRefs"`
+	Filters     []wizardFilter  `json:"filters,omitempty"`
+	BackendRefs []wizardBackend `json:"backendRefs,omitempty"`
+}
+
+// wizardFilter is a RequestRedirect that changes the scheme to https and
+// nothing else: the host and path stay the request's, already checked by
+// the guards (mxwaf-guard-bad-authority), so it sends nobody elsewhere.
+type wizardFilter struct {
+	Type            string          `json:"type"`
+	RequestRedirect *wizardRedirect `json:"requestRedirect,omitempty"`
+}
+
+type wizardRedirect struct {
+	Scheme     *string `json:"scheme,omitempty"`
+	StatusCode *int    `json:"statusCode,omitempty"`
+}
+
+// redirects: the route is the wizard's HTTP-to-HTTPS one (its rules all
+// filters, wizardProblems saying whether they are right).
+func (rt wizardRoute) redirects() bool {
+	for _, r := range rt.Rules {
+		if len(r.Filters) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type wizardMatch struct {
@@ -115,6 +143,9 @@ func wizardProblems(rt wizardRoute) []string {
 	if len(rt.Rules) < 1 || len(rt.Rules) > maxWizardRules {
 		add("rules: 1 to %d", maxWizardRules)
 	}
+	if rt.redirects() {
+		return append(out, redirectProblems(rt)...)
+	}
 	for i, rule := range rt.Rules {
 		if len(rule.Matches) > maxWizardMatches {
 			add("rules[%d].matches: at most %d", i, maxWizardMatches)
@@ -151,6 +182,44 @@ func wizardProblems(rt wizardRoute) []string {
 		}
 	}
 	return out
+}
+
+// redirectProblems: one rule for every path (as the API server defaults
+// none), one RequestRedirect to https with 301, no backends; named
+// hostnames, so it takes no other site's plain requests; a listener named,
+// so that the guard can tell it is HTTP.
+func redirectProblems(rt wizardRoute) []string {
+	var out []string
+	add := func(s string) { out = append(out, s) }
+	if len(rt.Rules) != 1 {
+		add("rules: a redirect to HTTPS is one rule")
+		return out
+	}
+	r := rt.Rules[0]
+	if len(r.BackendRefs) > 0 {
+		add("rules[0]: a redirect to HTTPS has no backendRefs")
+	}
+	if len(r.Matches) > 1 || len(r.Matches) == 1 && !everyPath(r.Matches[0]) {
+		add("rules[0].matches: a redirect to HTTPS takes every path (PathPrefix /)")
+	}
+	if len(r.Filters) != 1 || r.Filters[0].Type != "RequestRedirect" || r.Filters[0].RequestRedirect == nil {
+		add("rules[0].filters: one RequestRedirect")
+	} else if d := r.Filters[0].RequestRedirect; d.Scheme == nil || *d.Scheme != "https" || d.StatusCode == nil || *d.StatusCode != 301 {
+		add("rules[0].filters: the redirect is scheme https, statusCode 301")
+	}
+	if len(rt.Hostnames) == 0 {
+		add("hostnames: a redirect to HTTPS names its hostnames")
+	}
+	for _, p := range rt.ParentRefs {
+		if p.SectionName == nil || p.Port != nil {
+			add("parentRefs: a redirect to HTTPS names its HTTP listener (sectionName), without port")
+		}
+	}
+	return out
+}
+
+func everyPath(m wizardMatch) bool {
+	return m.Path != nil && (m.Path.Type == nil || *m.Path.Type == string(gatewayv1.PathMatchPathPrefix)) && m.Path.Value != nil && *m.Path.Value == "/"
 }
 
 func truncate(s string, n int) string {
@@ -213,7 +282,13 @@ func reach(rt wizardRoute, ns string) string {
 // a create whose name policies already target with
 // settings of their own (left over, they would apply unseen). For accounts
 // also: a Gateway in a namespace the account does not see, and the
-// cluster's own kube-* namespaces.
+// cluster's own kube-* namespaces. A redirect to HTTPS goes on an HTTP
+// listener of a Gateway that has an HTTPS one on 443; it and a route of
+// the same namespace on another port of that Gateway take different
+// connections, so their hostnames may be the same (the HTTPS route and its
+// redirect), and only such routes that may take the redirect's port count
+// against it (portApart). Another namespace's routes count on the whole
+// Gateway, as for any route.
 func guardRoute(r *http.Request, g guardContext, ns, name string, spec []byte) (int, string) {
 	rd := g.rd
 	var rt wizardRoute
@@ -234,6 +309,32 @@ func guardRoute(r *http.Request, g guardContext, ns, name string, spec []byte) (
 		}
 		if !acct.Sees(gwNS) {
 			return http.StatusForbidden, "the Gateway is in a namespace this account does not see"
+		}
+	}
+	// The Gateway, read when a redirect is in play; nil when it cannot be,
+	// which counts every route of it against every other, as before.
+	var gw *gatewayv1.Gateway
+	gwRead := false
+	readGateway := func() *gatewayv1.Gateway {
+		if !gwRead {
+			gwRead = true
+			var g gatewayv1.Gateway
+			if rd.Get(r.Context(), client.ObjectKey{Namespace: gwNS, Name: gwName}, &g) == nil {
+				gw = &g
+			}
+		}
+		return gw
+	}
+	if rt.redirects() {
+		// One answer for every way it fails, so that a caller learns
+		// nothing of a Gateway's listeners it may not read (review L-1).
+		// The redirect names no port, so it goes to 443 (review M-1).
+		g := readGateway()
+		l := listenerNamed(g, rt.ParentRefs[0].SectionName)
+		if l == nil || l.Protocol != gatewayv1.HTTPProtocolType || !slices.ContainsFunc(g.Spec.Listeners, func(l gatewayv1.Listener) bool {
+			return l.Protocol == gatewayv1.HTTPSProtocolType && l.Port == 443
+		}) {
+			return http.StatusConflict, "a redirect to HTTPS goes on an HTTP listener of a Gateway with an HTTPS listener on port 443"
 		}
 	}
 	others, err := otherRoutes(r, rd)
@@ -287,7 +388,11 @@ func guardRoute(r *http.Request, g guardContext, ns, name string, spec []byte) (
 		if o.kind == "HTTPRoute" && o.ns == ns && o.name == name {
 			continue
 		}
+		// A redirect has no Services to share (review L-2).
 		for _, svc := range o.services {
+			if len(services) == 0 {
+				break
+			}
 			shared := services[svc]
 			if !shared {
 				theirs, err := pods.read(svc)
@@ -309,6 +414,12 @@ func guardRoute(r *http.Request, g guardContext, ns, name string, spec []byte) (
 			}
 		}
 		if !o.attachedTo(gwNS, gwName) {
+			continue
+		}
+		// Only the namespace's own routes stand apart by port: another
+		// tenant's HTTPS-only name is not to be taken on port 80, nor its
+		// redirect's users caught on 443 (review H-1, H-2).
+		if o.ns == ns && (rt.redirects() || o.redirects) && portApart(readGateway(), rt.ParentRefs[0], rt.redirects(), o, gwNS, gwName) {
 			continue
 		}
 		if hostnamesOverlap(rt.Hostnames, o.hostnames) {
@@ -336,7 +447,75 @@ type otherRoute struct {
 	hostnames      []gatewayv1.Hostname
 	// services are namespace/name of the Services it sends to.
 	services []string
+	// redirects: an HTTPRoute whose every rule redirects and none has a
+	// backend, which takes traffic only to send it elsewhere.
+	redirects bool
 }
+
+func listenerNamed(g *gatewayv1.Gateway, section *string) *gatewayv1.Listener {
+	if g == nil || section == nil {
+		return nil
+	}
+	for i := range g.Spec.Listeners {
+		if string(g.Spec.Listeners[i].Name) == *section {
+			return &g.Spec.Listeners[i]
+		}
+	}
+	return nil
+}
+
+// portApart: of the new route and another on the same Gateway, one a
+// redirect, the redirect takes its listener's port only, and the other
+// none of it. Anything not known for sure (no Gateway, a listener not
+// found, a route on every listener) is not apart.
+func portApart(g *gatewayv1.Gateway, mine wizardParent, mineRedirects bool, o otherRoute, gwNS, gwName string) bool {
+	if g == nil {
+		return false
+	}
+	takes := func(section *string, port *int32, p gatewayv1.PortNumber) bool {
+		if section != nil {
+			l := listenerNamed(g, section)
+			return l == nil || l.Port == p
+		}
+		return port == nil || gatewayv1.PortNumber(*port) == p
+	}
+	var theirs []gatewayv1.ParentReference
+	for _, p := range o.parents {
+		pns := o.ns
+		if p.Namespace != nil {
+			pns = string(*p.Namespace)
+		}
+		if (p.Kind == nil || *p.Kind == "Gateway") && pns == gwNS && string(p.Name) == gwName {
+			theirs = append(theirs, p)
+		}
+	}
+	if mineRedirects {
+		l := listenerNamed(g, mine.SectionName)
+		if l == nil {
+			return false
+		}
+		for _, p := range theirs {
+			var port *int32
+			if p.Port != nil {
+				port = new32(int32(*p.Port))
+			}
+			if takes((*string)(p.SectionName), port, l.Port) {
+				return false
+			}
+		}
+		return true
+	}
+	// The other redirects: each of its listeners against the new route.
+	for _, p := range theirs {
+		l := listenerNamed(g, (*string)(p.SectionName))
+		if l == nil || takes(mine.SectionName, mine.Port, l.Port) {
+			return false
+		}
+	}
+	return len(theirs) > 0
+}
+
+func new32(v int32) *int32 { return &v }
 
 func (o otherRoute) attachedTo(gwNS, gwName string) bool {
 	for _, p := range o.parents {
@@ -355,6 +534,9 @@ func otherRoutes(r *http.Request, rd client.Reader) ([]otherRoute, error) {
 	var out []otherRoute
 	add := func(kind string, o client.Object, parents []gatewayv1.ParentReference, hostnames []gatewayv1.Hostname) {
 		or := otherRoute{kind: kind, ns: o.GetNamespace(), name: o.GetName(), parents: parents, hostnames: hostnames}
+		if h, ok := o.(*gatewayv1.HTTPRoute); ok {
+			or.redirects = onlyRedirects(h)
+		}
 		for _, svc := range kube.RouteServices(o) {
 			or.services = append(or.services, svc.Namespace+"/"+svc.Name)
 		}
@@ -393,6 +575,15 @@ func otherRoutes(r *http.Request, rd client.Reader) ([]otherRoute, error) {
 		add("TCPRoute", &cs.Items[i], nil, nil)
 	}
 	return out, nil
+}
+
+func onlyRedirects(h *gatewayv1.HTTPRoute) bool {
+	for _, r := range h.Spec.Rules {
+		if len(r.BackendRefs) > 0 || !slices.ContainsFunc(r.Filters, func(f gatewayv1.HTTPRouteFilter) bool { return f.Type == gatewayv1.HTTPRouteFilterRequestRedirect }) {
+			return false
+		}
+	}
+	return len(h.Spec.Rules) > 0
 }
 
 // leftoverPolicies: a WAF or access policy already aimed at the name, with

@@ -79,6 +79,25 @@ type GatewayPolicySpec struct {
 	// +kubebuilder:validation:Maximum=10000000
 	// +optional
 	MaxConnections *int64 `json:"maxConnections,omitempty"`
+	// Location is where the Gateway's sites are, for the dashboard's map;
+	// it changes nothing the Gateway does.
+	// +optional
+	Location *SiteLocation `json:"location,omitempty"`
+}
+
+// SiteLocation is a named point. Degrees are text: Kubernetes objects carry
+// no floating point numbers.
+type SiteLocation struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Name string `json:"name"`
+	// +kubebuilder:validation:Pattern=`^[A-Z]{2}$`
+	// +optional
+	Country string `json:"country,omitempty"`
+	// +kubebuilder:validation:Pattern=`^-?[0-9]{1,2}(\.[0-9]{1,6})?$`
+	Lat string `json:"lat"`
+	// +kubebuilder:validation:Pattern=`^-?[0-9]{1,3}(\.[0-9]{1,6})?$`
+	Lon string `json:"lon"`
 }
 
 // ListenerSpec is the listener parameters, as a GatewayPolicy, a class's

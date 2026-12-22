@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"golang.org/x/net/netutil"
 
 	"github.com/matrixplusio/mxwaf/controlplane/eventstore"
+	"github.com/matrixplusio/mxwaf/controlplane/retention"
 	"github.com/matrixplusio/mxwaf/controlplane/traffic"
 	"github.com/matrixplusio/mxwaf/controlplane/version"
 	"github.com/matrixplusio/mxwaf/controlplane/xds"
@@ -29,6 +32,7 @@ import (
 
 type options struct {
 	listen, cert, key, clientCA, dsnFile, metrics, readerRole string
+	retentionFile                                             string
 	queueEvents, writers, batch, replicas                     int
 	queueBytes, maxBytes                                      int64
 	retention                                                 time.Duration
@@ -62,6 +66,7 @@ func main() {
 	flag.IntVar(&o.writers, "writers", 2, "batches written at once")
 	flag.IntVar(&o.batch, "batch", 2000, "events in one write at most")
 	flag.DurationVar(&o.retention, "retention", 7*24*time.Hour, "how long events are kept, in whole hours from 1h to 8760h; partitions go by the hour, so an event can stay up to about an hour longer")
+	flag.StringVar(&o.retentionFile, "retention-file", "", "on a host: the control plane's retention settings file, mode 0600 and of this service's user, read at each round of deletion; a retention set there replaces -retention. While it cannot be read no event is deleted by age")
 	flag.Int64Var(&o.maxBytes, "max-bytes", 16<<30, "size of the events at most; once reached, new events are dropped and counted until retention frees room. 0 for no limit, which needs -max-rate. Leave room above it in the volume")
 	flag.Float64Var(&o.maxRate, "max-bytes-per-second", 0, "bytes of events per second from all gateways together; beyond, events are dropped and counted. 0 for what fills -max-bytes in -retention")
 	flag.Float64Var(&o.perGateway, "per-gateway-bytes-per-second", 0, "bytes of events per second one gateway may send; 0 for half of -max-bytes-per-second")
@@ -138,17 +143,25 @@ func run(log *slog.Logger, o options) error {
 	}
 	t.rate /= float64(o.replicas)
 	t.perGateway /= float64(o.replicas)
+	if o.retentionFile != "" && (!filepath.IsAbs(o.retentionFile) || filepath.Clean(o.retentionFile) != o.retentionFile) {
+		return errors.New("-retention-file is an absolute, clean path")
+	}
 	if o.maxBytes == 0 && o.maxRate == 0 {
 		return errors.New("-max-bytes 0 needs -max-bytes-per-second: nothing else would bound what is written")
 	}
-	if o.maxRate == 0 {
-		o.maxRate = eventstore.DefaultRate(o.maxBytes, o.retention)
+	// The rates for a retention: given ones stay, a default one fills
+	// -max-bytes in the retention in effect, which a host's settings file
+	// can change while the store runs.
+	rates := func(keep time.Duration) (total, perGateway float64) {
+		total, perGateway = o.maxRate, o.perGateway
+		if total == 0 {
+			total = eventstore.DefaultRate(o.maxBytes, keep)
+		}
+		if perGateway == 0 {
+			perGateway = total / 2
+		}
+		return total / float64(o.replicas), perGateway / float64(o.replicas)
 	}
-	if o.perGateway == 0 {
-		o.perGateway = o.maxRate / 2
-	}
-	o.maxRate /= float64(o.replicas)
-	o.perGateway /= float64(o.replicas)
 	tlsConfig, err := xds.TLSConfig(o.cert, o.key, o.clientCA)
 	if err != nil {
 		return err
@@ -225,11 +238,55 @@ func run(log *slog.Logger, o options) error {
 		replica = fmt.Sprintf("pid-%d-%d", os.Getpid(), time.Now().UnixNano())
 	}
 	ships := eventstore.NewShips(reg)
+	var retentionNow func() (time.Duration, bool)
+	if o.retentionFile != "" {
+		src := &retention.Source{Path: o.retentionFile, Warn: func(err error) {
+			log.Warn("the retention settings cannot be read; no event is deleted by age until they can", "error", err)
+		}}
+		retentionNow = func() (time.Duration, bool) {
+			set, ok := src.Read()
+			if !ok {
+				return -1, false
+			}
+			return set.Events()
+		}
+	}
+	keep := o.retention
+	if retentionNow != nil {
+		if d, set := retentionNow(); set {
+			keep = d
+		}
+	}
+	// What the traffic API bounds queries by, from the start: written as
+	// the store opens, before its first round (review L-B).
+	if trafficOptions != nil {
+		trafficOptions.EventRetention = keep
+	}
+	total, perGateway := rates(keep)
+	// What the start log shows; total and perGateway are the maintenance
+	// loop's after this.
+	startTotal, startPerGateway := total, perGateway
+	ingest := &eventstore.Ingest{Metrics: metrics, Log: log, KeepDetail: o.keepDetail, KeepAll: o.keepAll, PerGateway: perGateway, BlockedShare: o.blockedShare, Total: eventstore.NewBudget(total, o.blockedShare),
+		SummaryPerGateway: t.perGateway, SummaryTotal: eventstore.NewBudget(t.rate, 0), Ships: ships}
+	var onRetention func(time.Duration)
+	if o.maxRate == 0 || o.perGateway == 0 {
+		// Maintenance runs from more than one loop.
+		var mu sync.Mutex
+		onRetention = func(keep time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			if now, per := rates(keep); now != total || per != perGateway {
+				ingest.SetRates(now, per)
+				log.Info("event rates follow the retention", "retention", keep, "bytesPerSecond", now, "perGatewayBytesPerSecond", per)
+				total, perGateway = now, per
+			}
+		}
+	}
 	var st *eventstore.Store
 	for {
 		open, cancel := context.WithTimeout(signalled, 30*time.Second)
 		st, err = eventstore.Open(open, cfg.Copy(), eventstore.Options{QueueEvents: o.queueEvents, QueueBytes: o.queueBytes, BatchSize: o.batch,
-			FlushEvery: 200 * time.Millisecond, Writers: o.writers, Retention: o.retention, MaxBytes: o.maxBytes, PassesStopAt: o.passesStopAt, MaintainTick: time.Minute, ReaderRole: o.readerRole,
+			FlushEvery: 200 * time.Millisecond, Writers: o.writers, Retention: o.retention, RetentionNow: retentionNow, OnRetention: onRetention, MaxBytes: o.maxBytes, PassesStopAt: o.passesStopAt, MaintainTick: time.Minute, ReaderRole: o.readerRole,
 			Traffic: trafficOptions, Status: reg, Replica: replica, Ships: ships}, metrics, log)
 		cancel()
 		if err == nil {
@@ -256,8 +313,8 @@ func run(log *slog.Logger, o options) error {
 		st.Run(writeCtx)
 	}()
 
-	srv := &http.Server{Handler: &eventstore.Ingest{Store: st, Metrics: metrics, Log: log, KeepDetail: o.keepDetail, KeepAll: o.keepAll, PerGateway: o.perGateway, BlockedShare: o.blockedShare, Total: eventstore.NewBudget(o.maxRate, o.blockedShare),
-		SummaryPerGateway: t.perGateway, SummaryTotal: eventstore.NewBudget(t.rate, 0), Ships: ships},
+	ingest.Store = st
+	srv := &http.Server{Handler: ingest,
 		TLSConfig: tlsConfig, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8 << 10,
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug)}
@@ -266,7 +323,7 @@ func run(log *slog.Logger, o options) error {
 		return err
 	}
 	lis = netutil.LimitListener(lis, 4096)
-	log.Info("mxwaf eventstore", "version", version.Version, "listen", o.listen, "retention", o.retention, "maxBytes", o.maxBytes, "bytesPerSecond", o.maxRate, "perGatewayBytesPerSecond", o.perGateway, "keepDetail", o.keepDetail)
+	log.Info("mxwaf eventstore", "version", version.Version, "listen", o.listen, "retention", o.retention, "maxBytes", o.maxBytes, "bytesPerSecond", startTotal, "perGatewayBytesPerSecond", startPerGateway, "keepDetail", o.keepDetail)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.ServeTLS(lis, "", "") }()
 	select {

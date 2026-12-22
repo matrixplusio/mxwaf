@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -25,6 +26,9 @@ type PG struct {
 	keys              keyCache
 	salt              saltCache
 	swept             sweepClock
+	limits            limitsRef
+	// totp seals the two-step secrets; nil while no key was given.
+	totp atomic.Pointer[TOTPKey]
 }
 
 const schema = `
@@ -117,6 +121,49 @@ ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS target text NOT NULL DEFAULT '';
 ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS class text NOT NULL DEFAULT 'normal';
 CREATE INDEX IF NOT EXISTS audit_log_time ON audit_log (time DESC, id DESC);
 CREATE INDEX IF NOT EXISTS audit_log_class ON audit_log (class, id);
+-- Two-step verification (totp.go), added after the first release: the
+-- secret sealed with the key file's key, the last step a code was taken
+-- for (none is taken twice), and a secret being set up until its first
+-- code.
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_secret bytea;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_last_step bigint NOT NULL DEFAULT 0;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_pending bytea;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_pending_expires timestamptz;
+-- Wrong codes in a row from any source, and the second step suspended
+-- until when past MaxSecondStepFailures: the per-source lock alone lets
+-- many sources guess at once.
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS second_step_failures integer NOT NULL DEFAULT 0;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS second_step_suspended_until timestamptz;
+-- Digests of the single-use recovery codes; one goes when it is used.
+CREATE TABLE IF NOT EXISTS totp_recovery (
+	account text NOT NULL REFERENCES accounts (name) ON DELETE CASCADE,
+	digest  bytea NOT NULL,
+	PRIMARY KEY (account, digest)
+);
+-- A right password waiting for its code: the token's digest, bound to the
+-- account and the source, used once.
+CREATE TABLE IF NOT EXISTS login_second_steps (
+	id      bytea PRIMARY KEY,
+	account text NOT NULL REFERENCES accounts (name) ON DELETE CASCADE,
+	source  text NOT NULL,
+	created timestamptz NOT NULL,
+	expires timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS login_second_steps_account ON login_second_steps (account, created);
+CREATE INDEX IF NOT EXISTS login_second_steps_expires ON login_second_steps (expires);
+-- Self-service and account management (selfservice.go), added after the
+-- first release: the last sign-in for the account list; where a session
+-- was opened from, for its owner's list; and until when it counts as
+-- freshly proven, for the operations that ask for it. Rows from before
+-- have them empty.
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_signin timestamptz;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_signin_source text;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS user_agent text NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS reauth_until timestamptz;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS reauth_with text NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS reauth_at timestamptz;
 `
 
 // migrateLock is the advisory lock replicas take to create the tables, so
@@ -160,7 +207,10 @@ func Open(ctx context.Context, cfg *pgxpool.Config) (*PG, error) {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(migrateLock)); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, schema)
+		if _, err := tx.Exec(ctx, schema); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, tokenSchema)
 		return err
 	})
 	if err != nil {
@@ -224,12 +274,12 @@ func (p *PG) HasAccounts(ctx context.Context) (bool, error) {
 	return any, err
 }
 
-const accountColumns = `name, role, all_namespaces, namespaces, disabled, must_change, created, updated`
+const accountColumns = `name, role, all_namespaces, namespaces, disabled, must_change, created, updated, totp_enabled`
 
 func scanAccount(row pgx.Row, extra ...any) (Account, error) {
 	var a Account
 	var role string
-	err := row.Scan(append([]any{&a.Name, &role, &a.AllNamespaces, &a.Namespaces, &a.Disabled, &a.MustChangePassword, &a.Created, &a.Updated}, extra...)...)
+	err := row.Scan(append([]any{&a.Name, &role, &a.AllNamespaces, &a.Namespaces, &a.Disabled, &a.MustChangePassword, &a.Created, &a.Updated, &a.TOTPEnabled}, extra...)...)
 	a.Role = Role(role)
 	if a.Namespaces == nil {
 		a.Namespaces = []string{}
@@ -281,7 +331,7 @@ func (p *PG) claim(ctx context.Context, name, source string, now time.Time) (boo
 	if err != nil {
 		return false, err
 	}
-	if tries > maxFailures {
+	if tries > p.limits.get().MaxFailures {
 		return false, p.lock(ctx, name, source, now)
 	}
 	return true, nil
@@ -299,8 +349,13 @@ func (p *PG) unclaim(name, source string) {
 }
 
 func (p *PG) lock(ctx context.Context, name, source string, now time.Time) error {
-	_, err := p.login.Exec(ctx, `UPDATE login_failures SET locked_until = $3, updated = $4
-		WHERE account = $1 AND source = $2 AND (locked_until IS NULL OR locked_until <= $4)`, name, source, now.Add(lockFor), now)
+	tag, err := p.login.Exec(ctx, `UPDATE login_failures SET locked_until = $3, updated = $4
+		WHERE account = $1 AND source = $2 AND (locked_until IS NULL OR locked_until <= $4)`, name, source, now.Add(p.limits.get().LockFor), now)
+	// Counted where it is set, once: tries failing at once both reach here,
+	// and only the one that found no lock sets it.
+	if err == nil && tag.RowsAffected() == 1 {
+		locks.Add(1)
+	}
 	return err
 }
 
@@ -319,7 +374,7 @@ func (p *PG) failed(_ context.Context, name, source string, now time.Time) (bool
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
-	if tries >= maxFailures {
+	if tries >= p.limits.get().MaxFailures {
 		return true, p.lock(ctx, name, source, now)
 	}
 	return false, nil
@@ -327,12 +382,22 @@ func (p *PG) failed(_ context.Context, name, source string, now time.Time) (bool
 
 // cleared ends a source's count for the account, after a right password,
 // unless it was locked meanwhile; the lock is kept, and so is its count.
+//
+// It takes the account's row first. Every transaction writing more than
+// one of an account's tables locks in one order, accounts, then
+// login_failures, login_names and login_sources, then sessions, then
+// login_second_steps, so that two of them never wait on each other: an
+// unlock or reset from the UI while the owner signs in did (review 2 N-1).
 func (p *PG) cleared(ctx context.Context, tx pgx.Tx, name, source string, now time.Time) (bool, error) {
+	if err := lockAccount(ctx, tx, name); err != nil {
+		return false, err
+	}
 	var locked *time.Time
 	err := tx.QueryRow(ctx, "SELECT locked_until FROM login_failures WHERE account = $1 AND source = $2 FOR UPDATE", name, source).Scan(&locked)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
+	afterFailureLocked()
 	if locked != nil && now.Before(*locked) {
 		return false, nil
 	}
@@ -352,6 +417,17 @@ func (p *PG) cleared(ctx context.Context, tx pgx.Tx, name, source string, now ti
 	return true, err
 }
 
+// afterFailureLocked lets a test run something while cleared holds its
+// first locks.
+var afterFailureLocked = func() {}
+
+// lockAccount takes the account's row, when there is one: the first lock
+// of a transaction that goes on to others (see cleared).
+func lockAccount(ctx context.Context, tx pgx.Tx, name string) error {
+	_, err := tx.Exec(ctx, "SELECT 1 FROM accounts WHERE name = $1 FOR UPDATE", name)
+	return err
+}
+
 // Login implements Store.
 func (p *PG) Login(ctx context.Context, name, password, source string) (Account, string, error) {
 	if !ValidName(name) || len(password) > MaxPassword {
@@ -362,8 +438,9 @@ func (p *PG) Login(ctx context.Context, name, password, source string) (Account,
 	}
 	var hash string
 	var failures int
-	a, err := scanAccount(p.login.QueryRow(ctx, "SELECT "+accountColumns+", password_hash, failures FROM accounts WHERE name = $1", name),
-		&hash, &failures)
+	var suspended *time.Time
+	a, err := scanAccount(p.login.QueryRow(ctx, "SELECT "+accountColumns+", password_hash, failures, second_step_suspended_until FROM accounts WHERE name = $1", name),
+		&hash, &failures, &suspended)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if _, err := verifyPassword(ctx, dummyHash, password); errors.Is(err, ErrBusy) {
 			return Account{}, "", err
@@ -396,15 +473,42 @@ func (p *PG) Login(ctx context.Context, name, password, source string) (Account,
 		return Account{}, "", err
 	}
 	if !right {
-		locked, err := p.failed(ctx, name, source, now)
-		if err != nil {
-			return Account{}, "", err
-		}
-		return Account{}, "", &Refused{Reason: "password", Locked: locked}
+		return Account{}, "", p.wrongPassword(ctx, name, source, now)
 	}
+	afterPasswordChecked()
 	if a.Disabled {
 		return Account{}, "", &Refused{Reason: "disabled"}
 	}
+	// A right password alone clears nothing, or knowing it would let codes
+	// be guessed without end: the try is given back, not cleared, and the
+	// second step counts its own, a wrong code being a failure.
+	if a.TOTPEnabled {
+		if p.totp.Load() == nil {
+			p.unclaim(name, source)
+			return Account{}, "", ErrTOTPUnavailable
+		}
+		// Said now, not after a code is typed: only who knows the password
+		// learns it.
+		if suspended != nil && now.Before(*suspended) {
+			p.unclaim(name, source)
+			return Account{}, "", &SecondStepSuspended{Until: *suspended}
+		}
+		token, err := p.newSecondStep(ctx, name, hash, source, now)
+		if errors.Is(err, errPasswordChanged) {
+			return Account{}, "", p.wrongPassword(ctx, name, source, now)
+		}
+		p.unclaim(name, source)
+		if err != nil {
+			return Account{}, "", err
+		}
+		return Account{}, "", &SecondStepRequired{Token: token, Expires: now.Add(secondStepFor)}
+	}
+	lim := p.limits.get()
+	if lim.RequireTOTP && p.totp.Load() == nil {
+		p.unclaim(name, source)
+		return Account{}, "", ErrTOTPRequiredUnavailable
+	}
+	a.MustEnrollTOTP = lim.RequireTOTP
 	var id string
 	err = pgx.BeginFunc(ctx, p.login, func(tx pgx.Tx) error {
 		ok, err := p.cleared(ctx, tx, name, source, now)
@@ -414,9 +518,21 @@ func (p *PG) Login(ctx context.Context, name, password, source string) (Account,
 		if !ok {
 			return &Refused{Reason: "locked"}
 		}
-		id, err = p.newSession(ctx, tx, name, now)
-		return err
+		if err := samePassword(ctx, tx, name, hash); err != nil {
+			return err
+		}
+		if err := signedIn(ctx, tx, name, source, now); err != nil {
+			return err
+		}
+		if id, err = p.newSession(ctx, tx, name, now); err != nil {
+			return err
+		}
+		return p.provenAtSignIn(ctx, tx, id, now)
 	})
+	if errors.Is(err, errPasswordChanged) {
+		// Rolled back: the try is still counted, as a wrong password's.
+		return Account{}, "", p.wrongPassword(ctx, name, source, now)
+	}
 	var refused *Refused
 	if err != nil && !errors.As(err, &refused) {
 		// The password was right: running out of time is not a failure.
@@ -428,12 +544,57 @@ func (p *PG) Login(ctx context.Context, name, password, source string) (Account,
 	return a, id, nil
 }
 
+// errPasswordChanged is a password checked against a hash no longer stored.
+var errPasswordChanged = errors.New("the password was changed meanwhile")
+
+// samePassword locks the account's row and checks that its hash is still
+// the one the password was checked against (review M-1): a change
+// committed between the check and what the sign-in writes would otherwise
+// miss the session or second-step token, and the old password outlive it.
+// Locked, a change waits for this write to commit, then ends what it
+// wrote.
+func samePassword(ctx context.Context, tx pgx.Tx, name, hash string) error {
+	var stored string
+	err := tx.QueryRow(ctx, "SELECT password_hash FROM accounts WHERE name = $1 FOR UPDATE", name).Scan(&stored)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && stored != hash {
+		return errPasswordChanged
+	}
+	return err
+}
+
+// wrongPassword records a wrong password and gives the refusal: one that
+// no longer is the account's counts as one.
+func (p *PG) wrongPassword(ctx context.Context, name, source string, now time.Time) error {
+	locked, err := p.failed(ctx, name, source, now)
+	if err != nil {
+		return err
+	}
+	return &Refused{Reason: "password", Locked: locked}
+}
+
+// afterPasswordChecked lets a test change the password between a sign-in's
+// check and what it writes.
+var afterPasswordChecked = func() {}
+
 // Unlock ends every source's lock on the account and its count in a row:
 // the way back in when only the administrator was locked, run from outside
 // the UI (mxwaf-controlplane accounts unlock).
 func (p *PG) Unlock(ctx context.Context, name string) error {
+	return p.unlock(ctx, name, true)
+}
+
+// UnlockAccount is the UI's unlock: the account's own counts and locks
+// only. The counts per source over all accounts stay (review M-1): the
+// most likely reason to unlock is a source trying many accounts, and
+// resetting its count would let it go on unchallenged.
+func (p *PG) UnlockAccount(ctx context.Context, name string) error {
+	return p.unlock(ctx, name, false)
+}
+
+func (p *PG) unlock(ctx context.Context, name string, allSources bool) error {
 	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, "UPDATE accounts SET failures = 0, last_failure = NULL WHERE name = $1", name)
+		tag, err := tx.Exec(ctx, `UPDATE accounts SET failures = 0, last_failure = NULL,
+			second_step_failures = 0, second_step_suspended_until = NULL WHERE name = $1`, name)
 		if err != nil {
 			return err
 		}
@@ -446,6 +607,9 @@ func (p *PG) Unlock(ctx context.Context, name string) error {
 		if err := p.forgetName(ctx, tx, name); err != nil {
 			return err
 		}
+		if !allSources {
+			return nil
+		}
 		// The way back in when challenges cannot be made: the sources'
 		// counts go too, for there is no telling which the administrator
 		// comes from.
@@ -454,26 +618,53 @@ func (p *PG) Unlock(ctx context.Context, name string) error {
 	})
 }
 
+// provenAtSignIn counts the sign-in that opened session id as a proof for
+// ReauthFor (ProofSignIn): it asked for the password, and the second
+// factor when the account has one, so the operations that ask for any
+// proof do not ask again right after it.
+func (p *PG) provenAtSignIn(ctx context.Context, tx pgx.Tx, id string, now time.Time) error {
+	lim := p.limits.get()
+	until := now.Add(lim.ReauthFor)
+	if end := now.Add(lim.AbsoluteTimeout); end.Before(until) {
+		until = end
+	}
+	_, err := tx.Exec(ctx, "UPDATE sessions SET reauth_until = $2, reauth_with = $3, reauth_at = $4 WHERE id = $1", digest(id), until, ProofSignIn.Method(), now)
+	return err
+}
+
 // newSession adds a session, dropping the account's oldest past the limit
 // and everybody's expired ones.
 func (p *PG) newSession(ctx context.Context, tx pgx.Tx, name string, now time.Time) (string, error) {
+	return p.openSession(ctx, tx, name, now, now)
+}
+
+// openSession is newSession for a session started at created, which is
+// when it ends by the absolute lifetime: a session replaced keeps its start.
+func (p *PG) openSession(ctx context.Context, tx pgx.Tx, name string, now, created time.Time) (string, error) {
 	id, sum, err := newSessionID()
 	if err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, "DELETE FROM sessions WHERE expires <= $1 OR last_seen <= $2", now, now.Add(-IdleTimeout)); err != nil {
+	lim := p.limits.get()
+	// By when each was made, not its expires column: the lifetimes in
+	// effect now decide, whatever they were when it was opened.
+	if _, err := tx.Exec(ctx, "DELETE FROM sessions WHERE created <= $1 OR last_seen <= $2", now.Add(-lim.AbsoluteTimeout), now.Add(-lim.IdleTimeout)); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM login_second_steps WHERE expires <= $1", now); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, "DELETE FROM login_failures WHERE updated <= $1 AND (locked_until IS NULL OR locked_until <= $2)",
 		now.Add(-failureMemory), now); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO sessions (id, account, created, last_seen, expires) VALUES ($1, $2, $3, $3, $4)`,
-		sum, name, now, now.Add(AbsoluteTimeout)); err != nil {
+	c := clientOf(ctx)
+	if _, err := tx.Exec(ctx, `INSERT INTO sessions (id, account, created, last_seen, expires, source, user_agent) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		sum, name, created, now, created.Add(lim.AbsoluteTimeout), c.Addr, c.UserAgent); err != nil {
 		return "", err
 	}
 	_, err = tx.Exec(ctx, `DELETE FROM sessions WHERE account = $1 AND id NOT IN
-		(SELECT id FROM sessions WHERE account = $1 ORDER BY created DESC LIMIT $2)`, name, maxSessions)
+		(SELECT id FROM sessions WHERE account = $1 ORDER BY created DESC LIMIT $2)`, name, lim.MaxSessions)
 	return id, err
 }
 
@@ -482,9 +673,9 @@ func (p *PG) Session(ctx context.Context, id string) (Account, error) {
 	if len(id) != sessionIDLen {
 		return Account{}, ErrNoSession
 	}
-	var lastSeen, expires time.Time
-	a, err := scanAccount(p.pool.QueryRow(ctx, `SELECT a.name, a.role, a.all_namespaces, a.namespaces, a.disabled, a.must_change, a.created, a.updated,
-			s.last_seen, s.expires FROM sessions s JOIN accounts a ON a.name = s.account WHERE s.id = $1`, digest(id)), &lastSeen, &expires)
+	var lastSeen, created time.Time
+	a, err := scanAccount(p.pool.QueryRow(ctx, `SELECT a.name, a.role, a.all_namespaces, a.namespaces, a.disabled, a.must_change, a.created, a.updated, a.totp_enabled,
+			s.last_seen, s.created FROM sessions s JOIN accounts a ON a.name = s.account WHERE s.id = $1`, digest(id)), &lastSeen, &created)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrNoSession
 	}
@@ -492,7 +683,8 @@ func (p *PG) Session(ctx context.Context, id string) (Account, error) {
 		return Account{}, err
 	}
 	now := p.now()
-	if !now.Before(expires) || now.Sub(lastSeen) >= IdleTimeout || a.Disabled {
+	lim := p.limits.get()
+	if !now.Before(created.Add(lim.AbsoluteTimeout)) || now.Sub(lastSeen) >= lim.IdleTimeout || a.Disabled {
 		_, _ = p.pool.Exec(ctx, "DELETE FROM sessions WHERE id = $1", digest(id))
 		return Account{}, ErrNoSession
 	}
@@ -501,12 +693,70 @@ func (p *PG) Session(ctx context.Context, id string) (Account, error) {
 			return Account{}, err
 		}
 	}
+	// Judged at each request, so that requiring two-step verification
+	// holds for sessions opened before.
+	a.MustEnrollTOTP = lim.RequireTOTP && !a.TOTPEnabled
 	return a, nil
 }
 
 // Logout implements Store.
 func (p *PG) Logout(ctx context.Context, id string) error {
 	_, err := p.pool.Exec(ctx, "DELETE FROM sessions WHERE id = $1", digest(id))
+	return err
+}
+
+// checkPassword checks the session's account's password before a change
+// to its sign-in, counted as a sign-in from the source, lock included: a
+// stolen session must not be a way to guess the password, nor to change
+// how the account signs in.
+func (p *PG) checkPassword(ctx context.Context, name, password, source string) error {
+	if password == "" || len(password) > MaxPassword {
+		return &Refused{Reason: "password"}
+	}
+	var hash string
+	if err := p.login.QueryRow(ctx, "SELECT password_hash FROM accounts WHERE name = $1", name).Scan(&hash); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoSession
+		}
+		return err
+	}
+	now := p.now().Truncate(time.Microsecond)
+	ok, err := p.claim(ctx, name, source, now)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if _, err := verifyPassword(ctx, hash, password); errors.Is(err, ErrBusy) {
+			return err
+		}
+		return &Refused{Reason: "locked"}
+	}
+	right, err := verifyPassword(ctx, hash, password)
+	if err != nil && !errors.Is(err, errBadHash) {
+		p.unclaim(name, source)
+		return err
+	}
+	if !right {
+		locked, err := p.failed(ctx, name, source, now)
+		if err != nil {
+			return err
+		}
+		return &Refused{Reason: "password", Locked: locked}
+	}
+	err = pgx.BeginFunc(ctx, p.login, func(tx pgx.Tx) error {
+		ok, err := p.cleared(ctx, tx, name, source, now)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return &Refused{Reason: "locked"}
+		}
+		return nil
+	})
+	var refused *Refused
+	if err != nil && !errors.As(err, &refused) {
+		p.unclaim(name, source)
+	}
 	return err
 }
 
@@ -518,11 +768,11 @@ func (p *PG) ChangePassword(ctx context.Context, id, current, next, source strin
 	if err != nil {
 		return "", err
 	}
-	if err := CheckPassword(a.Name, next); err != nil {
+	if err := CheckPasswordRules(a.Name, next, p.limits.get().PasswordRules()); err != nil {
 		return "", err
 	}
 	if current == next {
-		return "", ErrWeakPassword
+		return "", ErrSamePassword
 	}
 	var hash string
 	if err := p.login.QueryRow(ctx, "SELECT password_hash FROM accounts WHERE name = $1", a.Name).Scan(&hash); err != nil {
@@ -589,10 +839,24 @@ func (p *PG) ChangePassword(ctx context.Context, id, current, next, source strin
 		if _, err := tx.Exec(ctx, "DELETE FROM sessions WHERE account = $1", a.Name); err != nil {
 			return err
 		}
+		if err := forgetSecondSteps(ctx, tx, a.Name); err != nil {
+			return err
+		}
 		newID, err = p.newSession(ctx, tx, a.Name, now)
 		return err
 	})
 	return newID, err
+}
+
+// forgetSecondSteps, with a new password (review L-D), ends the wrong codes
+// counted and the second steps the old one opened: who guessed was told to
+// change it, and the owner's first slip after must not suspend again.
+func forgetSecondSteps(ctx context.Context, tx pgx.Tx, name string) error {
+	if _, err := tx.Exec(ctx, clearSecondStep, name); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, "DELETE FROM login_second_steps WHERE account = $1", name)
+	return err
 }
 
 // List implements Store.
@@ -641,7 +905,7 @@ func (p *PG) Create(ctx context.Context, a Account, password string) (Account, e
 	if err := validate(a); err != nil {
 		return Account{}, err
 	}
-	if err := CheckPassword(a.Name, password); err != nil {
+	if err := CheckPasswordRules(a.Name, password, p.limits.get().PasswordRules()); err != nil {
 		return Account{}, err
 	}
 	hash, err := hashPassword(ctx, password)
@@ -695,6 +959,13 @@ func (p *PG) Update(ctx context.Context, name string, c Change) (Account, error)
 		if _, err := tx.Exec(ctx, "DELETE FROM sessions WHERE account = $1", name); err != nil {
 			return err
 		}
+		// No longer one who may make API tokens: those it made go, not
+		// merely stop until it is enabled or promoted again (review L-1).
+		if !a.GlobalAdmin() {
+			if _, err := tx.Exec(ctx, "DELETE FROM api_tokens WHERE created_by = $1", name); err != nil {
+				return err
+			}
+		}
 		out = a
 		return nil
 	})
@@ -703,7 +974,7 @@ func (p *PG) Update(ctx context.Context, name string, c Change) (Account, error)
 
 // ResetPassword implements Store.
 func (p *PG) ResetPassword(ctx context.Context, name, password string) error {
-	if err := CheckPassword(name, password); err != nil {
+	if err := CheckPasswordRules(name, password, p.limits.get().PasswordRules()); err != nil {
 		return err
 	}
 	hash, err := hashPassword(ctx, password)
@@ -725,12 +996,17 @@ func (p *PG) ResetPassword(ctx context.Context, name, password string) error {
 		if err := p.forgetName(ctx, tx, name); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, "DELETE FROM sessions WHERE account = $1", name)
-		return err
+		// Sessions before second steps, the order of cleared.
+		if _, err := tx.Exec(ctx, "DELETE FROM sessions WHERE account = $1", name); err != nil {
+			return err
+		}
+		return forgetSecondSteps(ctx, tx, name)
 	})
 }
 
-// Delete implements Store; the account's sessions go with it.
+// Delete implements Store; the account's sessions go with it, and the API
+// tokens it made (review H-1): kept by its name, they would work again for
+// an account made later under that name.
 func (p *PG) Delete(ctx context.Context, name string) error {
 	return p.admins(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, "DELETE FROM accounts WHERE name = $1", name)
@@ -740,6 +1016,7 @@ func (p *PG) Delete(ctx context.Context, name string) error {
 		if tag.RowsAffected() == 0 {
 			return ErrNotFound
 		}
-		return nil
+		_, err = tx.Exec(ctx, "DELETE FROM api_tokens WHERE created_by = $1", name)
+		return err
 	})
 }

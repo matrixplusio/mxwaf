@@ -39,6 +39,24 @@ func newKeyedLimiter(perSecond float64, burst int) *keyedLimiter {
 		overflow: rate.NewLimiter(rate.Limit(perSecond), burst), now: time.Now}
 }
 
+// setRate changes the rate and burst of every key, as a rule in effect
+// changes: what a key had used stays used.
+func (k *keyedLimiter) setRate(perSecond float64, burst int) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.every == rate.Limit(perSecond) && k.burst == burst {
+		return
+	}
+	now := k.now()
+	k.every, k.burst = rate.Limit(perSecond), burst
+	for _, e := range k.keys {
+		e.lim.SetLimitAt(now, k.every)
+		e.lim.SetBurstAt(now, burst)
+	}
+	k.overflow.SetLimitAt(now, k.every)
+	k.overflow.SetBurstAt(now, burst)
+}
+
 // exhausted says whether allow would refuse, without using anything up.
 func (k *keyedLimiter) exhausted(key string) bool {
 	k.mu.Lock()

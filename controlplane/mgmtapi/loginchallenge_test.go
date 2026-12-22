@@ -1,11 +1,13 @@
 package mgmtapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"math/bits"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -263,5 +265,44 @@ func TestChallengeHoldsUnderConcurrency(t *testing.T) {
 	// asked for a challenge once the free tries are taken.
 	if store.logins > challengeAfter || n[428] == 0 || n[428]+n[429]+store.logins != 50 {
 		t.Errorf("%d passwords looked at, codes %v", store.logins, n)
+	}
+}
+
+// Walk 2026-12-21: being handed a challenge and solving it are steps of a
+// sign-in, not refusals; only wrong and replayed answers reach the
+// database's copy. Standard output keeps all four.
+func TestChallengeStepsStayOutOfTheCopy(t *testing.T) {
+	var out bytes.Buffer
+	log := NewAuditLog(NewJSONLines(&out), DefaultAuditRetention, DefaultAuditLimits, logr.Discard())
+	s := &server{cfg: Config{Audit: log, Log: logr.Discard()}}
+	r := httptest.NewRequest("POST", sessionPath, nil)
+	for _, o := range []string{"required", "passed", "invalid", "replayed"} {
+		s.recordChallenge(r, purposeSignIn, "admin", "192.0.2.1", o)
+	}
+	var copied []string
+	for len(log.queue) > 0 {
+		row := <-log.queue
+		var f map[string]any
+		_ = json.Unmarshal(row.Record, &f)
+		copied = append(copied, f["outcome"].(string))
+	}
+	if strings.Join(copied, ",") != "invalid,replayed" {
+		t.Errorf("copied %v", copied)
+	}
+	if n := strings.Count(out.String(), "sign-in challenge"); n != 4 {
+		t.Errorf("standard output has %d of 4", n)
+	}
+}
+
+// Walk 2026-12-21: a write's record says where the spec changed, never
+// what to.
+func TestWriteAuditSaysWhereItChanged(t *testing.T) {
+	var lines []string
+	s := &server{cfg: Config{Audit: recorder{&lines}, Log: logr.Discard()}}
+	r := httptest.NewRequest("PUT", "/api/v1/settings/login-security", nil)
+	s.audit(r, auditRecord{op: opReplace, resource: loginSecurityResource, before: []byte(`{"minPasswordLength":12,"idle":30}`),
+		after: []byte(`{"minPasswordLength":10,"idle":30}`)}, 200, "applied")
+	if len(lines) != 1 || !strings.Contains(lines[0], `"changes":["minPasswordLength: changed"]`) {
+		t.Errorf("%v", lines)
 	}
 }

@@ -279,7 +279,7 @@ func (g *Guard) CheckURL(raw string) (*url.URL, error) {
 		return nil, errors.New("the host must be a lower-case name, not an address")
 	}
 	if !g.Hosts.Allows(host, port) {
-		return nil, fmt.Errorf("%s:%d is not on the installation's list of alert destinations (alerting.allowedHosts): %w", host, port, ErrNotAllowed)
+		return nil, fmt.Errorf("%s:%d is not on the installation's list of alert destinations (Helm alerting.allowedHosts; on a host MXWAF_ALERTING_HOSTS): %w", host, port, ErrNotAllowed)
 	}
 	return u, nil
 }
@@ -290,7 +290,7 @@ func (g *Guard) CheckMailHost(host string, port int) error {
 		return errors.New("the host must be a lower-case name, not an address")
 	}
 	if !g.Hosts.Allows(host, uint32(port)) {
-		return fmt.Errorf("%s:%d is not on the installation's list of alert destinations (alerting.allowedHosts): %w", host, port, ErrNotAllowed)
+		return fmt.Errorf("%s:%d is not on the installation's list of alert destinations (Helm alerting.allowedHosts; on a host MXWAF_ALERTING_HOSTS): %w", host, port, ErrNotAllowed)
 	}
 	return nil
 }

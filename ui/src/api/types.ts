@@ -13,7 +13,8 @@ export interface Info {
   behaviorRate?: boolean;
   // Traffic statistics: the installation's switch, and whether the event store reads an
   // mmdb. Absent from an older control plane, read as off.
-  traffic?: { enabled: boolean; regions: boolean };
+  // switchable, on a host: /settings/traffic and /settings/geoip are there.
+  traffic?: { enabled: boolean; regions: boolean; switchable?: boolean };
   // The cluster serves AuthPolicy, and whether the installation allows sign-in providers
   // (controlplane.auth.oidcAllowedHosts). Absent from an older control plane, read as off.
   authPolicies?: boolean;
@@ -31,6 +32,18 @@ export interface Info {
   ipGroups?: boolean;
   // The installation keeps its defaults: /settings/defaults is there.
   defaults?: boolean;
+  // File mode on a host with writes on: the /host paths are there, as are accounts, the audit
+  // log, events and alerting. Absent from an older control plane, read as off.
+  hostConfig?: boolean;
+  // The sign-in rules are kept and /settings/login-security is there; two-step verification
+  // can be set up and checked (accounts on, and the control plane has its key).
+  loginSecurity?: boolean;
+  // PUT /settings/retention is there: a host started with a retention file.
+  retentionWrite?: boolean;
+  // GET /host/access-log answers: a host keeping an access log.
+  accessLog?: boolean;
+  apiTokens?: boolean;
+  twoStep?: boolean;
 }
 
 export type ReadOnlyPolicyKind = "backendpolicies" | "gatewaypolicies" | "backendtlspolicies";
@@ -281,8 +294,16 @@ export interface WizardRouteSpec {
   hostnames?: string[];
   rules: {
     matches?: { path?: { type?: "PathPrefix" | "Exact"; value?: string } }[];
-    backendRefs: { group?: string; kind?: string; name: string; port: number; weight?: number }[];
+    // Absent on the HTTP side of an HTTPS application, which only redirects.
+    backendRefs?: { group?: string; kind?: string; name: string; port: number; weight?: number }[];
+    filters?: WizardRedirectFilter[];
   }[];
+}
+
+// The one filter the wizard writes: HTTP sent on to HTTPS, host, path and query kept.
+export interface WizardRedirectFilter {
+  type: "RequestRedirect";
+  requestRedirect: { scheme: "https"; statusCode: 301 };
 }
 
 // A BackendPolicy, GatewayPolicy or BackendTLSPolicy as stored, for reading only. The spec is
@@ -318,6 +339,16 @@ export interface Gateway {
   // The proxy replicas this control plane made for it, asked for and ready; absent for
   // another installation's Gateway, in file mode, or when they could not be read.
   proxies?: { desired: number; ready: number };
+  // Where its sites are, for the dashboard's map; absent draws no point.
+  location?: SiteLocation;
+}
+
+export interface SiteLocation {
+  name: string;
+  // ISO 3166-1 alpha-2.
+  country?: string;
+  lat: number;
+  lon: number;
 }
 
 export interface RouteSummary {
@@ -546,14 +577,16 @@ export interface UninspectedEvent extends EventHead {
 export type WafEvent = DecisionEvent | UninspectedEvent;
 
 export interface EventQuery {
-  // blocked: decisions that blocked or flagged.
-  type: WafEvent["type"] | "blocked";
+  // blocked: decisions that blocked or flagged. Left out only with requestId: every kind.
+  type?: WafEvent["type"] | "blocked";
   reason?: string;
   route?: string;
   since?: string;
   until?: string;
   limit?: number;
   continue?: string;
+  // One request's events, matched exactly; lists only (counts and summaries refuse it).
+  requestId?: string;
 }
 
 // Events of a range counted by what they came to, on the server: every page's figure
@@ -714,8 +747,9 @@ export interface AuditEntry {
   name?: string;
   result: "success" | "refused" | "unknown" | "intent";
   // What the record's rate and row bound count it in: normal, refused (an authenticated caller
-  // refused), signin (refused sign-ins and their challenges).
-  class?: "normal" | "refused" | "signin";
+  // refused), signin (refused sign-ins and their challenges), read (access log searches not
+  // refused).
+  class?: "normal" | "refused" | "signin" | "read";
   status?: number;
   relaxes: boolean;
   // A write's intent and outcome share it.
@@ -739,6 +773,8 @@ export interface AuditQuery {
   operation?: "create" | "update" | "delete";
   result?: AuditEntry["result"];
   relaxes?: boolean;
+  // What it was done to, exactly: settings/login-security, host/config, ...
+  resource?: string;
   limit?: number;
   continue?: string;
 }
@@ -758,6 +794,41 @@ export interface Appearance {
   brandColor?: string;
   siteName?: string;
   poweredBy?: boolean;
+  // The text of the pages the gateway answers by itself; an absent page or field is the default.
+  pages?: Partial<Record<PageKey, PageText>>;
+}
+
+export type PageKey = "denied" | "notFound" | "badGateway" | "unavailable" | "timeout" | "noSite" | "welcome";
+
+export interface PageText {
+  title?: string;
+  message?: string;
+}
+
+export interface TrafficSwitchView {
+  enabled: boolean;
+  // What a write names; "0" while the file is missing.
+  resourceVersion: string;
+  // no-key / no-event-log come with enabled true: the switch does nothing until fixed.
+  problem?: "unreadable" | "no-key" | "no-event-log";
+}
+
+export interface GeoIPView {
+  available: boolean;
+  source: "bundled" | "download" | "upload" | "none";
+  databaseType?: string;
+  buildTime?: string;
+  size?: number;
+  sha256?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  fileName?: string;
+  // Shown, linked, wherever regions are shown, when set (the database's licence asks it).
+  attribution?: string;
+  attributionURL?: string;
+  loaded?: boolean;
+  unchanged?: boolean;
+  lastAttempt?: { time: string; kind: "download" | "upload"; ok: boolean; error?: string };
 }
 
 export interface AppearanceView {
@@ -766,7 +837,12 @@ export interface AppearanceView {
   // What a write names; empty when the ConfigMap is missing.
   resourceVersion: string;
   configMap: string;
-  problem?: "missing" | "unreadable";
+  problem?: "missing" | "unreadable" | "left-out";
+  // With left-out: the gateways still on the default look, their WAF configuration having no room for it.
+  leftOutOn?: string[];
+  // The pages a gateway answers a browser with when no error page of its own is set, built
+  // from the look, as bodies an error page may be saved as. Absent from an older control plane.
+  errorPages?: { status: number; contentType: string; body: string }[];
 }
 
 // The error pages one GatewayClass parameter ConfigMap holds; never their content.
@@ -877,16 +953,80 @@ export interface EventRetention {
   passesStopAt?: number;
   full: boolean;
   passesStopped: boolean;
+  // On a host: the stored setting cannot be read; nothing is deleted by age.
+  retentionUnreadable?: boolean;
   // Absent with traffic statistics off.
   traffic?: TrafficRetention;
 }
 
-export type AuditClass = "normal" | "refused" | "signin";
+export type AuditClass = "normal" | "refused" | "signin" | "read";
 
 export interface AuditRetention {
   retentionSeconds: number;
   classes: { class: AuditClass; rows: number | null; limit: number; oldest?: string }[];
   problem?: "not-reached" | "unreadable";
+  retentionUnreadable?: boolean;
+}
+
+// On a host: how long events and the audit records' copy are kept, in whole hours; absent
+// leaves the service's own flag.
+export interface HostRetentionSettings {
+  eventsHours?: number;
+  auditHours?: number;
+  // The access log's files: how long, the most they take (MiB), and writing paused.
+  accessLogHours?: number;
+  accessLogMaxMiB?: number;
+  accessLogOff?: boolean;
+}
+
+// On a host keeping an access log, to the audit log's readers. Counts since the control
+// plane started; a size not measured is null, never 0.
+export interface AccessLogUsage {
+  dir: string;
+  on: boolean;
+  bytes: number | null;
+  files: number | null;
+  oldestHour?: string;
+  measuredAt?: string;
+  problem?: "unknown";
+  // Hours actually kept, and whether the size bound rather than the age set it.
+  keptHours?: number;
+  limitedBySize?: boolean;
+  // The bound in effect: the setting, or less when the disk has less free.
+  effectiveMaxBytes?: number;
+  limitedBy?: "setting" | "disk";
+  diskFreeBytes?: number;
+  written: number;
+  dropped: { off?: number; "queue-full"?: number; full?: number; "write-error"?: number };
+}
+
+export interface HostRetention {
+  settings: HostRetentionSettings;
+  resourceVersion: string;
+  file: string;
+  problem?: "unreadable" | "unavailable";
+  // The access log's four are there only on a host keeping one.
+  limits: { minEventsHours: number; maxEventsHours: number; minAuditHours: number; maxAuditHours: number; minAccessLogHours?: number; maxAccessLogHours?: number; minAccessLogMiB?: number; maxAccessLogMiB?: number };
+  // What an unset field leaves, when the control plane knows it (not the event store's).
+  defaults: { auditHours?: number; accessLogHours?: number; accessLogMaxMiB?: number };
+  accessLog?: AccessLogUsage;
+}
+
+// A write that may delete for good (409 urn:mxwaf:problem:shortens); null is not known.
+export interface RetentionShorten {
+  // accessLogMaxMiB lowered or accessLogOff turned on: the hours are null, the MiB said apart.
+  field: "eventsHours" | "auditHours" | "accessLogHours" | "accessLogMaxMiB" | "accessLogOff";
+  fromMiB?: number;
+  toMiB?: number;
+  fromHours: number | null;
+  toHours: number | null;
+  // eventsHours lengthened on a size-bound store (or one with no report): it may fill. Not an
+  // estimate; the store's figures, each absent when not known.
+  fills?: boolean;
+  usedBytes?: number;
+  maxBytes?: number;
+  passesStopAt?: number;
+  defaultBytesPerSecond?: number;
 }
 
 export interface RetentionView {
@@ -895,6 +1035,8 @@ export interface RetentionView {
   eventsProblem?: "off" | "unknown";
   // Absent without the account database.
   audit?: AuditRetention;
+  // On a host only: the stored settings, changed with PUT.
+  host?: HostRetention;
 }
 
 // Worst first, as the API sorts them.
@@ -1060,6 +1202,9 @@ export interface TrafficRegions {
   items: { code: string; count: number }[];
   unknown: number;
   unresolved: number;
+  // From private addresses (such as everyone behind one VPN address): no region to find.
+  // Counted apart from unknown; absent from an older control plane.
+  internal?: number;
   coverage: TrafficCoverage;
   incomplete: string[];
 }
@@ -1263,4 +1408,239 @@ export interface QuotaView {
   namespaces: NamespaceQuota[];
   // Of the whole control plane: the platform's view alone.
   total?: QuotaUse[];
+}
+
+// The host edition's configuration file (docs/design/host.md), as /host/config serves it. The
+// document is kept whole: the console changes the fields it knows and writes back the rest as
+// it found it.
+export interface HostConfig {
+  // Null when the file is not JSON; raw then holds it.
+  document: Record<string, unknown> | null;
+  raw?: string;
+  digest: string;
+  // False when the file as it is now was refused (problem says why) and an earlier one is
+  // still in effect.
+  inEffect?: boolean;
+  problem?: string;
+  appliedAt?: string;
+}
+
+export interface HostConfigWrite {
+  document: Record<string, unknown>;
+  base: string;
+  confirmRelax?: boolean;
+  reason?: string;
+}
+
+export interface HostConfigWritten {
+  digest: string;
+  // Written but not yet delivered to the gateway; tried again at the next poll.
+  applyError?: string;
+  // What the gateways did with it (waited up to 5 seconds); absent with applyError or when
+  // nothing new was delivered.
+  proxies?: "accepted" | "refused" | "unconfirmed" | "unknown";
+}
+
+export interface HostRelaxation {
+  where: string;
+  what: string;
+}
+
+export interface HostConfigCheck {
+  problems: string[];
+  relaxations: HostRelaxation[];
+}
+
+export interface HostConfigHistoryEntry {
+  id: string;
+  time: string;
+  digest: string;
+  size: number;
+}
+
+export type HostFileKind = "certificates" | "cas";
+
+export interface HostFile {
+  name: string;
+  kind: HostFileKind;
+  // The path the configuration names: certFile (keyFile beside it) or caFile.
+  file: string;
+  keyFile?: string;
+  dnsNames?: string[];
+  subjects?: string[];
+  notAfter?: string;
+  fingerprint?: string;
+  // Listeners (gateway/listener) or backends (gateway/route/backend) of the file in effect.
+  usedBy?: string[];
+}
+
+export interface HostFileUpload {
+  certificate: string;
+  // Certificates only, required there; never read back.
+  privateKey?: string;
+  // Replacing a file the configuration in effect names: confirmed, with the reason audited.
+  confirmRelax?: boolean;
+  reason?: string;
+}
+
+// A host's API token, never its secret (management-api.yaml ApiToken).
+export interface ApiToken {
+  id: string;
+  name: string;
+  hint: string;
+  access: "read" | "write";
+  createdBy: string;
+  created: string;
+  expires: string;
+  lastUsed?: string;
+}
+
+export interface ApiTokenList {
+  // Every unexpired token, newest first.
+  items: ApiToken[];
+  // Apart: the latest to have expired, at most maxExpired, so they never push a live one out.
+  expired: ApiToken[];
+  max: number;
+  maxExpired: number;
+  minHours: number;
+  maxHours: number;
+  defaultHours: number;
+}
+
+export interface ApiTokenMade {
+  token: ApiToken;
+  secret: string;
+}
+
+// GET /host/access-log: one HTTP request, never a query string, header, cookie or body.
+export interface AccessLogEntry {
+  time: string;
+  requestId?: string;
+  gateway: string;
+  client?: string;
+  peer?: string;
+  method?: string;
+  host?: string;
+  path?: string;
+  protocol?: string;
+  // 0 when no response was sent.
+  status: number;
+  responseFlags?: string;
+  bytesIn: number;
+  bytesOut: number;
+  durationMs: number;
+  upstreamMs?: number;
+  route?: string;
+  upstreamCluster?: string;
+  upstreamHost?: string;
+  // The query string as the host's settings keep it (masked, whole), without the "?".
+  query?: string;
+  scheme?: string;
+  userAgent?: string;
+  referer?: string;
+  forwardedFor?: string;
+  listenerPort?: number;
+  // An ISO country code from the region database, or "internal" for a private address.
+  country?: string;
+  tlsVersion?: string;
+  tlsCipher?: string;
+  sni?: string;
+  ja3?: string;
+  requestHeaderBytes?: number;
+  responseHeaderBytes?: number;
+  attempts?: number;
+  upstreamFailure?: string;
+  responseDetails?: string;
+  terminationDetails?: string;
+  timeToLastRxMs?: number;
+  timeToFirstUpstreamTxMs?: number;
+  timeToLastUpstreamTxMs?: number;
+  timeToLastUpstreamRxMs?: number;
+  timeToFirstDownstreamTxMs?: number;
+  timeToLastDownstreamTxMs?: number;
+  // The line was too long: query, user agent, referer, forwarded-for and headers were dropped,
+  // and the path cut to 256.
+  truncated?: boolean;
+  // The headers the host's settings keep, by lower-case name. A sensitive one has its length
+  // and redacted, never its value.
+  headers?: Record<string, AccessLogHeader>;
+  // The WAF's judgement, from the event store; absent for a request it passed without one.
+  waf?: AccessLogWaf;
+}
+
+export interface AccessLogHeader {
+  value?: string;
+  length: number;
+  redacted?: boolean;
+}
+
+export interface AccessLogWaf {
+  action: "blocked" | "flagged";
+  status?: number;
+  ruleIds: string[];
+  categories: string[];
+  layers: string[];
+  route?: string;
+  eventTime?: string;
+}
+
+export type AccessLogFormat = "ndjson" | "csv";
+
+export interface AccessLogQuery {
+  since?: string;
+  until?: string;
+  requestId?: string;
+  host?: string;
+  path?: string;
+  status?: string;
+  client?: string;
+  method?: string;
+  limit?: number;
+}
+
+export interface AccessLogList {
+  since: string;
+  until: string;
+  // Newest first.
+  items: AccessLogEntry[];
+  // The search stopped early: older entries than scannedFrom may be missing.
+  partial: boolean;
+  reason?: "budget" | "timeout";
+  scannedFrom?: string;
+  scannedBytes: number;
+  skippedLines: number;
+  // The event store could not be read: no entry says what the WAF made of it.
+  wafUnavailable: boolean;
+  wafReason?: "not-configured" | "unavailable";
+}
+
+// What the access log keeps of each request, on a host.
+export interface AccessLogSettings {
+  headers: string[];
+  query: "redact" | "full" | "off";
+  redact: string[];
+}
+
+export interface AccessLogSettingsView {
+  settings: AccessLogSettings;
+  resourceVersion: string;
+  file: string;
+  problem?: "unreadable";
+  defaults: { query: AccessLogSettings["query"]; redact: string[]; sensitiveHeaders: string[]; sensitiveHeaderParts: string[] };
+  limits: { maxHeaders: number; maxRedactNames: number };
+}
+
+// One way a save would keep more than before, which needs a reason.
+export interface AccessLogRelaxation {
+  field: "query" | "headers" | "redact";
+  from?: string;
+  to?: string;
+  names?: string[];
+}
+
+export interface AccessLogExport {
+  blob: Blob;
+  name?: string;
+  // Files the retention deleted while the export read: the file misses what they held.
+  filesDeleted?: number;
 }

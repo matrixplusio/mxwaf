@@ -43,6 +43,16 @@ tags:
       token that may list WAF policies cluster-wide); changed by global
       administrator accounts alone, through a session with its CSRF token.
       Parameters are checked after authorisation and before any query.
+  - name: host
+    description: |
+      File mode on a host (docs/design/host.md): the configuration file and
+      the certificate and CA files it names. Read by every account; written
+      by admin accounts alone, through a session with its CSRF token (token
+      callers get 403). Every write is checked as the file is when it takes
+      effect, written whole by rename, the file it replaces kept (the last
+      50), and recorded in the audit log with both digests. Paths a written
+      file names must be files uploaded here or already named by the file in
+      effect. Present when /info says hostConfig.
   - name: traffic
     description: |
       Traffic statistics (docs/design/traffic-stats.md). Built in the control plane, unverified on a real cluster; regions are resolved with an mmdb of the user's own, unknown without one (section 6).
@@ -65,6 +75,33 @@ paths:
         with a wrong, stale or used one, the answer is 428 with a new
         challenge; send the sign-in again with it and its nonce (ui-accounts
         section 6a).
+        For an account with two-step verification a right password answers
+        202 with a second-step token and sets no cookie (section 6d); finish
+        at /session/second-step. When the account's second step is
+        suspended (10 wrong codes in a row, from any source) a right
+        password answers 429 with Retry-After, the seconds until the
+        suspension ends, and no token. When two-step verification cannot be
+        checked (no key) such an account is answered 503, as is every
+        account while it is required for all; detail only says to ask an
+        administrator (the control plane's log says how to put it right).
+        The source limit is the sign-in rules' sourceSignInsPerMinute, and a
+        429 carries Retry-After.
+        Until the control plane has read the sign-in rules once since it
+        started (ui-accounts section 6c), this, /session/second-step and
+        turning two-step verification on (/session/totp/enrollment and its
+        confirm) answer 503 with Retry-After: 10 and a detail saying only to
+        try again shortly or ask an administrator; so do the three ways a
+        password is set (PUT /session/password, POST /accounts, PUT
+        /accounts/{name}/password), their detail "setting a password is not
+        available yet". Meanwhile two-step verification is taken as required
+        where codes can be checked (twoStep.available): a live session of an
+        account without it is restricted (Account.mustEnrollTOTP) and so
+        waits, since setting it up answers 503 too; one with it cannot turn
+        it off (409). Everything else is served. The console should show
+        that detail and offer to retry.
+        A sign-in with a password changed or reset while it ran is refused
+        like a wrong one (401): it gets neither a session nor a second-step
+        token.
       operationId: signIn
       security: []
       requestBody:
@@ -88,6 +125,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Session" }
+        "202":
+          description: The password was right; the second step is due.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SecondStepRequired" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -131,10 +173,199 @@ paths:
         "204": { description: Signed out; the cookie is cleared. }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
+  /session/second-step:
+    post:
+      tags: [session]
+      summary: Finish a sign-in that answered 202, with a code or a recovery code (ui-accounts section 6d).
+      description: |
+        Needs no authentication; like POST /session, same-site and limited
+        per source. The token is that of the 202, good once and from the
+        source that sent the password only: any answer but 200 spends it,
+        and the sign-in starts again from the password. A wrong code counts
+        as a failed sign-in of the account, lock included, and answers 401.
+        Send exactly one of code and recoveryCode; a recovery code is spent
+        when used.
+        Ten wrong codes in a row for the account, from any sources together
+        (MaxSecondStepFailures), suspend its second step for the sign-in
+        rules' lockSeconds: every source is then answered 429 with
+        Retry-After (seconds until it ends), the code not looked at. After
+        it one try is taken at a time, a wrong one suspending again, each
+        suspension twice as long as the last, at most 24 hours (Retry-After
+        can be up to 86400), until a right code or recovery code signs in,
+        which ends the count; so does an administrator's unlock
+        (mxwaf-controlplane accounts unlock), a two-step reset, or a new
+        password (the account's own change or an administrator's reset,
+        which also spends the tokens the old password got). Only who knows
+        the password, or holds one of the account's sessions (wrong codes
+        at /session/totp/disable), gets this far. Each suspension is audited
+        ("two-step sign-in suspended") and counted
+        (mxwaf_controlplane_second_step_suspensions_total).
+        503 also before the sign-in rules have been read once (see POST
+        /session).
+      operationId: signInSecondStep
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, maxLength: 64 }
+                code: { type: string, maxLength: 16, description: "The authenticator's 6 digits." }
+                recoveryCode: { type: string, maxLength: 64, description: "One of the recovery codes, as shown (xxxx-xxxx-xxxx-xxxx; case, spaces and dashes do not matter)." }
+      responses:
+        "200":
+          description: Signed in.
+          headers:
+            Set-Cookie: { schema: { type: string }, description: "__Host-mxwaf_session; Secure; HttpOnly; SameSite=Strict; Path=/" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/totp/enrollment:
+    post:
+      tags: [session]
+      summary: Begin setting up two-step verification for the session's own account.
+      description: |
+        A new secret, shown this once, to be confirmed within 10 minutes; a
+        second call replaces it. The body carries the account's current
+        password: a session cookie alone must not turn the second step on
+        and lock its owner out. A wrong password counts as a failed sign-in
+        from the source, lock included, and answers 403; none, 400. Limited
+        per source like POST /session (429 with Retry-After). 409 when the
+        account already uses two-step verification; 503 (detail says why)
+        when the control plane has no key, and before the sign-in rules have
+        been read once (see POST /session); 404 where two-step verification
+        is not offered (file mode). Allowed to a restricted session
+        (Account.mustEnrollTOTP).
+      operationId: beginTOTP
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: { type: string, minLength: 1, maxLength: 1024 }
+      responses:
+        "200":
+          description: The secret.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TOTPEnrollment" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/totp/enrollment/confirm:
+    post:
+      tags: [session]
+      summary: Turn two-step verification on with the waiting secret's current code.
+      description: |
+        Ends every other session of the account and sets a new session
+        cookie, which ends when the session it replaces would have (its
+        absolute lifetime counted from that one's start: turning two-step
+        verification off and on again never makes a session last longer).
+        The recovery codes are in this answer only. A wrong code
+        answers 400 (limited per source, not counted towards the lock); no
+        secret waiting, or it expired, 409. 503 before the sign-in rules
+        have been read once (see POST /session).
+      operationId: confirmTOTP
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, maxLength: 16 }
+      responses:
+        "200":
+          description: On.
+          headers:
+            Set-Cookie: { schema: { type: string }, description: The new session. }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [recoveryCodes, session]
+                properties:
+                  recoveryCodes: { type: array, minItems: 10, maxItems: 10, items: { type: string }, description: "Each good once; shown this once." }
+                  session: { $ref: "#/components/schemas/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/totp/disable:
+    post:
+      tags: [session]
+      summary: Turn the session's own account's two-step verification off, with a current code or the password.
+      description: |
+        Exactly one of code and password. A wrong one counts as a failed
+        sign-in, lock included, and answers 403; a wrong code also counts
+        towards the second step's suspension (POST /session/second-step),
+        and while it is suspended a code answers 429 with Retry-After. 409
+        when the account does not use it, or when two-step verification is
+        required for every account, which it is taken to be, where codes can
+        be checked, until the sign-in rules have been read once (see POST
+        /session). The account's sessions stay, their lifetimes unchanged.
+      operationId: disableTOTP
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                code: { type: string, maxLength: 16 }
+                password: { type: string, maxLength: 1024 }
+      responses:
+        "204": { description: Off. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /session/password:
     put:
       tags: [session]
       summary: Change the account's password; ends all its sessions and opens a new one.
+      description: |
+        503 with Retry-After: 10 and the detail "setting a password is not
+        available yet" until the sign-in rules have been read once (see POST
+        /session): the shortest stored may be longer than the built-in one.
+        A sign-in with the old password running at the same time gets
+        nothing that outlives the change. A new password equal to the
+        current one answers 400, saying why.
       operationId: changePassword
       security: [{ uiSession: [] }]
       requestBody:
@@ -147,7 +378,7 @@ paths:
               required: [current, new]
               properties:
                 current: { type: string }
-                new: { type: string, minLength: 12, maxLength: 1024, description: "Also passes the pattern rules of ui-accounts section 6b." }
+                new: { type: string, minLength: 10, maxLength: 1024, description: "At least Session.minPasswordLength (10 to 64, 12 by default), and passes the pattern rules of ui-accounts section 6b." }
                 challenge: { type: string, maxLength: 512, description: "The challenge of a 428, when one was asked." }
                 nonce: { type: string, maxLength: 64 }
       responses:
@@ -156,10 +387,223 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Session" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
+        "400":
+          description: "The request is malformed; the new password is the current one (problem type urn:mxwaf:problem:same-password); or the rules refuse it: then the problem type is urn:mxwaf:problem:weak-password, with `reason` (length, encoding, account-name, product-name, char-classes, few-characters, run, repeat, keyboard or common-word, checked in that order: the first rule broken), `minLength` (the shortest length in force) and, for char-classes, `charClasses` (the kinds asked for). Creating an account and resetting a password answer a refused password the same way."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "403":
+          description: "Refused, by problem type: urn:mxwaf:problem:wrong-password (the current password), urn:mxwaf:problem:locked (the account is locked after failed tries), urn:mxwaf:problem:stale-page (no CSRF token of this session, or another site: a page left open across a sign-in). Any other write without the session's CSRF token is refused with stale-page too."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
         "409": { $ref: "#/components/responses/Conflict" }
         "428": { $ref: "#/components/responses/ChallengeRequired" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/reauth:
+    post:
+      tags: [session]
+      summary: Prove again that the session is its account's owner; the session counts as freshly proven for 5 minutes.
+      description: |
+        Exactly one of password, code and recoveryCode; code and
+        recoveryCode only for an account with two-step verification, else
+        400. Right, 204, and the session is fresh for 5 minutes, never past
+        its own end, proven with the password, a code or a recovery code
+        (either of the last two is what new recovery codes and a new
+        authenticator ask for). A recovery code is used up. Wrong, 403,
+        counted as a failed sign-in from the source, lock included; a wrong
+        code or recovery code also counts towards the second step's
+        suspension, and while it is suspended they answer 429 with
+        Retry-After. Limited per source like POST /session, with the same
+        proof-of-work challenge after failures (428). 503 before the
+        sign-in rules have been read once (see POST /session). Audited,
+        passed and refused. The operations whose 403 is ReauthRequired ask
+        for it.
+      operationId: reauth
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                password: { type: string, maxLength: 1024 }
+                code: { type: string, maxLength: 16 }
+                recoveryCode: { type: string, maxLength: 64, description: "One of the account's recovery codes; used up." }
+                challenge: { type: string, maxLength: 512, description: "The challenge of a 428, when one was asked." }
+                nonce: { type: string, maxLength: 64 }
+      responses:
+        "204": { description: Proven. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "428": { $ref: "#/components/responses/ChallengeRequired" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/sessions:
+    get:
+      tags: [session]
+      summary: The session's own account's sessions not yet ended.
+      description: 404 where there is no account database (file mode), as for the other paths of this kind.
+      operationId: listOwnSessions
+      security: [{ uiSession: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/OwnSession" } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/sessions/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, pattern: "^[0-9a-f]{16}$" } }
+    delete:
+      tags: [session]
+      summary: End one of the account's own sessions; the current one is a sign-out. Audited.
+      description: |
+        One of another account, or none, answers 404. Asks no
+        re-authentication. Ending the current one clears the cookie.
+      operationId: endOwnSession
+      security: [{ uiSession: [] }]
+      responses:
+        "204": { description: Ended. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/sessions/end-others:
+    post:
+      tags: [session]
+      summary: End every session of the account but the current one. Audited.
+      description: |
+        Its sign-ins waiting for their second step are void too. API tokens
+        the account made are not revoked.
+      operationId: endOtherSessions
+      security: [{ uiSession: [] }]
+      responses:
+        "200":
+          description: Ended.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionsEnded" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/totp/recovery-codes:
+    post:
+      tags: [session]
+      summary: Make 10 new recovery codes; all the old ones are void. Audited.
+      description: |
+        Needs a fresh proof with a code or a recovery code (POST
+        /session/reauth): with the password only, 403 with
+        `Mxwaf-Reauth: second-factor`. 409 when the account does not use
+        two-step verification. Cache-Control is no-store. The record says
+        which factor proved it; on a recovery code's proof it counts
+        mxwaf_controlplane_recovery_proof_changes_total, for an alert.
+      operationId: newRecoveryCodes
+      security: [{ uiSession: [] }]
+      responses:
+        "200":
+          description: The new codes.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [recoveryCodes]
+                properties:
+                  recoveryCodes: { type: array, minItems: 10, maxItems: 10, items: { type: string }, description: "Each good once; shown this once." }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/totp/rebind:
+    post:
+      tags: [session]
+      summary: Begin moving two-step verification to a new authenticator. Audited.
+      description: |
+        Needs a fresh proof with a code or a recovery code (POST
+        /session/reauth): with the password only, 403 with
+        `Mxwaf-Reauth: second-factor`. A new secret, shown this once, to be
+        confirmed within 10 minutes with /session/totp/rebind/confirm from
+        this same session; a second call replaces it. Until then
+        the old authenticator keeps working. 409 when the account does not
+        use two-step verification; 503 when the control plane has no key.
+        Works with two-step verification required for every account. The
+        record says which factor proved it.
+      operationId: beginRebind
+      security: [{ uiSession: [] }]
+      responses:
+        "200":
+          description: The new secret.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TOTPEnrollment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /session/totp/rebind/confirm:
+    post:
+      tags: [session]
+      summary: Swap to the new authenticator with its current code. Audited.
+      description: |
+        Ends every other session of the account and sets a new session
+        cookie, its start kept (as on POST /session/totp/enrollment/confirm).
+        Recovery codes stay. Only from the session that began it: another
+        session's answers 409 and changes nothing. A wrong code answers 400
+        and changes nothing (limited per source, not counted towards the
+        lock); no new secret waiting, or it expired, 409. 503 before the sign-in rules have been
+        read once (see POST /session). The record says which factor the
+        rebind was begun on; a recovery code's counts
+        mxwaf_controlplane_recovery_proof_changes_total, for an alert.
+      operationId: confirmRebind
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, maxLength: 16 }
+      responses:
+        "200":
+          description: Swapped.
+          headers:
+            Set-Cookie: { schema: { type: string }, description: The new session. }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [session]
+                properties:
+                  session: { $ref: "#/components/schemas/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "429": { $ref: "#/components/responses/TooMany" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /accounts:
@@ -176,11 +620,15 @@ paths:
               schema:
                 type: object
                 properties:
-                  items: { type: array, items: { $ref: "#/components/schemas/Account" } }
+                  items: { type: array, items: { $ref: "#/components/schemas/AccountState" } }
         "403": { $ref: "#/components/responses/Forbidden" }
     post:
       tags: [accounts]
       summary: Create an account; its password must be changed at its first sign-in.
+      description: |
+        503 with Retry-After: 10 and the detail "setting a password is not
+        available yet" until the sign-in rules have been read once (see POST
+        /session); nothing is created or recorded.
       operationId: createAccount
       security: [{ uiSession: [] }]
       requestBody:
@@ -196,7 +644,7 @@ paths:
                 role: { type: string, enum: [admin, viewer] }
                 allNamespaces: { type: boolean }
                 namespaces: { type: array, maxItems: 256, items: { $ref: "#/components/schemas/DNSLabel" } }
-                password: { type: string, minLength: 12, maxLength: 1024 }
+                password: { type: string, minLength: 10, maxLength: 1024, description: "At least Session.minPasswordLength." }
       responses:
         "201":
           description: Created.
@@ -204,8 +652,9 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Account" }
         "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /accounts/{name}:
     parameters:
       - { name: name, in: path, required: true, schema: { type: string } }
@@ -233,7 +682,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Account" }
         "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
     delete:
@@ -243,7 +692,7 @@ paths:
       security: [{ uiSession: [] }]
       responses:
         "204": { description: Deleted. }
-        "403": { $ref: "#/components/responses/Forbidden" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
   /accounts/{name}/password:
@@ -252,6 +701,11 @@ paths:
     put:
       tags: [accounts]
       summary: Reset a password; it must be changed at the next sign-in, and the account's sessions end.
+      description: |
+        503 with Retry-After: 10 and the detail "setting a password is not
+        available yet" until the sign-in rules have been read once (see POST
+        /session); nothing is reset or recorded. A sign-in with the old
+        password running at the same time gets nothing that outlives it.
       operationId: resetPassword
       security: [{ uiSession: [] }]
       requestBody:
@@ -263,12 +717,75 @@ paths:
               additionalProperties: false
               required: [password]
               properties:
-                password: { type: string, minLength: 12, maxLength: 1024 }
+                password: { type: string, minLength: 10, maxLength: 1024, description: "At least Session.minPasswordLength." }
       responses:
         "204": { description: Reset. }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /accounts/{name}/totp:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [accounts]
+      summary: Reset an account's two-step verification (lost device and recovery codes); its sessions end. Audited.
+      description: |
+        Administrator accounts of all namespaces only; tokens get 403.
+        Another account's only: one's own answers 409 (turn it off with
+        POST /session/totp/disable, which asks for a code or the password).
+        Needs no key. Ends the second step's suspension and count too. 204
+        also when the account did not use it.
+      operationId: resetTOTP
+      security: [{ uiSession: [] }]
+      responses:
+        "204": { description: Reset. }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /accounts/{name}/unlock:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [accounts]
+      summary: Clear every source's failed sign-ins and lock for the account, and its second step's suspension. Audited as relaxing.
+      description: |
+        The account's own failures, locks and suspension only: the challenge
+        counts per source over all accounts stay (the command line's
+        `accounts unlock` clears them too). Administrator accounts of all
+        namespaces only; tokens get 403. A session needs a fresh proof
+        (POST /session/reauth). 204 also when nothing was locked.
+      operationId: unlockAccount
+      security: [{ uiSession: [] }]
+      responses:
+        "204": { description: Unlocked. }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /accounts/{name}/sessions/end:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [accounts]
+      summary: End all of an account's sessions. Audited.
+      description: |
+        Administrator accounts of all namespaces only; tokens get 403. One's
+        own account answers 409: use POST /session/sessions/end-others. Its
+        sign-ins waiting for their second step are void too; API tokens it
+        made are not revoked. Asks no re-authentication: it only tightens.
+      operationId: endAccountSessions
+      security: [{ uiSession: [] }]
+      responses:
+        "200":
+          description: Ended.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionsEnded" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /info:
     get:
       tags: [info]
@@ -984,6 +1501,7 @@ paths:
         - { name: route, in: query, schema: { type: string, maxLength: 253 } }
         - { name: since, in: query, schema: { type: string, format: date-time } }
         - { name: until, in: query, schema: { type: string, format: date-time } }
+        - { name: requestId, in: query, description: "One request's events, by the request id the block page shows (exact match); narrows what the caller may list anyway, within since and until.", schema: { type: string, pattern: "^[0-9A-Za-z-]{1,64}$" } }
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Continue"
       responses:
@@ -1110,6 +1628,15 @@ paths:
         the total's limit, and in `over` the routes closed for their
         gateways' budgets). Takes no
         parameters; counts toward the event queries' concurrency caps.
+
+        On a host (file mode) no quotas are set: the answer shows how near
+        the file comes to the limits it is refused past. `namespaces` holds
+        the one namespace `file`, whose kinds `listeners`, `routes`,
+        `hostnames`, `backends`, `endpoints` and `access_entries` are the
+        largest gateway's use against the per-gateway limit (`over` of
+        `access_entries`: routes closed for the gateway's access budget);
+        `total` holds `gateways_total` against the file's gateway limit.
+        Any signed-in account reads it, as everything else of the file.
       operationId: platformQuota
       responses:
         "200":
@@ -1268,6 +1795,7 @@ paths:
         - { name: route, in: query, schema: { type: string, maxLength: 253 } }
         - { name: since, in: query, schema: { type: string, format: date-time } }
         - { name: until, in: query, schema: { type: string, format: date-time } }
+        - { name: requestId, in: query, description: "One request's events, by the request id the block page shows (exact match); narrows what the caller may list anyway, within since and until.", schema: { type: string, pattern: "^[0-9A-Za-z-]{1,64}$" } }
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Continue"
       responses:
@@ -1337,8 +1865,16 @@ paths:
         as the control plane. Only the wizard's subset (WizardRouteSpec) is
         accepted: one Gateway, hostnames, path matches, Services of the
         route's namespace. Filters, other namespaces' or external backends and
-        timeouts take kubectl. 409 when the hostnames overlap an HTTPRoute or
-        GRPCRoute on the same Gateway, when a backend Service is already
+        timeouts take kubectl, except the wizard's "HTTP to HTTPS" route: one
+        rule, one RequestRedirect with scheme https and statusCode 301 and
+        nothing else (host and path stay the request's), no backends, named
+        hostnames, and a sectionName naming an HTTP listener of a Gateway
+        that has an HTTPS listener on port 443 (409 otherwise, one message
+        for every case). Write the HTTPS route first;
+        the redirect is a second create. 409 when the hostnames overlap an
+        HTTPRoute or GRPCRoute on the same Gateway (a redirect and a route
+        of the same namespace that cannot take the redirect's listener port
+        do not overlap; another namespace's count on every port), when a backend Service is already
         served by another route of any namespace (its AuthPolicy and route
         policies would not follow), or when a WAF or access policy with
         settings of its own already targets the name.
@@ -1702,6 +2238,7 @@ paths:
         - { name: operation, in: query, schema: { type: string, enum: [create, update, delete] } }
         - { name: result, in: query, schema: { type: string, enum: [success, refused, unknown, intent] } }
         - { name: relaxes, in: query, schema: { type: boolean } }
+        - { name: resource, in: query, description: "One resource exactly, as the records name it: settings/login-security, settings/retention, settings/alerting, settings/appearance, settings/defaults, settings/api-tokens, host/config, host/files, or a Kubernetes resource such as wafpolicies.", schema: { type: string, pattern: "^[a-z][a-z0-9./-]{0,127}$" } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
         - $ref: "#/components/parameters/Continue"
       responses:
@@ -1733,6 +2270,208 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/TooMany" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/api-tokens:
+    get:
+      tags: [settings]
+      summary: On a host, the API tokens; administrator accounts of all namespaces only. Never a secret or its hash.
+      operationId: listApiTokens
+      responses:
+        "200":
+          description: OK. items holds every token in effect, newest first (at most max); expired holds, apart, the latest to have expired (at most maxExpired, those expired in the last 30 days), so that expired ones never push one in effect out of the list.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, expired, max, maxExpired, minHours, maxHours, defaultHours]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/ApiToken" }, description: Every unexpired token, newest first. }
+                  expired: { type: array, items: { $ref: "#/components/schemas/ApiToken" }, description: "The latest to have expired first, at most maxExpired." }
+                  max: { type: integer, description: Unexpired tokens at most (50). }
+                  maxExpired: { type: integer, description: Expired tokens listed at most (20). }
+                  minHours: { type: integer }
+                  maxHours: { type: integer }
+                  defaultHours: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [settings]
+      summary: Make an API token; administrator accounts of all namespaces only, audited (never the secret).
+      description: |
+        Bearer tokens for scripts, sent as Authorization Bearer, beside the
+        static token file. Either kind reads what a viewer account reads,
+        never what only administrator accounts read (GET /audit,
+        /audit/daily, /settings/alerting, /settings/alerting/history,
+        /accounts, /settings/api-tokens: 403); write also changes the host's
+        configuration file (PUT /host/config, its check and restore: sites,
+        routes, lists, under the same relax rules), never accounts, tokens,
+        sign-in rules, uploads or other settings. A token works while it is
+        unexpired, not revoked, and its maker's account is an enabled
+        administrator of all namespaces; deleting, disabling or demoting
+        that account deletes its tokens, so enabling it again or making an
+        account of that name again brings none back. While the account
+        database is not reached a token's request is answered 503 with
+        Retry-After (not 401, not counted against its source). Writes made
+        with a token are audited with caller api-token:<name>, callerToken
+        (its id) and callerTokenCreatedBy. Only its SHA-256 is kept: the
+        secret is in this answer only (Cache-Control no-store).
+      operationId: createApiToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, access]
+              properties:
+                name: { type: string, pattern: "^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$" }
+                access: { type: string, enum: [read, write] }
+                expiresHours: { type: integer, minimum: 1, maximum: 8784, description: Default 720 (30 days). }
+      responses:
+        "201":
+          description: Made.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, secret]
+                properties:
+                  token: { $ref: "#/components/schemas/ApiToken" }
+                  secret: { type: string, description: "mxwt_ and 43 characters; shown this once." }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "409": { description: 50 unexpired tokens already; revoke one first. }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/api-tokens/{id}:
+    delete:
+      tags: [settings]
+      summary: Revoke an API token; it is refused from its next request. Administrator accounts of all namespaces only, audited.
+      operationId: revokeApiToken
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, pattern: "^[0-9a-f]{16}$" } }
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiToken" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/login-security:
+    get:
+      tags: [settings]
+      summary: The sign-in rules (ui-accounts section 6c); any signed-in account, and tokens with cluster-wide read.
+      description: |
+        history is filled for administrator accounts of all namespaces only
+        (empty for the rest). With problem set, effective is what is in
+        force on this replica: the stricter of the built-in rules and the
+        last ones read, and after a reading that fails never looser than
+        what was in force before it. 503 where the installation keeps none (the built-in
+        rules are in force).
+      operationId: getLoginSecurity
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginSecurityView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [settings]
+      summary: Replace the sign-in rules, as an administrator account of all namespaces.
+      description: |
+        The whole of the settings over the resourceVersion last read; a
+        field absent or 0 is unset (the default). Out of range answers 400
+        with `problems` naming each field and its range. Compared field by
+        field with the stricter of what is stored and what is in force on
+        this replica: a loosening without `reason` answers 409 with
+        `relaxations` (and `beforeUnknown` true when the stored settings do
+        not read, when every save needs a reason). requireTOTP true while
+        the key is unavailable answers 409. Recorded in the audit log with
+        before and after, a loosening marked as one. In force here at once,
+        on the other replicas within 10 seconds. Tokens get 403.
+      operationId: putLoginSecurity
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [settings, resourceVersion]
+              properties:
+                settings: { $ref: "#/components/schemas/LoginSecuritySettings" }
+                resourceVersion: { type: string, maxLength: 64 }
+                reason: { type: string, maxLength: 500, description: "Why; required for a loosening." }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginSecurityView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "409":
+          description: A loosening without a reason (body has relaxations and beforeUnknown); changed since it was read; requireTOTP without a key; or the ConfigMap is missing.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/LoginSecurityConflict" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/login-security/restore:
+    post:
+      tags: [settings]
+      summary: Store again what one change of the history replaced, as a new change.
+      description: |
+        index counts the history newest first (0 to 19). Checked like PUT:
+        ranges, loosening (reason), version, the key for requireTOTP. 404
+        when the history has no such entry; 409 when that change was made
+        while the stored settings did not read (what it replaced is not
+        known). Administrator accounts of all namespaces only.
+      operationId: restoreLoginSecurity
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [index, resourceVersion]
+              properties:
+                index: { type: integer, minimum: 0, maximum: 19 }
+                resourceVersion: { type: string, maxLength: 64 }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginSecurityView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/ReauthRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: As for PUT.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/LoginSecurityConflict" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /settings/appearance:
     get:
       tags: [settings]
@@ -1761,6 +2500,14 @@ paths:
         it relaxes nothing. Token callers get 403: the ConfigMap is changed
         with kubectl. The gateways take it up within about 10 seconds, the
         challenge service within about a minute.
+
+        On a host the settings are kept in a file of the control plane's own
+        (-appearance-file, mode 0600, made at the first write); configMap
+        reads file/appearance. The gateway takes it up at the next check of
+        the configuration file, within a few seconds. A host has no
+        challenge service: the look applies to the block page alone. A look
+        with which a gateway's WAF text would not be valid is left out, and
+        the gateway keeps the defaults.
       operationId: putAppearance
       security: [{ uiSession: [] }]
       requestBody:
@@ -1785,6 +2532,167 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "409":
           description: Changed since it was read; or the ConfigMap is missing (detail says to run helm upgrade again).
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/traffic:
+    get:
+      tags: [settings]
+      summary: Whether the gateways keep traffic statistics, on a host, for platform readers.
+      description: |
+        On a host the switch is kept in a file of the control plane's own
+        (-traffic-file, mode 0600, made at the first write), read again at
+        each check of the configuration (-interval, 2s by default); off when
+        the file is missing. In a cluster the switch is
+        Helm's controlplane.traffic.enabled and this path is not there
+        (404; /info says traffic.enabled).
+      operationId: getTrafficSwitch
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficSwitchView" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [settings]
+      summary: Turn the traffic statistics on or off, as a global administrator account.
+      description: |
+        The gateways take it up at the next build, within a few seconds;
+        summaries already stored stay until their retention. Recorded in the
+        audit log with before and after; it relaxes nothing. Token callers
+        get 403.
+      operationId: putTrafficSwitch
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled, resourceVersion]
+              properties:
+                enabled: { type: boolean }
+                resourceVersion: { type: string, maxLength: 64 }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrafficSwitchView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/geoip:
+    get:
+      tags: [settings]
+      summary: The region database (mmdb) the event store places addresses with, on a host, for platform readers.
+      description: |
+        A host package carries a DB-IP Lite country database (CC BY 4.0),
+        put in place at install when there is none. It may be replaced by
+        the latest from DB-IP (POST /settings/geoip/download) or by a file
+        of the user's own (POST /settings/geoip/upload). The event store
+        reads the file again when it changes. Private addresses are not
+        looked up and show as private ("内网"). In a cluster the database
+        is Helm's traffic.mmdb and this path is not there (404).
+      operationId: getGeoIP
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GeoIPView" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/geoip/download:
+    post:
+      tags: [settings]
+      summary: Fetch the latest DB-IP Lite country database, as a global administrator account.
+      description: |
+        The control plane fetches https://download.db-ip.com/free/dbip-country-lite-YYYY-MM.mmdb.gz
+        for this month, or last month when this month's is not out yet. Only
+        that host, over HTTPS with its certificate checked, no redirect to
+        another host, no proxy from the environment; at most 64 MiB fetched,
+        256 MiB unpacked, 2 minutes. The file must open as an mmdb, place a
+        known public address in a country, and be no older than the one in
+        place unless force is set; then it replaces the one in place in one
+        step. On any failure the one in place stays and the answer says why
+        (502 for the fetch, 422 for the file). One at a time: 409 while
+        another download or upload runs. Recorded in the audit log, failures
+        included. Token callers get 403.
+      operationId: downloadGeoIP
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                force: { type: boolean, description: Take the fetched file even when it is not newer than the one in place. }
+      responses:
+        "200":
+          description: Replaced; or not newer, then unchanged is true.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GeoIPView" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "502":
+          description: The database could not be fetched (detail says why, without the network's own addresses).
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/geoip/upload:
+    post:
+      tags: [settings]
+      summary: Put a region database of the user's own in place, as a global administrator account.
+      description: |
+        The body is the file itself: an .mmdb, or one gzipped (.mmdb.gz,
+        told by its first bytes). At most 64 MiB sent, 256 MiB unpacked. A
+        country or city database of MaxMind's or DB-IP's layout; checked as a
+        download is, its age not compared. For a network that cannot reach
+        DB-IP. Recorded in the audit log with the file's type, build date
+        and SHA-256. Token callers get 403.
+      operationId: uploadGeoIP
+      security: [{ uiSession: [] }]
+      parameters:
+        - { name: name, in: query, required: false, description: "The file's name, for the record only, at most 128 characters.", schema: { type: string, maxLength: 128 } }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Replaced.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GeoIPView" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413":
+          description: Larger than 64 MiB sent or 256 MiB unpacked.
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
@@ -2012,10 +2920,85 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /settings/access-log:
+    get:
+      tags: [settings]
+      summary: On a host keeping an access log, what it keeps of each request, for the administrators who read it.
+      description: |
+        The request headers logged, the query string's mode, and parameter
+        names redacted beside the defaults. Kept in a file of the control
+        plane's own (-access-log-file), read again at each check of the
+        configuration: a change of headers reaches the gateways within
+        seconds, the rest the next entries. Absent elsewhere (404).
+      operationId: getAccessLogSettings
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccessLogSettingsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [settings]
+      summary: Change them; global administrator accounts only, audited.
+      description: |
+        Whatever keeps more of the requests than before (query from off to
+        redact or full, or redact to full; a header added; a name taken off
+        the redacted list), or a write over settings that do not read, is
+        refused with 409 and type urn:mxwaf:problem:relaxes listing them in
+        relaxations, until sent again with confirmRelax and a reason; it is
+        then audited as relaxing. The settings are written normalized: lower
+        case, sorted, without duplicates.
+      operationId: putAccessLogSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [settings, resourceVersion]
+              properties:
+                settings: { $ref: "#/components/schemas/AccessLogSettings" }
+                resourceVersion: { type: string, maxLength: 64, description: As last read. }
+                confirmRelax: { type: boolean }
+                reason: { type: string, maxLength: 500, description: Required with confirmRelax. }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccessLogSettingsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: Changed since it was read; or, with type urn:mxwaf:problem:relaxes, the write keeps more and is not confirmed.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/Problem" }
+                  - type: object
+                    properties:
+                      relaxations:
+                        type: array
+                        items:
+                          type: object
+                          required: [field]
+                          properties:
+                            field: { type: string, enum: [query, headers, redact] }
+                            from: { type: string, description: The query mode in effect; off when the stored settings do not read. }
+                            to: { type: string }
+                            names: { type: array, items: { type: string }, description: Headers added, or names no longer redacted. }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /settings/retention:
     get:
       tags: [settings]
-      summary: How long events, traffic summaries and audit records are kept and what they take, for the platform's readers. Read only; retentions are changed with helm upgrade.
+      summary: How long events, traffic summaries and audit records are kept and what they take, for the platform's readers. In a cluster read only; retentions are changed with helm upgrade. On a host, host carries the stored settings, changed with PUT.
       operationId: getRetention
       responses:
         "200":
@@ -2026,6 +3009,79 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [settings]
+      summary: On a host, how long events and the audit records' copy are kept; global administrator accounts only, audited.
+      description: |
+        Kept in a file of the control plane's own that the event store and
+        the control plane read again at each round of deletion: a change
+        takes effect within minutes, with no restart. An unset field leaves
+        the service's flag. A write that may delete records for good, a
+        retention shorter than the one in effect, or one whose effect is not
+        known here (unset, the event store's report missing, the stored
+        settings unreadable), or a longer events' retention that would fill
+        the event store so that new events are lost (it is full, already
+        drops passes, its use is not reported, or under the default rate
+        the bound is reached before age frees room), is refused with 409 and type
+        urn:mxwaf:problem:shortens listing them in shortens, until sent
+        again with confirmShorten and a reason; it is then audited as
+        relaxing. While the stored settings cannot be read, nothing is
+        deleted by age. The access log's (on a host started with an access
+        log directory): a shorter accessLogHours, a lower accessLogMaxMiB or
+        accessLogOff set are confirmed the same way. Absent in a cluster
+        (405).
+      operationId: putRetention
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [settings, resourceVersion]
+              properties:
+                settings: { $ref: "#/components/schemas/HostRetentionSettings" }
+                resourceVersion: { type: string, maxLength: 64, description: As last read in host.resourceVersion. }
+                confirmShorten: { type: boolean }
+                reason: { type: string, maxLength: 500, description: Required with confirmShorten. }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostRetention" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { description: Not on a host. }
+        "409":
+          description: Changed since it was read; or, with type urn:mxwaf:problem:shortens, the write may delete records and is not confirmed.
+          content:
+            application/problem+json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/Problem" }
+                  - type: object
+                    properties:
+                      shortens:
+                        type: array
+                        items:
+                          type: object
+                          required: [field, fromHours, toHours]
+                          properties:
+                            field: { type: string, enum: [eventsHours, auditHours, accessLogHours, accessLogMaxMiB, accessLogOff], description: "accessLogMaxMiB is listed when lowered, accessLogOff when the access log is turned off; for those two the hours are null." }
+                            fromHours: { type: [integer, "null"], description: In effect now; null when not known here. }
+                            toHours: { type: [integer, "null"], description: After the write; null when it leaves a flag not known here. }
+                            fromMiB: { type: integer, description: "accessLogMaxMiB: in effect now; absent when not known here." }
+                            toMiB: { type: integer, description: "accessLogMaxMiB: after the write." }
+                            fills: { type: boolean, description: "eventsHours lengthened on an event store with a size bound, or one whose report is missing: it may fill, and then new events, blocked ones too, are dropped until age frees room. Not estimated; every such lengthening is confirmed. A store with no size bound takes a longer retention unconfirmed." }
+                            usedBytes: { type: integer, minimum: 0, description: "eventsHours: what the event store holds now; absent when not known." }
+                            maxBytes: { type: integer, minimum: 0, description: "eventsHours: the event store's size bound; absent when it has none or its report is missing." }
+                            passesStopAt: { type: number, description: "eventsHours: the share of maxBytes past which passed events are no longer written." }
+                            defaultBytesPerSecond: { type: number, description: "eventsHours: the event store's write rate under the new retention when it is given none; a short retention raises it." }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
         "429": { $ref: "#/components/responses/TooMany" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /settings/certificates:
@@ -2073,6 +3129,346 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+  /host/access-log:
+    get:
+      tags: [host]
+      summary: Search a host's access log, newest first, for administrators.
+      description: |
+        The administrators who read the audit log: a global administrator
+        account, or the static token file's holder; viewer accounts and API
+        tokens get 403. Every parameter is optional, each given at most
+        once; any other is a 400. At most 7 days, the last hour by default.
+        Each search reads at most 256 MiB of files and runs at most 5
+        seconds, then answers what it found with partial set; files
+        outside the range (by the hour they were written, a request found
+        up to an hour after it began) are not read. Two searches at once
+        (429 with Retry-After past that); shares the caller's slots with the
+        event queries. 503 when this control plane keeps no access log.
+        Each item carries waf when the event store holds a blocked or
+        flagged decision of its request (same gateway and request id),
+        found with one query of at most 3 seconds per page; when the event
+        store is not configured or does not answer, the items come without
+        it and wafUnavailable is set: never a failed search. Every search,
+        refused or not, is audited (who, filters, range, count).
+      operationId: searchAccessLog
+      parameters:
+        - { name: since, in: query, schema: { type: string, format: date-time }, description: "RFC 3339; until less an hour by default." }
+        - { name: until, in: query, schema: { type: string, format: date-time }, description: "RFC 3339; now by default. After since, at most 7 days later." }
+        - { name: requestId, in: query, schema: { type: string, pattern: "^[0-9A-Za-z-]{1,64}$" } }
+        - { name: host, in: query, description: "Exactly, any case, with the port when the request had one.", schema: { type: string, pattern: "^[A-Za-z0-9.:\\[\\]-]{1,255}$" } }
+        - { name: path, in: query, description: "A path prefix: starts with /, no ? or #, no control characters, valid UTF-8.", schema: { type: string, maxLength: 2048 } }
+        - { name: status, in: query, description: "A code (404) or a class (5xx).", schema: { type: string, pattern: "^([1-5][0-9][0-9]|[1-5][xX][xX])$" } }
+        - { name: client, in: query, description: "An IP address or a CIDR; no zone, no IPv4 written as IPv6 in a CIDR.", schema: { type: string, maxLength: 64 } }
+        - { name: method, in: query, schema: { type: string, pattern: "^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,32}$" } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccessLogList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /host/access-log/export:
+    get:
+      tags: [host]
+      summary: Export a host's access log, gzip-compressed, for administrators.
+      description: |
+        As GET /host/access-log, without limit and with format: every entry
+        the filters match, oldest first, as NDJSON (one AccessLogEntry per
+        line) or CSV (a header row, the columns below, headers as one JSON
+        cell; a ' goes before = + - @ tab CR or LF at a cell's start or after
+        a , ; tab CR or LF, spaces and quotes aside, so that split on any of them
+        with RFC 4180 quoting no cell starts a formula; real spreadsheets
+        not tested). The last 7 days by default, at most
+        90. Written to a 0600 file in the control plane's own directory
+        first, removed once sent and at start: more than 1 GiB before
+        compression is refused with 413, never cut short; more on disk than
+        half of what its file system has free is refused with 503; one
+        export at a time (429, Retry-After 5), and one every 6 seconds per
+        caller, 10 in a row (429, Retry-After 6); past 5 minutes it fails with
+        503. Files of the range deleted by age or size while it ran are
+        said in the Mxwaf-Export-Partial header (files-deleted=N) and the
+        audit record. Without the WAF's decisions. Every export, refused or not, is audited (who,
+        filters, range, format, entries, bytes). CSV columns: time,
+        requestId, gateway, client, peer, country, method, scheme, host,
+        path, query, protocol, status, responseFlags, responseDetails,
+        bytesIn, bytesOut, requestHeaderBytes, responseHeaderBytes,
+        durationMs, upstreamMs, timeToLastRxMs, timeToFirstUpstreamTxMs,
+        timeToLastUpstreamTxMs, timeToLastUpstreamRxMs,
+        timeToFirstDownstreamTxMs, timeToLastDownstreamTxMs, route,
+        upstreamCluster, upstreamHost, attempts, upstreamFailure,
+        terminationDetails, listenerPort, tlsVersion, tlsCipher, sni, ja3,
+        userAgent, referer, forwardedFor, headers.
+      operationId: exportAccessLog
+      parameters:
+        - { name: since, in: query, schema: { type: string, format: date-time }, description: "RFC 3339; until less 7 days by default." }
+        - { name: until, in: query, schema: { type: string, format: date-time }, description: "RFC 3339; now by default. After since, at most 90 days later." }
+        - { name: format, in: query, schema: { type: string, enum: [ndjson, csv], default: ndjson } }
+        - { name: requestId, in: query, schema: { type: string, pattern: "^[0-9A-Za-z-]{1,64}$" } }
+        - { name: host, in: query, schema: { type: string, pattern: "^[A-Za-z0-9.:\\[\\]-]{1,255}$" } }
+        - { name: path, in: query, schema: { type: string, maxLength: 2048 } }
+        - { name: status, in: query, schema: { type: string, pattern: "^([1-5][0-9][0-9]|[1-5][xX][xX])$" } }
+        - { name: client, in: query, schema: { type: string, maxLength: 64 } }
+        - { name: method, in: query, schema: { type: string, pattern: "^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,32}$" } }
+      responses:
+        "200":
+          description: "Content-Disposition attachment; filename access-log-<since>-<until>.<format>.gz, times as 20060102T150405Z."
+          headers:
+            Mxwaf-Export-Partial: { schema: { type: string, example: files-deleted=2 }, description: "Present when files of the range were deleted while the export ran: their entries are missing." }
+          content:
+            application/gzip:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { description: More than 1 GiB before compression; narrow the range or the filters. }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /host/config:
+    get:
+      tags: [host]
+      summary: The configuration file as it is now, its digest, and whether it is the one in effect.
+      operationId: getHostConfig
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostConfig" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    put:
+      tags: [host]
+      summary: Replace the configuration file and apply it, as an admin account.
+      description: |
+        The whole document, over the digest last read. A document that
+        relaxes protection against the file in effect (see /host/config/check)
+        needs confirmRelax and a reason. A listener on a port another
+        program on the host listens on is refused (422). Applied at once; a
+        failure to deliver what was written is returned as applyError and
+        tried again at the next poll, the file staying written; what the
+        proxies did with it is proxies.
+      operationId: putHostConfig
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/HostConfigWrite" }
+      responses:
+        "200":
+          description: Written.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostConfigWritten" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: |
+            The file changed since it was read (edited by hand or by another
+            account): type urn:mxwaf:problem:changed. Or the document relaxes
+            without confirmRelax and a reason: type urn:mxwaf:problem:relaxes,
+            with relaxations listed as in HostConfigCheck.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "413": { description: Larger than the file may be. }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /host/config/check:
+    post:
+      tags: [host]
+      summary: Check a document as a write would, and list what it relaxes; nothing is written or recorded.
+      description: >-
+        As an admin account; counted with the writes. Give document, or
+        restoreOf to check a kept file as restoring it would: the paths it
+        names are then allowed, as a restore allows them.
+      operationId: checkHostConfig
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                document: { type: object, description: The configuration file's content. }
+                restoreOf: { type: string, description: The id of a kept file, from the history; instead of document. }
+      responses:
+        "200":
+          description: Checked. problems is empty when a write would be accepted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostConfigCheck" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { description: Larger than the file may be. }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "404": { description: No kept file has that id. }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /host/config/history:
+    get:
+      tags: [host]
+      summary: The files writes replaced, newest first, the last 50.
+      operationId: listHostConfigHistory
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, maxItems: 50, items: { $ref: "#/components/schemas/HostConfigHistoryEntry" } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /host/config/history/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, pattern: "^[0-9]{1,20}-[0-9a-f]{64}$" } }
+    get:
+      tags: [host]
+      summary: One kept file. One whose content no longer has its digest is 404.
+      operationId: getHostConfigHistory
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostConfig" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooMany" }
+  /host/config/history/{id}/restore:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, pattern: "^[0-9]{1,20}-[0-9a-f]{64}$" } }
+    post:
+      tags: [host]
+      summary: Write a kept file back, as an admin account; a write like PUT /host/config, the paths it names allowed again.
+      operationId: restoreHostConfig
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [base]
+              additionalProperties: false
+              properties:
+                base: { type: string, pattern: "^[0-9a-f]{64}$", description: The digest of the file last read. }
+                confirmRelax: { type: boolean }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: Written.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostConfigWritten" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: As for PUT /host/config.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+  /host/files/{kind}:
+    parameters:
+      - { name: kind, in: path, required: true, schema: { type: string, enum: [certificates, cas] } }
+    get:
+      tags: [host]
+      summary: The uploaded certificates (with their keys, never shown) or CA files, and which listeners or backends of the file in effect name them.
+      operationId: listHostFiles
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, maxItems: 256, items: { $ref: "#/components/schemas/HostFile" } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooMany" }
+  /host/files/{kind}/{name}:
+    parameters:
+      - { name: kind, in: path, required: true, schema: { type: string, enum: [certificates, cas] } }
+      - { name: name, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" } }
+    put:
+      tags: [host]
+      summary: Upload or replace a certificate with its key, or a CA file, as an admin account.
+      description: |
+        Kept under the upload directory as <name>.crt and <name>.key (mode
+        0600) or <name>.pem. A certificate must parse, match its key and not
+        be expired; a CA file must hold 1 to 64 certificates. Replacing one
+        the file in effect names takes effect at the next poll (a renewal).
+        The key is never returned or logged; the audit record holds the
+        certificate's names, expiry and fingerprint.
+      operationId: putHostFile
+      security: [{ uiSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [certificate]
+              additionalProperties: false
+              properties:
+                certificate: { type: string, maxLength: 262144, description: PEM. For cas, the CA certificates. }
+                privateKey: { type: string, maxLength: 16384, writeOnly: true, description: "PEM; certificates only, required there." }
+                confirmRelax: { type: boolean, description: "Replacing a CA file the file in effect names changes which backends are trusted: true, with a reason, to do it anyway." }
+                reason: { type: string, maxLength: 500, description: Why; recorded with the replacement. }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostFile" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: >-
+            256 files of this kind are kept already; or the replacement of a
+            CA file in use is not confirmed: type urn:mxwaf:problem:relaxes,
+            with the relaxations.
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/TooMany" }
+    delete:
+      tags: [host]
+      summary: Remove an uploaded file the file in effect does not name, as an admin account.
+      operationId: deleteHostFile
+      security: [{ uiSession: [] }]
+      responses:
+        "204": { description: Removed. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: The file in effect names it. }
         "429": { $ref: "#/components/responses/TooMany" }
 components:
   securitySchemes:
@@ -2188,6 +3584,18 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    ReauthRequired:
+      description: |
+        The caller may not do this; or, with the header `Mxwaf-Reauth`, a
+        session not proven as needed in the last 5 minutes: nothing was done
+        or recorded as done (the refusal is audited), and the request may be
+        sent again after POST /session/reauth. Only sessions are asked: a
+        token, and a session that may not do this anyway, get a plain 403.
+      headers:
+        Mxwaf-Reauth: { schema: { type: string, enum: [required, second-factor] }, description: "Only when a fresh proof is what is missing: required, the password or a code; second-factor (new recovery codes and a new authenticator, for an account with two-step verification), a code or a recovery code." }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
     NotFound:
       description: No such object, and the caller may read it if it existed.
       content:
@@ -2214,7 +3622,9 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     TooMany:
-      description: Over the caller's rate limit.
+      description: Over the caller's rate limit, or an account's second step suspended (POST /session/second-step).
+      headers:
+        Retry-After: { schema: { type: integer }, description: "Seconds until a try may come back." }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -2484,12 +3894,91 @@ components:
           maxItems: 50
           items: { type: string, maxLength: 1024 }
 
+    HostConfig:
+      type: object
+      additionalProperties: false
+      required: [document, digest]
+      properties:
+        document: { type: object, description: "The file's content, as written (see the file format in docs/design/host.md). Null when the file is not JSON; raw then holds it." }
+        raw: { type: string, description: The content when it is not JSON, so that it can be shown and fixed. }
+        digest: { type: string, pattern: "^[0-9a-f]{64}$", description: "SHA-256 of the file's bytes; what a write gives back as base." }
+        inEffect: { type: boolean, description: "False when the file as it is now was refused (problem says why) and an earlier one is still in effect." }
+        problem: { type: string, maxLength: 1024 }
+        appliedAt: { type: string, format: date-time }
+    HostConfigWrite:
+      type: object
+      additionalProperties: false
+      required: [document, base]
+      properties:
+        document: { type: object, description: The whole file. Written with two-space indentation, keys in the order given. }
+        base: { type: string, pattern: "^[0-9a-f]{64}$" }
+        confirmRelax: { type: boolean }
+        reason: { type: string, maxLength: 500 }
+    HostConfigWritten:
+      type: object
+      additionalProperties: false
+      required: [digest]
+      properties:
+        digest: { type: string, pattern: "^[0-9a-f]{64}$" }
+        applyError: { type: string, maxLength: 1024, description: Written but not yet delivered to the gateway. }
+        proxies:
+          type: string
+          enum: [accepted, refused, unconfirmed, unknown]
+          description: |
+            What the proxies of the gateways this write changed did with
+            it, waited for up to 5 seconds: accepted by all; refused by one,
+            which did not take it in full (with a listener it cannot open it
+            still applies the other listeners: it then runs neither the old
+            configuration nor the new; the reason is in the control plane's
+            log); unconfirmed when some had not answered in time; unknown
+            when no proxy of such a gateway is connected. Absent when no
+            gateway changed, or with applyError.
+    HostConfigCheck:
+      type: object
+      additionalProperties: false
+      required: [problems, relaxations]
+      properties:
+        problems: { type: array, maxItems: 50, items: { type: string, maxLength: 1024 } }
+        relaxations:
+          description: "What the document loosens against the file in effect: a WAF mode or level lowered, rules or targets excluded, an access list widened, trusted proxies or PROXY protocol ranges added, a route added without WAF, a backend's certificate check changed."
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            required: [where, what]
+            properties:
+              where: { type: string, maxLength: 256, description: "gateway, gateway/route or gateway/listener." }
+              what: { type: string, maxLength: 512 }
+    HostConfigHistoryEntry:
+      type: object
+      required: [id, time, digest, size]
+      properties:
+        id: { type: string }
+        time: { type: string, format: date-time }
+        digest: { type: string }
+        size: { type: integer }
+    HostFile:
+      type: object
+      required: [name, kind, file]
+      properties:
+        name: { type: string }
+        kind: { type: string, enum: [certificates, cas] }
+        file: { type: string, description: "The path the configuration names: certFile (keyFile beside it) or caFile." }
+        keyFile: { type: string, description: Certificates only; the key itself is never returned. }
+        dnsNames: { type: array, maxItems: 100, items: { type: string } }
+        subjects: { type: array, maxItems: 64, items: { type: string }, description: The CA certificates' subjects. }
+        notAfter: { type: string, format: date-time, description: The earliest expiry in the file. }
+        fingerprint: { type: string, description: SHA-256 of the first certificate. }
+        usedBy: { type: array, items: { type: string }, description: "Listeners (gateway/listener) or backends (gateway/route/backend) of the file in effect naming it." }
+
     Info:
       type: object
       additionalProperties: false
       required: [mode, writable, eventStore, accounts, routeActions, behaviorRate, behaviorRelease, authPolicies, signIn, routeKinds, readOnlyPolicies, auditLog, appearance]
       properties:
         mode: { type: string, enum: [kubernetes, file] }
+        hostConfig: { type: boolean, description: "File mode on a host with writes on: the /host paths are there, as are accounts, the audit log, events and alerting. False otherwise." }
+        apiTokens: { type: boolean, description: "On a host with the account database: /settings/api-tokens is there." }
         writable: { type: boolean, description: False in file mode. }
         eventStore: { type: boolean, description: Event queries have a store to answer from. }
         accounts: { type: boolean, description: The UI's accounts can sign in. }
@@ -2507,8 +3996,12 @@ components:
           description: "Of backendpolicies, gatewaypolicies and backendtlspolicies, those the cluster serves, each with its read-only /namespaces/{namespace}/<resource> paths. Empty in file mode."
           items: { type: string, enum: [backendpolicies, gatewaypolicies, backendtlspolicies] }
         auditLog: { type: boolean, description: "/audit answers from the account database's copy (the UI is on). False in file mode." }
-        appearance: { type: boolean, description: "The installation keeps the visitor pages' look and PUT /settings/appearance is there. False in file mode." }
+        appearance: { type: boolean, description: "The installation keeps the visitor pages' look and PUT /settings/appearance is there: in a cluster, and on a host started with -appearance-file. False in plain file mode." }
+        retentionWrite: { type: boolean, description: "PUT /settings/retention is there: on a host started with -retention-file." }
+        accessLog: { type: boolean, description: "GET /host/access-log answers: on a host keeping an access log (-access-log-dir)." }
         defaults: { type: boolean, description: "The installation keeps its defaults under /settings/defaults. False in file mode." }
+        loginSecurity: { type: boolean, description: "The sign-in rules are kept and /settings/login-security is there (the UI's accounts are on: Kubernetes, or a host with an account database)." }
+        twoStep: { type: boolean, description: "Two-step verification can be set up and checked: accounts are on and the control plane has its key." }
         ipGroups: { type: boolean, description: "The cluster serves IP groups and /namespaces/{namespace}/ipgroups is there (writable when writes are). False in file mode." }
         traffic:
           type: object
@@ -2516,7 +4009,8 @@ components:
           description: Traffic statistics (docs/design/traffic-stats.md).
           required: [enabled, regions]
           properties:
-            enabled: { type: boolean, description: "The installation switch --traffic-stats (Helm controlplane.traffic.enabled), false by default until load tested. False: gateways send no summaries and the /traffic endpoints have nothing new to answer." }
+            enabled: { type: boolean, description: "The installation switch --traffic-stats (Helm controlplane.traffic.enabled), false by default until load tested; on a host the switch under /settings/traffic. False: gateways send no summaries and the /traffic endpoints have nothing new to answer." }
+            switchable: { type: boolean, description: "On a host: /settings/traffic and /settings/geoip are there." }
             regions: { type: boolean, description: The event store has a usable mmdb loaded. }
 
     AuditRecord:
@@ -2527,7 +4021,7 @@ components:
         event: { type: string }
         actor: { type: string, description: "Who acted, as authenticated: a token's user as Kubernetes names it, an account as mxwaf-account:<name> (its sign-ins, sign-outs and password changes too). Absent for a refused sign-in." }
         target: { type: string, description: "The account a record is about: signed into, or managed; for a refused sign-in the name given only when such an account exists; never for a sign-in challenge, which comes before the name is looked up." }
-        class: { type: string, enum: [normal, refused, signin], description: "What the record's rate and row bound count it in: normal (done with the permission to), refused (an authenticated caller refused), signin (refused sign-ins and their challenges). Each class is trimmed within itself alone." }
+        class: { type: string, enum: [normal, refused, signin, read], description: "What the record's rate and row bound count it in: normal (done with the permission to), refused (an authenticated caller refused), signin (refused sign-ins and their challenges), read (a host's access log searches not refused; 5 a second per caller into the copy, 100000 rows; exports are in normal, never dropped for its rate). Each class is trimmed within itself alone." }
         source: { type: string, description: The client address as the API counts it. }
         operation: { type: string }
         resource: { type: string }
@@ -2537,7 +4031,7 @@ components:
         status: { type: integer }
         relaxes: { type: boolean }
         request: { type: string, description: The request id; a write's intent and outcome share it. }
-        record: { type: object, nullable: true, description: The record as written to standard output, specs before and after included (or their size and SHA-256 when long). Never a password, session, CSRF or bearer token. }
+        record: { type: object, nullable: true, description: "The record as written to standard output, specs before and after included (or their size and SHA-256 when long). Never a password, session, CSRF or bearer token. A write's record has changes, where the spec or file changed (at most 30 lines such as \"gateways[main].ipGroups[office]: added\" or \"minPasswordLength: changed\"; never a value). A sign-in challenge handed out or passed is on standard output only: wrong and replayed answers are copied." }
     AuditList:
       type: object
       required: [since, until, items]
@@ -2575,15 +4069,94 @@ components:
         brandColor: { type: string, pattern: "^#[0-9A-Fa-f]{6}$", description: The main colour of every visitor page. }
         siteName: { type: string, maxLength: 320, description: "Shown at the top of every visitor page, at most 80 characters, one line; empty shows none." }
         poweredBy: { type: boolean, description: "The footer line naming MXWAF; absent is on." }
+        pages:
+          type: object
+          additionalProperties: false
+          description: |
+            The text of the pages the gateway answers by itself, in the same
+            look. Each is shown to a browser navigating (GET or HEAD asking
+            for a document); other clients get a line of plain text, gRPC its
+            status. An absent page or field is the built-in text, bilingual,
+            given in AppearanceView.defaults.pages. A page set in a
+            GatewayClass parameter ConfigMap (/settings/error-pages) wins over
+            these for its status.
+          properties:
+            denied: { $ref: "#/components/schemas/PageText", description: "403: an access list refuses the client." }
+            notFound: { $ref: "#/components/schemas/PageText", description: "404: a site with nothing at that path." }
+            badGateway: { $ref: "#/components/schemas/PageText", description: "502: the backend answered wrongly or the connection broke." }
+            unavailable: { $ref: "#/components/schemas/PageText", description: "503: no backend could be reached." }
+            timeout: { $ref: "#/components/schemas/PageText", description: "504: the backend did not answer in time." }
+            noSite: { $ref: "#/components/schemas/PageText", description: "404: a host no site is set up for, on a listener that has sites." }
+            welcome: { $ref: "#/components/schemas/PageText", description: "200: a listener with no site yet; shows the install works." }
     AppearanceView:
       type: object
-      required: [settings, defaults, resourceVersion, configMap]
+      required: [settings, defaults, resourceVersion, configMap, errorPages]
       properties:
         settings: { $ref: "#/components/schemas/Appearance" }
         defaults: { $ref: "#/components/schemas/Appearance" }
         resourceVersion: { type: string, description: What a write names; empty when the ConfigMap is missing. }
         configMap: { type: string, description: namespace/name of the ConfigMap. }
-        problem: { type: string, enum: [missing, unreadable] }
+        problem: { type: string, enum: [missing, unreadable, left-out], description: "left-out, on a host: the look is stored but the gateways in leftOutOn run without it, their WAF configuration not being valid with it." }
+        leftOutOn: { type: array, items: { type: string }, description: With problem left-out, the gateways running without the look. }
+        errorPages:
+          type: array
+          description: "The pages a gateway answers a browser with for 404, 502, 503 and 504 when no page of its own is set, built from settings, as plain bodies an error page may be saved as (some 18 KB each, under the 32 KiB limit): what the console shows and starts an edit from. The request id and time card is left out: an error page is sent as written, and only the gateway's own page has them filled in."
+          items:
+            type: object
+            required: [status, contentType, body]
+            properties:
+              status: { type: integer, enum: [404, 502, 503, 504] }
+              contentType: { type: string, enum: [text/html] }
+              body: { type: string }
+    TrafficSwitchView:
+      type: object
+      required: [enabled, resourceVersion]
+      properties:
+        enabled: { type: boolean }
+        resourceVersion: { type: string, description: "What a write names; \"0\" while the file is missing." }
+        problem: { type: string, enum: [unreadable, no-key, no-event-log], description: "unreadable: the file does not read; the statistics are off until it is written again. With enabled true, no-key: the hash key (-traffic-key-file) does not read; no-event-log: the gateways write no events. Either way the switch has no effect until that is fixed." }
+    GeoIPView:
+      type: object
+      required: [available, source]
+      properties:
+        available: { type: boolean, description: A database is in place and opens. }
+        source: { type: string, enum: [bundled, download, upload, none], description: "bundled: the one the package carries; download: fetched from DB-IP; upload: a user's own." }
+        databaseType: { type: string, maxLength: 128, description: "As the file names itself, such as DBIP-Country-Lite or GeoLite2-City." }
+        buildTime: { type: string, format: date-time, description: When the file was built, from its own metadata. }
+        size: { type: integer, format: int64, description: Bytes unpacked. }
+        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        updatedAt: { type: string, format: date-time, description: When it was put in place. }
+        updatedBy: { type: string, description: The account that put it in place; absent for the package's. }
+        fileName: { type: string, description: The name an upload gave, or the one fetched. }
+        attribution: { type: string, description: "A line the page must show where regions are shown, when set: \"IP Geolocation by DB-IP\" (https://db-ip.com) for a DB-IP database, as its licence asks." }
+        attributionURL: { type: string, format: uri }
+        loaded: { type: boolean, description: "The event store has it loaded, as it last wrote down (/info traffic.regions); false for a while after a change." }
+        unchanged: { type: boolean, description: "In a download's answer: the fetched file was not newer, nothing was replaced." }
+        lastAttempt:
+          type: object
+          description: The last download or upload, failed or not.
+          required: [time, kind, ok]
+          properties:
+            time: { type: string, format: date-time }
+            kind: { type: string, enum: [download, upload] }
+            ok: { type: boolean }
+            error: { type: string }
+    PageText:
+      type: object
+      additionalProperties: false
+      properties:
+        title: { type: string, maxLength: 320, description: "At most 80 characters, one line; empty is the default." }
+        message: { type: string, maxLength: 3200, description: "At most 800 characters; line breaks allowed; empty is the default." }
+    SiteLocation:
+      type: object
+      additionalProperties: false
+      required: [name, lat, lon]
+      description: "Where the sites behind a gateway are, for the dashboard's map. The console picks it from a list of cities; any point is accepted."
+      properties:
+        name: { type: string, minLength: 1, maxLength: 256, description: "Shown beside the point, at most 64 characters, one line." }
+        country: { type: string, pattern: "^[A-Z]{2}$", description: ISO 3166-1 alpha-2, optional. }
+        lat: { type: number, minimum: -90, maximum: 90 }
+        lon: { type: number, minimum: -180, maximum: 180 }
     Defaults:
       type: object
       additionalProperties: false
@@ -2667,6 +4240,7 @@ components:
           properties:
             measured: { type: string, format: date-time }
             retentionSeconds: { type: integer }
+            retentionUnreadable: { type: boolean, description: On a host, the stored setting cannot be read; nothing is deleted by age, retentionSeconds is the flag's. }
             maxBytes: { type: integer }
             bytes: { type: [integer, "null"], description: Null when not measured. }
             passesStopAt: { type: number }
@@ -2694,11 +4268,193 @@ components:
                 type: object
                 required: [class, rows, limit]
                 properties:
-                  class: { type: string, enum: [normal, refused, signin] }
+                  class: { type: string, enum: [normal, refused, signin, read], description: "read only on a host." }
                   rows: { type: [integer, "null"] }
                   limit: { type: integer }
                   oldest: { type: string, format: date-time }
+            retentionUnreadable: { type: boolean, description: As for events. }
             problem: { type: string, enum: [not-reached, unreadable] }
+        host:
+          allOf: [{ $ref: "#/components/schemas/HostRetention" }]
+          description: On a host, to the audit log's readers only, as audit; absent for other readers.
+    HostRetentionSettings:
+      type: object
+      description: Whole hours; absent or 0 leaves the service's flag (the access log's, its default).
+      properties:
+        eventsHours: { type: integer, minimum: 1, maximum: 8760 }
+        auditHours: { type: integer, minimum: 24, maximum: 87600 }
+        accessLogHours: { type: integer, minimum: 1, maximum: 8760, description: "How long the access log's files are kept; 168 by default." }
+        accessLogMaxMiB: { type: integer, minimum: 64, maximum: 102400, description: "The most the access log's files take, MiB, to protect the disk; 4096 by default, and in effect never more than half of what the log could take of its file system (AccessLogUsage.effectiveMaxBytes). The oldest are deleted past it, never the file being written; past it with nothing left to delete, entries are dropped." }
+        accessLogOff: { type: boolean, description: "No entries are written (counted as dropped, off); the files kept stay until age or size deletes them." }
+    HostRetention:
+      type: object
+      description: On a host only.
+      required: [settings, resourceVersion, file, limits, defaults]
+      properties:
+        settings: { $ref: "#/components/schemas/HostRetentionSettings" }
+        resourceVersion: { type: string }
+        file: { type: string }
+        problem: { type: string, enum: [unreadable, unavailable] }
+        limits:
+          type: object
+          properties:
+            minEventsHours: { type: integer }
+            maxEventsHours: { type: integer }
+            minAuditHours: { type: integer }
+            maxAuditHours: { type: integer }
+            minAccessLogHours: { type: integer }
+            maxAccessLogHours: { type: integer }
+            minAccessLogMiB: { type: integer }
+            maxAccessLogMiB: { type: integer }
+        defaults:
+          type: object
+          description: What an unset field leaves, when known to the control plane; the event store's flag is not.
+          properties:
+            auditHours: { type: integer }
+            accessLogHours: { type: integer }
+            accessLogMaxMiB: { type: integer }
+        accessLog: { $ref: "#/components/schemas/AccessLogUsage" }
+    AccessLogUsage:
+      type: object
+      description: On a host keeping an access log, in HostRetention, to the audit log's readers.
+      required: [dir, on, bytes, files, written, dropped]
+      properties:
+        dir: { type: string }
+        on: { type: boolean, description: Entries are written now. }
+        bytes: { type: [integer, "null"], description: What the files take; null when the directory could not be measured. }
+        files: { type: [integer, "null"] }
+        oldestHour: { type: string, format: date-time, description: The hour of the oldest file kept. }
+        keptHours: { type: integer, description: "How far back the files kept go, measuredAt less the oldest hour, in whole hours." }
+        limitedBySize: { type: boolean, description: "The size bound, not accessLogHours, limits how far back the log goes: files the age would keep were deleted, or are about to be." }
+        effectiveMaxBytes: { type: integer, description: "The size bound in effect, set at each round: accessLogMaxMiB, or half of what the log could take of its file system (its own files and what is free) when that is less, at least 1 MiB." }
+        limitedBy: { type: string, enum: [setting, disk], description: Which of the two effectiveMaxBytes is. }
+        diskFreeBytes: { type: integer, description: What the file system had free for the service; absent when it could not be measured (the setting then holds). }
+        measuredAt: { type: string, format: date-time, description: When bytes and files were measured (each minute). }
+        problem: { type: string, enum: [unknown], description: The directory could not be measured. }
+        written: { type: integer, description: Entries written since the control plane started. }
+        dropped:
+          type: object
+          description: Entries dropped since the control plane started, by reason.
+          properties:
+            "off": { type: integer, description: The access log is turned off. }
+            queue-full: { type: integer, description: More arrived than the writer took. }
+            full: { type: integer, description: The size bound reached with nothing left to delete. }
+            write-error: { type: integer }
+    AccessLogEntry:
+      type: object
+      description: "One HTTP request. Never a body, a cookie's value or a sensitive header's value; the query string as the settings say (redacted by default)."
+      required: [time, gateway, status, bytesIn, bytesOut, durationMs]
+      properties:
+        time: { type: string, format: date-time, description: When the request began. }
+        requestId: { type: string, maxLength: 64 }
+        gateway: { type: string, description: The gateway its client certificate named. }
+        client: { type: string, description: The client's address, as the gateway judged it (trusted proxies applied). }
+        peer: { type: string, description: The direct peer's address. }
+        country: { type: string, description: "ISO 3166 code of the client's address from the region database; internal for private, loopback, link-local and shared ranges; absent when not known." }
+        method: { type: string }
+        scheme: { type: string, maxLength: 16 }
+        host: { type: string, maxLength: 255, description: Lower case. }
+        path: { type: string, maxLength: 2048, description: The path the client asked for, without query string or fragment. }
+        query: { type: string, maxLength: 2048, description: "The query string without ?, as the settings say: values of sensitive parameter names replaced by ***, a part that does not decode replaced whole; absent with query off." }
+        protocol: { type: string, enum: [HTTP/1.0, HTTP/1.1, HTTP/2, HTTP/3] }
+        status: { type: integer, description: 0 when no response was sent. }
+        responseFlags: { type: string, description: "Envoy's response flags, short codes joined by commas (UH, UT, ...)." }
+        responseDetails: { type: string, maxLength: 256, description: "Envoy's response code details (via_upstream, route_not_found, ...)." }
+        terminationDetails: { type: string, maxLength: 256, description: Why Envoy closed the connection, when it did. }
+        bytesIn: { type: integer, description: Request body bytes. }
+        bytesOut: { type: integer, description: Response body bytes. }
+        requestHeaderBytes: { type: integer }
+        responseHeaderBytes: { type: integer }
+        durationMs: { type: integer }
+        upstreamMs: { type: integer, description: To the first byte from the backend; absent when none came. }
+        timeToLastRxMs: { type: integer, description: To the request's last byte received. }
+        timeToFirstUpstreamTxMs: { type: integer }
+        timeToLastUpstreamTxMs: { type: integer }
+        timeToLastUpstreamRxMs: { type: integer }
+        timeToFirstDownstreamTxMs: { type: integer }
+        timeToLastDownstreamTxMs: { type: integer }
+        route: { type: string, maxLength: 256 }
+        upstreamCluster: { type: string, maxLength: 256 }
+        upstreamHost: { type: string, maxLength: 256 }
+        attempts: { type: integer, description: Requests sent to backends, retries included. }
+        upstreamFailure: { type: string, maxLength: 256, description: Why the connection to the backend failed. }
+        listenerPort: { type: integer, description: The gateway port the request came to. }
+        userAgent: { type: string, maxLength: 512 }
+        referer: { type: string, maxLength: 2048, description: Its query string as the settings say, like query; without fragment. }
+        forwardedFor: { type: string, maxLength: 512, description: X-Forwarded-For as received. }
+        tlsVersion: { type: string, enum: [TLSv1, TLSv1.1, TLSv1.2, TLSv1.3] }
+        tlsCipher: { type: string, maxLength: 128 }
+        sni: { type: string, maxLength: 255 }
+        ja3: { type: string, maxLength: 64, description: The client hello's JA3 hash; TLS only. }
+        truncated: { type: boolean, description: "The entry was longer than a line the log reads back: query, userAgent, referer, forwardedFor and headers were left out and path cut to 256 bytes. Not expected with the fields' bounds; a guard." }
+        headers:
+          type: object
+          description: The request headers listed in the settings that the request had, by lower-case name; a sensitive one (AccessLogSettingsView.defaults) by length only.
+          additionalProperties:
+            type: object
+            required: [length]
+            properties:
+              value: { type: string, maxLength: 256, description: "Absent when redacted; cut at 256 bytes." }
+              length: { type: integer }
+              redacted: { type: boolean }
+    AccessLogItem:
+      allOf:
+        - { $ref: "#/components/schemas/AccessLogEntry" }
+        - type: object
+          properties:
+            waf:
+              type: object
+              description: The WAF's decision of the request, when it blocked or flagged it (detection only); blocked over flagged.
+              required: [action, eventTime]
+              properties:
+                action: { type: string, enum: [blocked, flagged] }
+                status: { type: integer, description: The status the WAF answered, when it blocked. }
+                ruleIds: { type: array, maxItems: 32, items: { type: string }, description: Rules layer signals' ids. }
+                categories: { type: array, maxItems: 32, items: { type: string } }
+                layers: { type: array, maxItems: 32, items: { type: string } }
+                route: { type: string }
+                eventTime: { type: string, format: date-time, description: "The event's time: with requestId, finds it under /events." }
+    AccessLogList:
+      type: object
+      required: [since, until, items, partial, scannedBytes, skippedLines]
+      properties:
+        since: { type: string, format: date-time }
+        until: { type: string, format: date-time }
+        items: { type: array, items: { $ref: "#/components/schemas/AccessLogItem" }, description: Newest first. }
+        partial: { type: boolean, description: The search stopped before reading every file of the range; items are what was found. }
+        reason: { type: string, enum: [budget, timeout], description: Why it stopped, when partial. }
+        scannedFrom: { type: string, format: date-time, description: "Everything from this hour to until was read: with partial set, entries older than it may be missing." }
+        scannedBytes: { type: integer }
+        skippedLines: { type: integer, description: Lines that did not read (cut short by a crash, or too long); never shown. }
+        wafUnavailable: { type: boolean, description: "The WAF's decisions could not be looked up: items carry no waf, which says nothing of whether there were any." }
+        wafReason: { type: string, enum: [not-configured, unavailable] }
+    AccessLogSettings:
+      type: object
+      description: All optional; empty is the defaults.
+      properties:
+        headers: { type: array, maxItems: 16, items: { type: string, pattern: "^[a-z0-9!#$%&'*+.^_`|~-]{1,64}$" }, description: Request headers logged; sensitive ones by length only. }
+        query: { type: string, enum: [redact, full, "off"], default: redact }
+        redact: { type: array, maxItems: 64, items: { type: string, pattern: "^[a-z0-9._~\\[\\]-]{1,64}$" }, description: Parameter names redacted beside the defaults, matched in any case after percent-decoding. }
+    AccessLogSettingsView:
+      type: object
+      required: [settings, resourceVersion, file, defaults, limits]
+      properties:
+        settings: { $ref: "#/components/schemas/AccessLogSettings" }
+        resourceVersion: { type: string }
+        file: { type: string }
+        problem: { type: string, enum: [unreadable], description: "The stored settings do not read: neither header nor query string is logged." }
+        defaults:
+          type: object
+          properties:
+            query: { type: string }
+            redact: { type: array, items: { type: string }, description: "Parameter names always redacted, whole; so is a name holding token, password, passw, pwd, passcode, passphrase, secret, credential, apikey, api_key, access_key, private_key, signature, session, jwt, assertion, saml, verifier or license, in any case; so is a name whose last word is key, sign, pin, otp or hash, or that ends in pass or code once separators are dropped (postal, country, status, error and the like codes aside). A value under any name, or a part with no name, that looks like a JWT or JWE (Bearer before it or not) is redacted too; a ; within a parameter is looked into for names, and from a sensitive one on the rest of the parameter is redacted." }
+            sensitiveHeaders: { type: array, items: { type: string } }
+            sensitiveHeaderParts: { type: array, items: { type: string }, description: A header whose name holds one is sensitive too. }
+        limits:
+          type: object
+          properties:
+            maxHeaders: { type: integer }
+            maxRedactNames: { type: integer }
     Certificate:
       type: object
       required: [platform, state]
@@ -3004,6 +4760,7 @@ components:
               count: { type: integer, format: int64 }
         unknown: { type: integer, format: int64, description: Requests the mmdb could not place (or, for a country scope, placed at country level only). }
         unresolved: { type: integer, format: int64, description: Requests outside each minute's top 64 networks, never looked up. }
+        internal: { type: integer, format: int64, description: "Requests from private, loopback, link-local or shared (RFC 6598) addresses among the networks looked up, not counted in unknown; 0 for a country scope. Absent from older control planes." }
         coverage: { $ref: "#/components/schemas/TrafficCoverage" }
         incomplete: { $ref: "#/components/schemas/TrafficIncomplete" }
     TrafficRate:
@@ -3124,7 +4881,7 @@ components:
     Account:
       type: object
       additionalProperties: false
-      required: [name, role, allNamespaces, namespaces, disabled, mustChangePassword, created, updated]
+      required: [name, role, allNamespaces, namespaces, disabled, mustChangePassword, totpEnabled, mustEnrollTOTP, created, updated]
       properties:
         name: { type: string }
         role: { type: string, enum: [admin, viewer] }
@@ -3132,16 +4889,182 @@ components:
         namespaces: { type: array, items: { type: string } }
         disabled: { type: boolean }
         mustChangePassword: { type: boolean }
+        totpEnabled: { type: boolean, description: The account uses two-step verification. }
+        mustEnrollTOTP: { type: boolean, description: "Two-step verification is required for every account and this one has none: the session is restricted to GET and DELETE /session and the /session/totp/enrollment paths; anything else answers 403 until it is set up." }
         created: { type: string, format: date-time }
         updated: { type: string, format: date-time }
+
+    AccountState:
+      type: object
+      additionalProperties: false
+      description: "An Account as GET /accounts lists it: its fields, and these."
+      required: [name, role, allNamespaces, namespaces, disabled, mustChangePassword, totpEnabled, mustEnrollTOTP, created, updated, lockedSources, lockedUntil, secondStepSuspendedUntil, lastSignIn]
+      properties:
+        name: { type: string }
+        role: { type: string, enum: [admin, viewer] }
+        allNamespaces: { type: boolean }
+        namespaces: { type: array, items: { type: string } }
+        disabled: { type: boolean }
+        mustChangePassword: { type: boolean }
+        totpEnabled: { type: boolean }
+        mustEnrollTOTP: { type: boolean }
+        created: { type: string, format: date-time }
+        updated: { type: string, format: date-time }
+        lockedSources: { type: integer, minimum: 0, description: "Sources locked out of the account now (the audit log names them)." }
+        lockedUntil: { type: string, format: date-time, nullable: true, description: The latest end of those locks; null when none. }
+        secondStepSuspendedUntil: { type: string, format: date-time, nullable: true }
+        lastSignIn:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [time, source]
+          description: "The last sign-in that opened a session (a password sign-in without two-step verification, or a second step); renewals are not sign-ins. Null when never."
+          properties:
+            time: { type: string, format: date-time }
+            source: { type: string, description: "The client address as the control plane saw it (through X-Forwarded-For from a trusted proxy)." }
+
+    OwnSession:
+      type: object
+      additionalProperties: false
+      required: [id, created, lastSeen, expires, source, userAgent, current]
+      properties:
+        id: { type: string, pattern: "^[0-9a-f]{16}$", description: "Derived from the session's identifier by a one-way hash; the cookie cannot be worked back from it." }
+        created: { type: string, format: date-time }
+        lastSeen: { type: string, format: date-time }
+        expires: { type: string, format: date-time, description: "Its absolute end under the sign-in rules now; it ends sooner when idle." }
+        source: { type: string, description: "Where it was opened from; empty for sessions from before this field." }
+        userAgent: { type: string, maxLength: 256, description: "The User-Agent it was opened with, printable ASCII only (others as ?)." }
+        current: { type: boolean }
+
+    SessionsEnded:
+      type: object
+      additionalProperties: false
+      required: [ended]
+      properties:
+        ended: { type: integer, minimum: 0 }
+
+    SecondStepRequired:
+      type: object
+      additionalProperties: false
+      required: [secondStep]
+      description: The 202 of POST /session for an account with two-step verification; no cookie is set.
+      properties:
+        secondStep:
+          type: object
+          additionalProperties: false
+          required: [token, expires, methods]
+          properties:
+            token: { type: string, description: "For POST /session/second-step; 5 minutes, good once, bound to this source." }
+            expires: { type: string, format: date-time }
+            methods: { type: array, items: { type: string, enum: [totp, recovery] } }
+
+    TwoStepState:
+      type: object
+      additionalProperties: false
+      required: [available]
+      properties:
+        available: { type: boolean, description: "Codes can be made and checked: the control plane has its key." }
+        reason: { type: string, description: Why not, when not. }
+        recoveryCodesLeft: { type: integer, minimum: 0, maximum: 10, description: "Recovery codes not yet used; only for an account with two-step verification on." }
+
+    TOTPEnrollment:
+      type: object
+      additionalProperties: false
+      required: [secret, uri, expires]
+      properties:
+        secret: { type: string, description: "Base32, for typing into an authenticator; shown this once." }
+        uri: { type: string, description: "otpauth://totp/MXWAF:<name>?secret=…&issuer=MXWAF&algorithm=SHA1&digits=6&period=30, for a QR code drawn in the page (never sent elsewhere)." }
+        expires: { type: string, format: date-time, description: Confirm before this. }
+
+    ApiToken:
+      type: object
+      required: [id, name, hint, access, createdBy, created, expires]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        hint: { type: string, description: The secret's first characters, to tell tokens apart. }
+        access: { type: string, enum: [read, write] }
+        createdBy: { type: string }
+        created: { type: string, format: date-time }
+        expires: { type: string, format: date-time }
+        lastUsed: { type: string, format: date-time, description: Within 5 minutes. }
+    LoginSecuritySettings:
+      type: object
+      additionalProperties: false
+      description: "Absent or 0 is unset: the default (in LoginSecurityView.builtIn). Ranges in LoginSecurityView.ranges."
+      properties:
+        idleTimeoutSeconds: { type: integer, description: "300–28800; default 1800." }
+        absoluteTimeoutSeconds: { type: integer, description: "3600–604800, not below the idle timeout in effect; default 43200. The cookie's Max-Age." }
+        maxSessions: { type: integer, description: "1–50; default 20." }
+        maxFailures: { type: integer, description: "Failures from one source for one account before a lock, 3–20; default 10." }
+        lockSeconds: { type: integer, description: "60–86400; default 900." }
+        sourceSignInsPerMinute: { type: integer, description: "3–60; default 10." }
+        minPasswordLength: { type: integer, description: "10–64; default 12. Below 12 is a loosening (confirmRelax and a reason)." }
+        requireTOTP: { type: boolean, description: "Every account must use two-step verification; those without it get a restricted session (Account.mustEnrollTOTP). Default false." }
+        allowWeakPasswords: { type: boolean, description: "Turn off the pattern rules for new passwords (common word, keyboard or alphabet run, repeat, fewer than 5 different characters). Default false; true is a loosening. The length, not containing the account's or the product's name, and not being the current password still apply. Absent is false." }
+        passwordCharClasses: { type: integer, description: "How many of the four kinds a new password must have: lower-case a–z, upper-case A–Z, digits 0–9, anything else that shows (symbols, the space, other scripts; control, format and other space characters count as none). 0–4; default 0 (none asked). Lower is a loosening. Absent is 0. New, reset and created passwords only; a password already set is checked at its next change." }
+        reauthSeconds: { type: integer, description: "How long a sign-in or a re-authentication counts for the operations that ask for a fresh proof, 300–28800; default 300. Longer is a loosening. A sign-in does not count for a new API token, new recovery codes or a new authenticator. Shorter applies to the proofs already given too." }
+
+    LoginSecurityRevision:
+      type: object
+      required: [time, by, before, after, relaxations]
+      properties:
+        time: { type: string, format: date-time }
+        by: { type: string, description: The account, or the host command line. }
+        before: { $ref: "#/components/schemas/LoginSecuritySettings" }
+        after: { $ref: "#/components/schemas/LoginSecuritySettings" }
+        relaxations: { type: array, items: { $ref: "#/components/schemas/LoginSecurityRelaxation" } }
+        reason: { type: string }
+        beforeUnknown: { type: boolean, description: "The stored settings did not read then: before is not what was in force, and it cannot be restored." }
+        restored: { type: string, format: date-time, description: The time of the change this one went back to. }
+
+    LoginSecurityRelaxation:
+      type: object
+      required: [field, from, to]
+      properties:
+        field: { type: string }
+        from: { type: string, description: The value in force before, as text. }
+        to: { type: string }
+
+    LoginSecurityView:
+      type: object
+      required: [settings, effective, builtIn, ranges, resourceVersion, configMap, twoStep, history]
+      properties:
+        settings: { $ref: "#/components/schemas/LoginSecuritySettings" }
+        effective: { $ref: "#/components/schemas/LoginSecuritySettings" }
+        builtIn: { $ref: "#/components/schemas/LoginSecuritySettings" }
+        ranges:
+          type: object
+          additionalProperties:
+            type: object
+            required: [min, max]
+            properties: { min: { type: integer }, max: { type: integer } }
+        resourceVersion: { type: string, description: 'For the next PUT; "0" for a host file not written yet.' }
+        configMap: { type: string, description: "namespace/name of the ConfigMap, or the file on a host." }
+        problem: { type: string, enum: [missing, unreadable, unavailable], description: "missing: the ConfigMap is gone (run helm upgrade); unreadable: written past the API and not valid; unavailable: could not be read now." }
+        problemDetail: { type: string }
+        twoStep: { $ref: "#/components/schemas/TwoStepState" }
+        history: { type: array, maxItems: 20, items: { $ref: "#/components/schemas/LoginSecurityRevision" }, description: "Newest first; administrator accounts of all namespaces only." }
+
+    LoginSecurityConflict:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          properties:
+            relaxations: { type: array, items: { $ref: "#/components/schemas/LoginSecurityRelaxation" } }
+            beforeUnknown: { type: boolean }
 
     Session:
       type: object
       additionalProperties: false
-      required: [account, csrfToken]
+      required: [account, csrfToken, minPasswordLength, twoStep]
       properties:
         account: { $ref: "#/components/schemas/Account" }
         csrfToken: { type: string, description: "Sent back as X-MXWAF-CSRF on every method but GET and HEAD." }
+        minPasswordLength: { type: integer, description: The shortest new password now (the sign-in rules). }
+        allowWeakPasswords: { type: boolean, description: "The pattern rules are off now (LoginSecuritySettings.allowWeakPasswords); absent is false." }
+        passwordCharClasses: { type: integer, description: "Kinds of character a new password must have now, 0–4; absent is 0." }
+        twoStep: { $ref: "#/components/schemas/TwoStepState" }
 
     CreateMeta:
       description: Only these fields; labels, annotations, finalizers and the rest answer 400. Must equal the path.
@@ -3703,8 +5626,24 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [backendRefs]
+            description: "Either backendRefs, or (the redirect to HTTPS) one filter and no matches but PathPrefix /."
             properties:
+              filters:
+                type: array
+                maxItems: 1
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [type, requestRedirect]
+                  properties:
+                    type: { type: string, enum: [RequestRedirect] }
+                    requestRedirect:
+                      type: object
+                      additionalProperties: false
+                      required: [scheme, statusCode]
+                      properties:
+                        scheme: { type: string, enum: [https] }
+                        statusCode: { type: integer, enum: [301] }
               matches:
                 type: array
                 maxItems: 8
@@ -3720,7 +5659,6 @@ components:
                         value: { type: string, maxLength: 1024, description: "Absolute; no ?, #, %, \\, spaces or //." }
               backendRefs:
                 type: array
-                minItems: 1
                 maxItems: 4
                 items:
                   type: object
@@ -3753,6 +5691,9 @@ components:
           properties:
             desired: { type: integer, format: int32 }
             ready: { type: integer, format: int32 }
+        location:
+          $ref: "#/components/schemas/SiteLocation"
+          description: "Where its sites are: on a host the gateway's location in the configuration file; in a cluster its GatewayPolicy's spec.location. Absent: the dashboard draws no point for it."
         pageLookLeftOut:
           type: boolean
           description: "True when the Gateway serves the module's default visitor pages because the installation's look would make its WAF configuration not valid (too long beside the rule files). Taken from the Gateway condition of type mxwaf.matrixplus.io/PageLook with status False and reason LeftOut, which is there only while that holds; absent otherwise. Judge by this field or that condition's type and reason, never by a message's words."
@@ -3766,6 +5707,7 @@ components:
         used: { type: integer, description: "Objects held, in effect or not; for access_entries_total, entries held." }
         limit: { type: integer, description: "0 is no limit." }
         over: { type: integer, description: "Objects left out (status OverQuota); for access_entries_total, routes closed (503) for their gateways' access budgets. A Gateway that cannot be served is not counted." }
+        unknown: { type: boolean, description: "On a host, access_entries: a gateway is not built yet, so used is a floor; show it as not known." }
     QuotaView:
       type: object
       required: [namespaces]

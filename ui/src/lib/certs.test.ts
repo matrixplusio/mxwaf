@@ -54,3 +54,11 @@ test("days left", () => {
   assert.equal(daysText(0, "expired", zh), "已过期");
   assert.equal(daysText(-3, "expired", zh), "已过期 3 天");
 });
+
+test("a host's listener certificates are named by listener", () => {
+  assert.equal(certName({ namespace: "file", name: "https.c0" }, t), "Listener https · #1");
+  assert.equal(certName({ namespace: "file", name: "web.tls.c2" }, t), "Listener web.tls · #3");
+  assert.equal(certName({ namespace: "file", name: "odd" }, t), "file/odd");
+  assert.equal(certStateLabel("missing", t, true).text, "File not found");
+  assert.equal(certStateLabel("missing", t).text, "Secret not found");
+});

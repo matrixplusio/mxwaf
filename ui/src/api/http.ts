@@ -1,6 +1,8 @@
 import { ApiError, type Backend } from "./backend.ts";
 import { CSRF_HEADER } from "./session.ts";
-import type { AlertHistory, AlertingView, DefaultsPreview, DefaultsSettings, DefaultsView, AlertTestResult, AnyPolicy, AppearanceView, AuditList, AuditNote, ErrorPageSet, EventOutputStatus, AuthPolicy, EventCounts, EventQuery, NamespaceList, Page, PolicyKind, ReadOnlyPolicyKind, ReasonCount, RouteKind, RouteSummary, TrafficPaths, TrafficRange, TrafficTop, TrafficView, WafEvent, GlobalIpGroups, IpGroup, IpGroupSummary, QuotaView, CertificateList, RetentionView } from "./types.ts";
+import { withReauth } from "./reauth.ts";
+import type { HostConfig, HostConfigCheck, HostConfigHistoryEntry, HostConfigWritten, HostFile, HostFileKind, HostRelaxation } from "./types.ts";
+import type { AccessLogList, AccessLogSettingsView, AlertHistory, AlertingView, DefaultsPreview, DefaultsSettings, DefaultsView, AlertTestResult, AnyPolicy, AppearanceView, AuditList, AuditNote, ErrorPageSet, EventOutputStatus, AuthPolicy, EventCounts, EventQuery, NamespaceList, Page, PolicyKind, ReadOnlyPolicyKind, ReasonCount, RouteKind, RouteSummary, TrafficPaths, TrafficRange, TrafficTop, TrafficView, WafEvent, GlobalIpGroups, IpGroup, IpGroupSummary, QuotaView, CertificateList, RetentionView, HostRetention, RetentionShorten, ApiToken, ApiTokenList, ApiTokenMade } from "./types.ts";
 
 const COLLECTION: Record<PolicyKind, string> = { waf: "wafpolicies", access: "accesspolicies" };
 const seg = encodeURIComponent;
@@ -50,7 +52,7 @@ export function httpBackend(csrf: string, onUnauthenticated: () => void): Backen
   // Event and traffic reads, and a Gateway's routes, queue here: the API answers 429 past
   // its per-caller bound rather than waiting, and a wall reads several namespaces at once.
   async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    const queued = path.startsWith("/traffic/") || path.startsWith("/audit") || path === "/settings/event-output" || path === "/settings/retention" || path === "/settings/certificates" || /^(\/namespaces\/[^/]+)?\/quota$/.test(path) || /^\/namespaces\/[^/]+\/gateways\/[^/]+$/.test(path) || /\/events(\/|\?|$)/.test(path) || /^\/namespaces\/[^/]+\/gateways\/[^/]+\/routes(\?|$)/.test(path);
+    const queued = path.startsWith("/traffic/") || path.startsWith("/host/access-log") || path.startsWith("/audit") || path === "/settings/event-output" || path === "/settings/retention" || path === "/settings/certificates" || /^(\/namespaces\/[^/]+)?\/quota$/.test(path) || /^\/namespaces\/[^/]+\/gateways\/[^/]+$/.test(path) || /\/events(\/|\?|$)/.test(path) || /^\/namespaces\/[^/]+\/gateways\/[^/]+\/routes(\?|$)/.test(path);
     if (method !== "GET" || !queued) return send<T>(method, path, body, signal);
     const release = await queries(signal);
     try {
@@ -63,19 +65,22 @@ export function httpBackend(csrf: string, onUnauthenticated: () => void): Backen
   async function send<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     let res: Response;
     try {
-      res = await fetch(`/api/v1${path}`, {
+      res = await withReauth(() =>
+        fetch(`/api/v1${path}`, {
         method,
         headers: {
           ...(method === "GET" || method === "HEAD" ? {} : { [CSRF_HEADER]: csrf }),
-          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...(body === undefined ? {} : { "Content-Type": body instanceof Blob ? "application/octet-stream" : "application/json" }),
         },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        // A file goes as it is: the region database's upload.
+        body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
         credentials: "same-origin",
         cache: "no-store",
         // A redirect could carry the request somewhere unexpected.
         redirect: "error",
         signal,
-      });
+      }),
+      );
     } catch {
       throw new ApiError(0, signal?.aborted ? "request cancelled" : "network error");
     }
@@ -87,6 +92,25 @@ export function httpBackend(csrf: string, onUnauthenticated: () => void): Backen
     } catch {
       // Something other than the API answered, such as a proxy's or a static server's page.
       throw new ApiError(0, "the response is not from the management API");
+    }
+  }
+
+  // A file the API writes in full before sending, such as an access log export: not queued
+  // (the server allows one at a time and says so with 429), and read as bytes.
+  async function file(path: string, signal?: AbortSignal): Promise<{ blob: Blob; name?: string }> {
+    let res: Response;
+    try {
+      res = await withReauth(() => fetch(`/api/v1${path}`, { method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error", signal }));
+    } catch {
+      throw new ApiError(0, signal?.aborted ? "request cancelled" : "network error");
+    }
+    if (res.status === 401) onUnauthenticated();
+    if (!res.ok) throw await toError(res);
+    try {
+      const deleted = /files-deleted=(\d+)/.exec(res.headers.get("Mxwaf-Export-Partial") ?? "");
+      return { blob: await res.blob(), name: attachmentName(res.headers.get("Content-Disposition")), ...(deleted ? { filesDeleted: Number(deleted[1]) } : {}) };
+    } catch {
+      throw new ApiError(0, signal?.aborted ? "request cancelled" : "network error");
     }
   }
 
@@ -127,6 +151,8 @@ export function httpBackend(csrf: string, onUnauthenticated: () => void): Backen
     },
     listEvents: async (ns, query, signal) =>
       withEventFields(withItems(await call<Page<WafEvent>>("GET", `/namespaces/${seg(ns)}/events${eventParams(query)}`, undefined, signal))),
+    listGatewayEvents: async (ns, name, query, signal) =>
+      withEventFields(withItems(await call<Page<WafEvent>>("GET", `/namespaces/${seg(ns)}/gateways/${seg(name)}/events${eventParams(query)}`, undefined, signal))),
     eventCounts: (ns, query, signal) =>
       call<EventCounts>("GET", `${ns === null ? "" : `/namespaces/${seg(ns)}`}/events/counts${eventParams(query)}`, undefined, signal),
     quota: async (ns, signal) => {
@@ -200,6 +226,11 @@ export function httpBackend(csrf: string, onUnauthenticated: () => void): Backen
       return { ...v, settings: v.settings ?? {}, defaults: v.defaults ?? {} };
     },
     putAppearance: (settings, resourceVersion) => call("PUT", "/settings/appearance", { ...settings, resourceVersion }),
+    getTrafficSwitch: () => call("GET", "/settings/traffic"),
+    putTrafficSwitch: (enabled, resourceVersion) => call("PUT", "/settings/traffic", { enabled, resourceVersion }),
+    getGeoIP: (signal) => call("GET", "/settings/geoip", undefined, signal),
+    downloadGeoIP: (force) => call("POST", "/settings/geoip/download", force ? { force } : {}),
+    uploadGeoIP: (file, name) => call("POST", `/settings/geoip/upload${name ? `?name=${seg(name.slice(0, 128))}` : ""}`, file),
     listErrorPages: async () => {
       const l = await call<{ items: ErrorPageSet[] | null }>("GET", "/settings/error-pages");
       return { items: (l.items ?? []).map((e) => ({ ...e, classes: e.classes ?? [], pages: e.pages ?? [] })) };
@@ -216,6 +247,24 @@ export function httpBackend(csrf: string, onUnauthenticated: () => void): Backen
       const v = await call<RetentionView>("GET", "/settings/retention", undefined, signal);
       return v.audit ? { ...v, audit: { ...v.audit, classes: v.audit.classes ?? [] } } : v;
     },
+    accessLog: async (query, signal) => {
+      const l = await call<AccessLogList>("GET", `/host/access-log${eventParams(query as Record<string, string | number | undefined>)}`, undefined, signal);
+      return { ...l, items: l.items ?? [], scannedBytes: l.scannedBytes ?? 0, skippedLines: l.skippedLines ?? 0, wafUnavailable: l.wafUnavailable === true };
+    },
+    exportAccessLog: (query, format, signal) =>
+      file(`/host/access-log/export${eventParams({ ...(query as Record<string, string | number | undefined>), format })}`, signal),
+    getAccessLogSettings: async (signal) => withAccessLogSettings(await call<AccessLogSettingsView>("GET", "/settings/access-log", undefined, signal)),
+    putAccessLogSettings: async (body) => withAccessLogSettings(await call<AccessLogSettingsView>("PUT", "/settings/access-log", body)),
+    putRetention: async (body) => {
+      const h = await call<HostRetention>("PUT", "/settings/retention", body);
+      return { ...h, settings: h.settings ?? {}, defaults: h.defaults ?? {} };
+    },
+    listApiTokens: async (signal) => {
+      const l = await call<ApiTokenList>("GET", "/settings/api-tokens", undefined, signal);
+      return { ...l, items: l.items ?? [], expired: l.expired ?? [], maxExpired: l.maxExpired ?? 0 };
+    },
+    createApiToken: (body) => call<ApiTokenMade>("POST", "/settings/api-tokens", body),
+    revokeApiToken: (id) => call<ApiToken>("DELETE", `/settings/api-tokens/${encodeURIComponent(id)}`),
     certificates: async (signal) => {
       const l = await call<CertificateList>("GET", "/settings/certificates", undefined, signal);
       return { ...l, items: (l.items ?? []).map((c) => ({ ...c, gateways: c.gateways ?? [], dnsNames: c.dnsNames ?? [] })) };
@@ -235,8 +284,40 @@ export function httpBackend(csrf: string, onUnauthenticated: () => void): Backen
       return { ...p, changes: p.changes ?? [], warnings: p.warnings ?? [], affected, partial: p.partial === true, reconnects: p.reconnects === true, relaxes: p.relaxes === true };
     },
     putDefaults: async (body) => withDefaultsFields(await call<DefaultsView>("PUT", "/settings/defaults", { ...body, settings: defaultsBody(body.settings) })),
+    hostConfig: () => call<HostConfig>("GET", "/host/config"),
+    checkHostConfig: async (document) => {
+      const c = await call<HostConfigCheck>("POST", "/host/config/check", { document });
+      return { problems: c.problems ?? [], relaxations: c.relaxations ?? [] };
+    },
+    checkHostRestore: async (id) => {
+      const c = await call<HostConfigCheck>("POST", "/host/config/check", { restoreOf: id });
+      return { problems: c.problems ?? [], relaxations: c.relaxations ?? [] };
+    },
+    putHostConfig: (body) => call<HostConfigWritten>("PUT", "/host/config", body),
+    hostHistory: async () => ({ items: (await call<{ items?: HostConfigHistoryEntry[] }>("GET", "/host/config/history")).items ?? [] }),
+    hostHistoryEntry: (id) => call<HostConfig>("GET", `/host/config/history/${historyId(id)}`),
+    restoreHostConfig: (id, base, relax) =>
+      call<HostConfigWritten>("POST", `/host/config/history/${historyId(id)}/restore`, { base, ...(relax ? { confirmRelax: true, reason: relax.reason } : {}) }),
+    hostFiles: async (kind) => ({ items: (await call<{ items?: HostFile[] }>("GET", `/host/files/${HOST_FILE_PATH[kind]}`)).items ?? [] }),
+    putHostFile: (kind, name, body) => call<HostFile>("PUT", `/host/files/${HOST_FILE_PATH[kind]}/${hostFileName(name)}`, body),
+    deleteHostFile: (kind, name) => call<void>("DELETE", `/host/files/${HOST_FILE_PATH[kind]}/${hostFileName(name)}`),
   };
 }
+
+// Fixed paths, never the caller's text.
+const HOST_FILE_PATH: Record<HostFileKind, string> = { certificates: "certificates", cas: "cas" };
+
+// Path segments of the /host paths, checked against the contract's patterns before they go
+// into a URL: a name from a form is not trusted to stay one segment.
+export function historyId(id: string): string {
+  if (!/^[0-9]{1,20}-[0-9a-f]{64}$/.test(id)) throw new ApiError(400, "not a history entry");
+  return id;
+}
+export function hostFileName(name: string): string {
+  if (!HOST_FILE_NAME.test(name)) throw new ApiError(400, "not a file name");
+  return name;
+}
+export const HOST_FILE_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
 // Unset fields go as absent: an empty list or a zero is not a setting.
 export function defaultsBody(s: DefaultsSettings): DefaultsSettings {
@@ -311,7 +392,7 @@ export function withAudit(audit?: AuditNote): { audit?: AuditNote } {
   return Object.keys(note).length ? { audit: note } : {};
 }
 
-export function eventParams(query: Partial<EventQuery>): string {
+export function eventParams(query: Partial<EventQuery> | Record<string, string | number | undefined>): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
     if (value !== undefined && value !== "") params.set(key, String(value));
@@ -343,10 +424,31 @@ export function withItems<T>(page: Page<T>): Page<T> {
   return { ...page, items: page.items ?? [] };
 }
 
+// Lists the API leaves out when empty, filled in.
+function withAccessLogSettings(v: AccessLogSettingsView): AccessLogSettingsView {
+  return {
+    ...v,
+    settings: { ...v.settings, headers: v.settings?.headers ?? [], redact: v.settings?.redact ?? [] },
+    defaults: { ...v.defaults, redact: v.defaults?.redact ?? [], sensitiveHeaders: v.defaults?.sensitiveHeaders ?? [], sensitiveHeaderParts: v.defaults?.sensitiveHeaderParts ?? [] },
+  };
+}
+
+// The file name an attachment names, kept only if it is a plain one: no path, no quotes.
+export function attachmentName(cd: string | null): string | undefined {
+  const m = cd ? /filename="?([A-Za-z0-9._-]{1,200})"?/.exec(cd) : null;
+  return m?.[1];
+}
+
 async function toError(res: Response): Promise<ApiError> {
   try {
-    const p = (await res.json()) as { title?: string; detail?: string; problems?: string[]; instance?: string };
-    return new ApiError(res.status, p.detail ?? p.title ?? `HTTP ${res.status}`, p.problems ?? [], p.instance);
+    const p = (await res.json()) as { type?: string; title?: string; detail?: string; problems?: string[]; instance?: string; relaxations?: HostRelaxation[]; shortens?: RetentionShorten[] };
+    const retry = Number(res.headers.get("Retry-After"));
+    return new ApiError(res.status, p.detail ?? p.title ?? `HTTP ${res.status}`, p.problems ?? [], p.instance, {
+      ...(retry > 0 ? { retryAfter: retry } : {}),
+      ...(typeof p.type === "string" ? { type: p.type } : {}),
+      ...(Array.isArray(p.relaxations) ? { relaxations: p.relaxations } : {}),
+      ...(Array.isArray(p.shortens) ? { shortens: p.shortens } : {}),
+    });
   } catch {
     return new ApiError(res.status, `HTTP ${res.status}`);
   }

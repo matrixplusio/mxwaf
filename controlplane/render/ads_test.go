@@ -2,9 +2,11 @@ package render
 
 import (
 	"errors"
+	"net/netip"
 	"testing"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
@@ -113,4 +115,40 @@ func secretIn(t *testing.T, data []byte) *tlsv3.Secret {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// On a host the xDS service listens on one address; the name stays for TLS.
+func TestADSBootstrapAddress(t *testing.T) {
+	a := adsSample()
+	a.Host, a.Address = "localhost", netip.MustParseAddr("127.0.0.1")
+	files, err := ADSBootstrap(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &bootstrapv3.Bootstrap{}
+	if err := protojson.Unmarshal(files.Bootstrap, b); err != nil {
+		t.Fatal(err)
+	}
+	xds := b.StaticResources.Clusters[0]
+	sa := xds.LoadAssignment.Endpoints[0].LbEndpoints[0].GetEndpoint().Address.GetSocketAddress()
+	if xds.GetType() != clusterv3.Cluster_STATIC || sa.Address != "127.0.0.1" || sa.GetPortValue() != 18000 {
+		t.Errorf("cluster %v %v", xds.GetType(), sa)
+	}
+	tlsCtx := &tlsv3.UpstreamTlsContext{}
+	if err := xds.TransportSocket.GetTypedConfig().UnmarshalTo(tlsCtx); err != nil || tlsCtx.Sni != "localhost" {
+		t.Errorf("sni %q %v", tlsCtx.Sni, err)
+	}
+	if vc := secretIn(t, files.CASDS).GetValidationContext(); vc.MatchTypedSubjectAltNames[0].Matcher.GetSafeRegex().GetRegex() != `^localhost$` {
+		t.Errorf("name %v", vc)
+	}
+	// Without an address, the host is resolved as before.
+	files, _ = ADSBootstrap(adsSample())
+	_ = protojson.Unmarshal(files.Bootstrap, b)
+	if b.StaticResources.Clusters[0].GetType() != clusterv3.Cluster_STRICT_DNS {
+		t.Error("not resolved")
+	}
+	a.Address = netip.MustParseAddr("fe80::1%eth0")
+	if _, err := ADSBootstrap(a); err == nil {
+		t.Error("zone accepted")
+	}
 }

@@ -695,6 +695,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	build := snapshot.FromKube(res, policies, access, r.Rules)
+	build.Location = gatewayPolicies.Location(policy.ObjectRef{Namespace: gw.Namespace, Name: gw.Name})
 	build.Platform = platform.WAF()
 	build.PoliciesPast = wafPast
 	build.AccessBudget = r.accessBudget()

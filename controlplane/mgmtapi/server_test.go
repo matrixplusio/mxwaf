@@ -149,7 +149,7 @@ func TestAuthentication(t *testing.T) {
 	}
 	var info map[string]any
 	_ = json.Unmarshal(call(h, "GET", "/api/v1/info", "alice-token").Body.Bytes(), &info)
-	if info["mode"] != "kubernetes" || info["writable"] != false || info["eventStore"] != false || info["accounts"] != false || info["routeActions"] != false || info["behaviorRate"] != false || info["behaviorRelease"] != false || info["authPolicies"] != false || info["signIn"] != false || !reflect.DeepEqual(info["routeKinds"], []any{"HTTPRoute"}) || !reflect.DeepEqual(info["readOnlyPolicies"], []any{}) || info["auditLog"] != false || info["appearance"] != false || info["ipGroups"] != false || info["defaults"] != false || len(info) != 16 {
+	if info["mode"] != "kubernetes" || info["writable"] != false || info["eventStore"] != false || info["accounts"] != false || info["routeActions"] != false || info["behaviorRate"] != false || info["behaviorRelease"] != false || info["authPolicies"] != false || info["signIn"] != false || !reflect.DeepEqual(info["routeKinds"], []any{"HTTPRoute"}) || !reflect.DeepEqual(info["readOnlyPolicies"], []any{}) || info["auditLog"] != false || info["appearance"] != false || info["ipGroups"] != false || info["defaults"] != false || info["hostConfig"] != false || info["retentionWrite"] != false || info["loginSecurity"] != false || info["twoStep"] != false || info["apiTokens"] != false || info["accessLog"] != false || len(info) != 22 {
 		t.Errorf("info %v", info)
 	}
 	policy.AllowRouteBehaviorActions(true)
@@ -324,7 +324,9 @@ type recorder struct{ lines *[]string }
 
 var recorderMu sync.Mutex
 
+// Record scrubs as the real log does, so a test sees what would be kept.
 func (r recorder) Record(f map[string]any) {
+	scrub(f)
 	b, _ := json.Marshal(f)
 	recorderMu.Lock()
 	defer recorderMu.Unlock()

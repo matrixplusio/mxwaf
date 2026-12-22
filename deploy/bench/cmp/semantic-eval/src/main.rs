@@ -2,132 +2,35 @@
 //! decides, and every scoring match, so that score changes can be simulated
 //! offline. One line per request, locations in hex, never a value.
 //!
-//!   semantic-eval <crs dir> <defaults conf> <parse-only conf> <threads> <in.hexl> <out.tsv>
+//!   semantic-eval <crs dir> <defaults conf> <parse-only conf> <threads> <in.hexl> <out.tsv> [categories]
 //!
 //! Columns: line, rules verdict (semantic record), semantic layer alone,
 //! incomplete, findings, scoring matches, the 0.1 round's verdict (block,
-//! semantic block). PL1, threshold 5, 1 MiB inspected. A line the replay
-//! driver would not send is written as `unsent`.
-use mxwaf_engine::{
-    Action, Cause, Confidence, DataFile, Layer, Mode, Policy, Request, RuleSet, Semantic,
-    SourceFile, Waf,
-};
+//! semantic block); then the same with `categories` (comma-separated) decided
+//! by the semantic layer, or `-` without them; microseconds the 0.1 verdict
+//! and the switched one took; the categories the layer alone found certain
+//! findings for, and any findings for. PL1, threshold 5, 1 MiB inspected. A
+//! line the replay driver would not send is written as `unsent`.
+use mxwaf_engine::{Category, Confidence, Kind, Layer, Mode, Policy, Semantic, Waf};
+use semantic_eval::{cause, compile, hex, request};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
-// The proxy module's default (`inspect_body_bytes`), as in the 0.1 round.
-const INSPECT_BODY_BYTES: usize = 1 << 20;
-
-fn compile(prelude: &str, paths: &[PathBuf]) -> RuleSet {
-    let mut sources = vec![("prelude.conf".to_string(), prelude.to_string())];
-    let mut data = Vec::new();
-    for path in paths {
-        mxwaf_rules::collect(path, &mut sources, &mut data).expect("rule files");
-    }
-    let sources: Vec<SourceFile> = sources
-        .iter()
-        .map(|(name, text)| SourceFile { name, text })
-        .collect();
-    let data: Vec<DataFile> = data
-        .iter()
-        .map(|(name, content)| DataFile { name, content })
-        .collect();
-    RuleSet::compile(&sources, &data).expect("rules load")
-}
-
-fn unhex(field: &str) -> Vec<u8> {
-    (0..field.len() / 2)
-        .map(|at| u8::from_str_radix(&field[at * 2..at * 2 + 2], 16).expect("hex"))
-        .collect()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The request as the replay driver puts it on the wire, or `None` for a line
-/// the driver does not send: the two must count the same requests.
-fn request(line: &str) -> Option<Request> {
-    let mut fields = line.split(' ');
-    let mut next = || fields.next().map(unhex);
-    let method = next()?;
-    let mut uri = next()?;
-    let mut body = next()?;
-    if uri.iter().any(|b| matches!(b, b'\r' | b'\n'))
-        || method.iter().any(|b| matches!(b, b' ' | b'\r' | b'\n'))
-    {
-        return None;
-    }
-    // The driver sends a space in the target encoded.
-    if uri.contains(&b' ') {
-        uri = uri
-            .iter()
-            .flat_map(|&b| if b == b' ' { b"%20".to_vec() } else { vec![b] })
-            .collect();
-    }
-    // The recorded framing does not describe this body, and a missing length
-    // scores as a protocol anomaly.
-    let mut headers = Vec::new();
-    for pair in fields.filter(|pair| !pair.is_empty()) {
-        let (name, value) = pair.split_once(':')?;
-        let (name, value) = (unhex(name), unhex(value));
-        if name
-            .iter()
-            .any(|b| matches!(b, b'\r' | b'\n' | b':' | b' '))
-            || value.iter().any(|b| matches!(b, b'\r' | b'\n'))
-        {
-            return None;
-        }
-        if name.is_empty()
-            || matches!(
-                name.to_ascii_lowercase().as_slice(),
-                b"connection"
-                    | b"keep-alive"
-                    | b"proxy-connection"
-                    | b"te"
-                    | b"transfer-encoding"
-                    | b"upgrade"
-                    | b"content-length"
-                    | b"expect"
-            )
-        {
-            continue;
-        }
-        headers.push((name, value));
-    }
-    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(b"host")) {
-        headers.push((b"host".to_vec(), b"example.com".to_vec()));
-    }
-    if !body.is_empty() || matches!(method.as_slice(), b"POST" | b"PUT" | b"PATCH") {
-        headers.push((
-            b"content-length".to_vec(),
-            body.len().to_string().into_bytes(),
-        ));
-    }
-    let body_truncated = body.len() > INSPECT_BODY_BYTES;
-    body.truncate(INSPECT_BODY_BYTES);
-    Some(Request {
-        method,
-        uri,
-        protocol: b"HTTP/1.1".to_vec(),
-        headers,
-        body,
-        body_truncated,
-        ..Request::default()
-    })
-}
-
-fn cause(verdict: Action, cause: Option<&Cause>) -> String {
-    if verdict == Action::Allow {
-        return "-".to_string();
-    }
-    match cause {
-        Some(Cause::Rule { rule_id }) => format!("rule:{rule_id}"),
-        Some(Cause::Semantic { kind }) => format!("semantic:{}", kind.name()),
-        Some(other) => format!("{other:?}").replace(['\t', '\n'], " "),
-        None => "unknown".to_string(),
-    }
+/// The categories whose kinds have a finding among `found` (`kind,confidence,…`).
+fn categories_found(kinds: &[(String, bool)], certain: bool) -> String {
+    Category::ALL
+        .into_iter()
+        .filter(|category| {
+            kinds.iter().any(|(kind, high)| {
+                (*high || !certain)
+                    && Kind::from_name(kind).is_some_and(|kind| category.kinds().contains(&kind))
+            })
+        })
+        .map(Category::name)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn main() {
@@ -136,6 +39,7 @@ fn main() {
     let defaults = PathBuf::from(&args[2]);
     let parse_only = PathBuf::from(&args[3]);
     let threads: usize = args[4].parse().expect("threads");
+    let switched = args.get(7).map(|list| semantic_eval::categories(list));
     let paths = [
         crs.join("crs-setup.conf.example"),
         crs.join("rules"),
@@ -162,6 +66,10 @@ fn main() {
         semantic: Semantic::Block,
         ..crs_policy.clone()
     };
+    let switched_policy = switched.map(|categories| Policy {
+        semantic_categories: categories,
+        ..full_policy.clone()
+    });
     let alone_policy = Policy {
         mode: Mode::Block,
         semantic: Semantic::Block,
@@ -198,10 +106,18 @@ fn main() {
                     continue;
                 };
                 let by_rules = with_rules.inspect(&req, &crs_policy);
+                let started = Instant::now();
                 let by_both = with_rules.inspect(&req, &full_policy);
+                let both_us = started.elapsed().as_micros();
+                let by_switched = switched_policy.as_ref().map(|policy| {
+                    let started = Instant::now();
+                    let decision = with_rules.inspect(&req, policy);
+                    (decision, started.elapsed().as_micros())
+                });
                 let by_semantic = alone.inspect(&req, &alone_policy);
                 let mut incomplete = Vec::new();
                 let mut found = Vec::new();
+                let mut kinds = Vec::new();
                 for s in by_semantic
                     .signals
                     .iter()
@@ -209,6 +125,10 @@ fn main() {
                 {
                     match s.confidence {
                         Some(c) if s.id.starts_with("semantic-") && s.id != "semantic-agrees" => {
+                            kinds.push((
+                                s.category.clone().unwrap_or_default(),
+                                c == Confidence::High,
+                            ));
                             found.push(format!(
                                 "{},{},{}",
                                 s.category.as_deref().unwrap_or("?"),
@@ -259,14 +179,22 @@ fn main() {
                         )
                     })
                     .collect();
+                let (switched_cause, switched_us) = match &by_switched {
+                    Some((decision, us)) => {
+                        (cause(decision.verdict, decision.cause.as_ref()), us.to_string())
+                    }
+                    None => ("-".to_string(), "-".to_string()),
+                };
                 let row = format!(
-                    "{n}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{switched_cause}\t{both_us}\t{switched_us}\t{}\t{}\n",
                     cause(by_rules.verdict, by_rules.cause.as_ref()),
                     cause(by_semantic.verdict, by_semantic.cause.as_ref()),
                     incomplete.join(","),
                     found.join(";"),
                     matches.join(";"),
-                    cause(by_both.verdict, by_both.cause.as_ref())
+                    cause(by_both.verdict, by_both.cause.as_ref()),
+                    categories_found(&kinds, true),
+                    categories_found(&kinds, false),
                 );
                 output
                     .lock()

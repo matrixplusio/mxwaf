@@ -2,11 +2,12 @@ import { Button, Input, Modal, Radio, Select, Switch, Table, Tooltip } from "@ar
 import type { ColumnProps } from "@arco-design/web-react/es/Table/interface";
 import { useMemo, useState } from "react";
 import { I } from "../../components/icons.tsx";
-import { Badge, Empty, NoApi, NotWired, Panel, WiredEmpty, useDraft } from "../../components/ui.tsx";
+import { Badge, Empty, NoApi, NotWired, Panel, WiredEmpty, useDraft, Tip } from "../../components/ui.tsx";
 import { CopyButton } from "../attack/overview.tsx";
 import { RingLegend, Trend } from "../stats/widgets.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { SAMPLE_RULES, ruleHourly, type Cond, type Field, type ListRule, type Op } from "./sample.ts";
+import { dateTime } from "../../lib/time.ts";
 
 type T = (zh: string, en: string) => string;
 
@@ -87,12 +88,12 @@ function RuleModal({ rule, rules, onClose }: { rule: ListRule | null; rules: Lis
     >
       <div className="acl-form">
         <div className="row c2">
-          <label className="acl-field"><span>{t("类型", "Type")}</span>
+          <div className="acl-field"><span>{t("类型", "Type")}</span>
             <Radio.Group type="button" value={kind} onChange={(v: ListRule["kind"]) => setKind(v)} options={[{ label: t("白名单", "Allow"), value: "allow" }, { label: t("黑名单", "Deny"), value: "deny" }]} />
-          </label>
-          <label className="acl-field"><span>{t("插入位置", "Position")}</span>
+          </div>
+          <div className="acl-field"><span>{t("插入位置", "Position")}</span>
             <Select defaultValue="first" options={[{ label: t("首位", "First"), value: "first" }, { label: t("末位", "Last"), value: "last" }]} />
-          </label>
+          </div>
         </div>
         <label className="acl-field"><span>{t("名称", "Name")}</span><Input value={name} maxLength={64} onChange={setName} /></label>
         <div className="acl-field">
@@ -119,12 +120,12 @@ function RuleModal({ rule, rules, onClose }: { rule: ListRule | null; rules: Lis
           <div><Button size="small" icon={<I name="plus" />} onClick={() => setGroups([...groups, [blank()]])}>{t("添加条件组", "Add a condition group")}</Button></div>
         </div>
         <div className="row c2">
-          <label className="acl-field"><span>{t("作用范围", "Scope")}</span>
+          <div className="acl-field"><span>{t("作用范围", "Scope")}</span>
             <Select defaultValue={rule?.scope ?? "*"} options={[{ label: t("全部应用", "All applications"), value: "*" }, ...[...new Set(rules.map((r) => r.scope).filter((s) => s !== "*"))].map((s) => ({ label: s, value: s }))]} />
-          </label>
-          <label className="acl-field"><span>{t("有效期", "Lifetime")}</span>
+          </div>
+          <div className="acl-field"><span>{t("有效期", "Lifetime")}</span>
             <Select defaultValue="forever" options={[{ label: t("永久", "Forever"), value: "forever" }, { label: t("2 小时", "2 hours"), value: "2h" }, { label: t("1 天", "1 day"), value: "1d" }, { label: t("7 天", "7 days"), value: "7d" }]} />
-          </label>
+          </div>
         </div>
         <label className="acl-check"><Switch size="small" checked={enabled} onChange={setEnabled} />{t("立即启用", "Enable now")}</label>
       </div>
@@ -154,7 +155,7 @@ export function CustomRules() {
     { title: t("条件", "Conditions"), render: (_, r) => <span className="dim acl-cond-text">{condText(r.groups, t)}{r.expires && <span className="faint"> · {t("2 小时后过期", "expires in 2 hours")}</span>}</span> },
     { title: t("范围", "Scope"), width: 150, render: (_, r) => (r.scope === "*" ? t("全部应用", "All applications") : r.scope) },
     { title: t("今日命中", "Hits today"), width: 150, align: "right", sorter: (a, b) => a.hits - b.hits, render: (_, r) => <span className="acl-hitcell"><Spark values={ruleHourly(r)} kind={r.kind} /><span className="num">{r.hits.toLocaleString()}</span></span> },
-    { title: t("更新", "Updated"), width: 120, render: (_, r) => <div className="acl-two"><span>{r.by}</span><Tooltip content={new Date(r.updated).toLocaleString()}><small className="num">{shortTime(r.updated)}</small></Tooltip></div> },
+    { title: t("更新", "Updated"), width: 120, render: (_, r) => <div className="acl-two"><span>{r.by}</span><Tooltip content={dateTime(r.updated)}><small className="num">{shortTime(r.updated)}</small></Tooltip></div> },
     {
       title: "",
       width: 110,
@@ -178,7 +179,7 @@ export function CustomRules() {
           <Input allowClear size="small" style={{ width: 220 }} prefix={<I name="search" />} placeholder={t("名称、IP、条件", "Name, IP, condition")} value={q} onChange={setQ} />
           <NotWired />
           <span className="grow" />
-          <span className="faint acl-hint">{t("按顺序匹配，先命中先生效", "Matched in order; the first hit decides")}</span>
+          <Tip>{t("按顺序匹配，先命中先生效", "Matched in order; the first hit decides")}</Tip>
           <Tooltip content={notWired}><span><Button size="small" disabled icon={<I name="download" />}>{t("导入", "Import")}</Button></span></Tooltip>
           <Button size="small" type="primary" icon={<I name="plus" />} onClick={() => setEditing("new")}>{t("添加规则", "Add rule")}</Button>
         </div>

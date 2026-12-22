@@ -40,7 +40,7 @@ func TestSessionsAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.accounts")
+	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.totp_recovery; DROP TABLE IF EXISTS mxwaf_ui.login_second_steps; DROP TABLE IF EXISTS mxwaf_ui.accounts")
 	scratch.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +94,17 @@ func TestSessionsAgainstPostgres(t *testing.T) {
 	}
 	_, admin, adminID := signIn("admin", "the steward's own passphrase")
 	csrf := accounts.CSRFToken(adminID)
+	// Creating accounts asks for the password again first (section 6e),
+	// once the sign-in's own proof has lapsed.
+	lapseProof(t, cfg, adminID)
+	if w := ask(h, "POST", "/api/v1/accounts", asked{session: adminID, csrf: csrf, contentType: "application/json",
+		body: `{"name":"early","role":"viewer","allNamespaces":true,"password":"a quiet harbour at noon"}`}); w.Code != 403 || w.Header().Get(reauthHeader) != "required" {
+		t.Fatalf("before re-authentication: %d %s", w.Code, w.Body)
+	}
+	if w := ask(h, "POST", reauthPath, asked{session: adminID, csrf: csrf, contentType: "application/json",
+		body: `{"password":"the steward's own passphrase"}`}); w.Code != 204 {
+		t.Fatalf("re-authentication: %d %s", w.Code, w.Body)
+	}
 	for _, a := range []string{
 		`{"name":"viewer","role":"viewer","allNamespaces":true,"password":"a quiet harbour at dawn"}`,
 		`{"name":"narrow","role":"admin","namespaces":["other"],"password":"cobalt lantern drifting"}`,
@@ -168,7 +179,7 @@ func TestSignInFloodLeavesTheRestAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.accounts")
+	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.totp_recovery; DROP TABLE IF EXISTS mxwaf_ui.login_second_steps; DROP TABLE IF EXISTS mxwaf_ui.accounts")
 	scratch.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +276,7 @@ func TestSignInChallengeAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.accounts")
+	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.totp_recovery; DROP TABLE IF EXISTS mxwaf_ui.login_second_steps; DROP TABLE IF EXISTS mxwaf_ui.accounts")
 	scratch.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -344,7 +355,7 @@ func TestChallengeHoldsUnderConcurrencyAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.accounts")
+	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.totp_recovery; DROP TABLE IF EXISTS mxwaf_ui.login_second_steps; DROP TABLE IF EXISTS mxwaf_ui.accounts")
 	scratch.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -398,7 +409,7 @@ func TestChallengeNamesAndSourcesAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.accounts")
+	_, err = scratch.Exec(ctx, "DROP TABLE IF EXISTS mxwaf_ui.login_salt; DROP TABLE IF EXISTS mxwaf_ui.login_names; DROP TABLE IF EXISTS mxwaf_ui.login_sources; DROP TABLE IF EXISTS mxwaf_ui.login_challenges_used; DROP TABLE IF EXISTS mxwaf_ui.login_keys; DROP TABLE IF EXISTS mxwaf_ui.login_failures; DROP TABLE IF EXISTS mxwaf_ui.sessions; DROP TABLE IF EXISTS mxwaf_ui.totp_recovery; DROP TABLE IF EXISTS mxwaf_ui.login_second_steps; DROP TABLE IF EXISTS mxwaf_ui.accounts")
 	scratch.Close()
 	if err != nil {
 		t.Fatal(err)

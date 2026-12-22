@@ -5,14 +5,15 @@ import { I } from "../../components/icons.tsx";
 import { Badge, Empty, LoadError, Panel, Skeleton } from "../../components/ui.tsx";
 import { useApp, useLoad, type Loaded } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
-import { columnsOf, comparePressure, find, nearOrOver, orderKinds, overText, percentText, quotaFailure, quotaLabel, usage, usedText, worstFirst } from "./quotas.ts";
+import { columnsOf, comparePressure, find, hostLabel, hostLimitText, hostUsage, nearOrOver, orderKinds, overText, percentText, quotaFailure, quotaLabel, usage, usedText, worstFirst } from "./quotas.ts";
 
 // How namespaces stand against the control plane's processing quotas. Administrators of all
 // namespaces see the platform (totals, then every namespace); a tenant sees the namespace
-// picked in the top bar. Kubernetes mode only.
+// picked in the top bar. A host shows its own usage only: its limits are fixed, nothing to set.
 
 export function Quotas() {
   const { info, account, demo } = useApp();
+  if (info.hostConfig) return <Host />;
   if (info.mode === "file") return <Unavailable />;
   // The server judges again: the platform's view is a cluster-wide list of WAF policies.
   if (demo || account?.allNamespaces) return <Platform />;
@@ -56,19 +57,21 @@ function Explain() {
 }
 
 // One quota: used / limit, a thin bar, and what is left out.
-function Cell({ q, title }: { q: QuotaUse; title?: boolean }) {
+function Cell({ q, title, host }: { q: QuotaUse; title?: boolean; host?: boolean }) {
   const { t } = useLang();
   const u = usage(q);
   const over = overText(q, t);
   const pct = percentText(u);
+  const label = host ? hostLabel(q.kind, t) : quotaLabel(q.kind, t);
   return (
     <div className={`qt-cell ${u.level}`}>
-      {title && <span className="qt-l">{quotaLabel(q.kind, t)}</span>}
+      {title && <span className="qt-l">{label}</span>}
       <span className="qt-n">
-        <span className="num">{usedText(q, t)}</span>
+        <span className="num">{host ? q.used.toLocaleString("en") : usedText(q, t)}</span>
         {q.limit > 0 ? <span className="num qt-pct">{pct}</span> : <span className="faint">{t("不限", "No limit")}</span>}
       </span>
-      <span className="qt-bar" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(u.bar)} aria-label={quotaLabel(q.kind, t)}><i style={{ width: `${u.bar}%` }} /></span>
+      <span className="qt-bar" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(u.bar)} aria-label={label}><i style={{ width: `${u.bar}%` }} /></span>
+      {host && <span className="faint qt-max">{hostLimitText(q, t)}</span>}
       {over && <Tooltip content={over.tip}><span className="qt-over"><Badge tone="bad" icon="alert">{over.badge}</Badge></span></Tooltip>}
     </div>
   );
@@ -148,6 +151,25 @@ function Tenant() {
           if (!row || row.quotas.length === 0) return <Empty kind="quiet">{t("这个命名空间没有配额信息。", "No quota information for this namespace.")}</Empty>;
           const byKind = new Map(row.quotas.map((q) => [q.kind, q]));
           return <div className="qt-grid">{orderKinds(byKind.keys()).map((k) => <Cell key={k} q={byKind.get(k)!} title />)}</div>;
+        }}
+      </QuotaState>
+    </Panel>
+  );
+}
+
+// A host: the file's one namespace and the host's totals, merged into one grid. Limits are the
+// control plane's own; the console only shows how far each is from them.
+function Host() {
+  const { t } = useLang();
+  const { backend } = useApp();
+  const state = useLoad(() => backend.quota(null), [backend]);
+  return (
+    <Panel title={t("配额用量", "Quota usage")} sub={t("这台主机的网关离各项上限多远。上限是控制面固定的，这里只显示用量，不能调整。按网关算的几项显示用得最多的那个网关。", "How near this host's gateways come to each limit. The limits are fixed in the control plane; usage is shown here, not set. Per-gateway items show the busiest gateway.")} actions={<Button size="small" type="text" icon={<I name="refresh" />} loading={state.loading} onClick={state.reload}>{t("刷新", "Refresh")}</Button>}>
+      <QuotaState state={state}>
+        {(v) => {
+          const byKind = hostUsage(v);
+          if (byKind.size === 0) return <Empty kind="quiet">{t("控制面没有报告用量。", "The control plane reports no usage.")}</Empty>;
+          return <div className="qt-grid">{[...byKind.keys()].map((k) => <Cell key={k} q={byKind.get(k)!} title host />)}</div>;
         }}
       </QuotaState>
     </Panel>

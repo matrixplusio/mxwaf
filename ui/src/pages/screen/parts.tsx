@@ -1,12 +1,15 @@
 import { Select } from "@arco-design/web-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ApiError, type Backend } from "../../api/backend.ts";
-import type { EventQuery, NamespaceList } from "../../api/types.ts";
+import type { DecisionEvent, EventQuery, GeoIPView, NamespaceList } from "../../api/types.ts";
 import { Spot } from "../../components/art/Spot.tsx";
 import { I, type IconName } from "../../components/icons.tsx";
 import { asApiError, useApp, useLoad } from "../../lib/app.tsx";
 import { blockedSince, type BlockCount } from "../../lib/blocks.ts";
-import { minuteIso, numbers, perSecond, trafficOn, type TrafficNumbers } from "../../lib/traffic.ts";
+import { minuteIso, numbers, perSecond, regionLabel, trafficOn, type TrafficNumbers } from "../../lib/traffic.ts";
+import { COUNTRY_POINT } from "../../lib/places.ts";
+import { href } from "../../lib/route.ts";
+import type { MapSource } from "./DotMap.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { incompleteText } from "../stats/data.ts";
 import { useTick } from "../stats/common.tsx";
@@ -127,9 +130,11 @@ export function ScopePicker({ value, onChange, listed, current }: { value: strin
 // What the wall could not count, in one line under the header; nothing when all answered.
 export function ScopeNote({ data }: { data: ScreenData | undefined }) {
   const { t } = useLang();
+  const { info } = useApp();
   if (!data) return null;
   const parts: string[] = [];
-  if (data.listFailed !== null) parts.push(t(`命名空间列表读不到（${data.listFailed || "无响应"}），只统计了 ${data.namespaces[0]}`, `The namespace list could not be read (${data.listFailed || "no answer"}); only ${data.namespaces[0]} is counted`));
+  // A host has no namespaces: the list is not there to be read, and the one it counts is all.
+  if (data.listFailed !== null && !info.hostConfig) parts.push(t(`命名空间列表读不到（${data.listFailed || "无响应"}），只统计了 ${data.namespaces[0]}`, `The namespace list could not be read (${data.listFailed || "no answer"}); only ${data.namespaces[0]} is counted`));
   if (data.leftOut > 0 || data.truncated) parts.push(t(`只统计了前 ${data.namespaces.length} 个命名空间`, `Only the first ${data.namespaces.length} namespaces are counted`) + (data.leftOut > 0 ? t(`（上限 ${MAX_NAMESPACES}，另有 ${data.leftOut} 个未统计）`, ` (limit ${MAX_NAMESPACES}, ${data.leftOut} more left out)`) : t("（列表本身不完整）", " (the list itself is incomplete)")));
   const byNs = new Map<string, string[]>();
   for (const f of data.failed) byNs.set(f.namespace, [...(byNs.get(f.namespace) ?? []), `${f.what === "events" ? t("事件", "events") : t("应用", "routes")} ${f.status || t("无响应", "no answer")}`]);
@@ -226,4 +231,51 @@ export function useWallBlocked(namespaces: string[] | undefined, sinceMs: number
     // eslint-disable-next-line
   }, [backend, scope, info.eventStore, minute]);
   return state.data ?? null;
+}
+
+// Why the traffic figures are empty, and what stands in for a figure. A host's switch is on
+// the settings page, so the figure links there.
+export function useTrafficOff(): { off: string; na: ReactNode } {
+  const { info } = useApp();
+  const { t } = useLang();
+  if (info.traffic?.switchable) {
+    const off = t("流量统计没有开启：在「设置 → 流量统计」里打开", "Traffic statistics are off: turn them on under Settings → Traffic statistics");
+    return { off, na: <a className="scr-na" href={href.settings("traffic")} title={off}>{t("未开启，去设置", "Off · turn on")}</a> };
+  }
+  if (info.hostConfig) {
+    const off = t("这个控制面不支持流量统计", "This control plane keeps no traffic statistics");
+    return { off, na: <span className="scr-na">{t("不支持", "Not available")}</span> };
+  }
+  return { off: t("流量统计没有开启（controlplane.traffic.enabled）", "Traffic statistics are off (controlplane.traffic.enabled)"), na: "—" };
+}
+
+export interface WallPlaces {
+  sources: MapSource[];
+  // The protected sites: the first Gateway with a location; null when none has one.
+  site: { lon: number; lat: number; name: string } | null;
+  // The region database's credit, when it asks for one.
+  geo: GeoIPView | null;
+}
+
+// Nothing for the sample backend: the wall draws the sample's own places there.
+// Where the attacks came from, by the region the event store put each address in, drawn at
+// its country; where the sites are, from the Gateways' locations.
+export function useWallPlaces(events: DecisionEvent[], draft: boolean): WallPlaces {
+  const { backend, info } = useApp();
+  const { lang } = useLang();
+  const minute = useTick(60_000);
+  const gateways = useLoad(async () => (draft ? null : (await backend.listGateways()).items), [backend, draft, minute]);
+  const geo = useLoad(async () => (!draft && info.traffic?.switchable ? backend.getGeoIP() : null), [backend, draft, info.traffic?.switchable, info.traffic?.regions]);
+  const sources = useMemo<MapSource[]>(() => {
+    if (draft) return [];
+    const by = new Map<string, number>();
+    for (const e of events) {
+      const c = e.region?.country;
+      if (c && COUNTRY_POINT[c]) by.set(c, (by.get(c) ?? 0) + 1);
+    }
+    return [...by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([c, count]) => ({ ...COUNTRY_POINT[c]!, count, label: `${regionLabel(c, lang)} · ${count.toLocaleString()}` }));
+  }, [draft, events, lang]);
+  const located = gateways.data?.find((g) => g.location)?.location;
+  const site = !draft && located ? { lon: located.lon, lat: located.lat, name: located.name } : null;
+  return { sources, site, geo: geo.data ?? null };
 }

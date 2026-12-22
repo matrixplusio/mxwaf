@@ -49,6 +49,7 @@ const minBurst = 1 << 20
 // send, which passes, would decide whether attacks stopped are recorded.
 type Budget struct {
 	blocked, any *rate.Limiter
+	share        float64
 }
 
 // NewBudget allows bytesPerSecond with a burst of a minute's worth.
@@ -56,11 +57,24 @@ func NewBudget(bytesPerSecond, blockedShare float64) *Budget {
 	limiter := func(perSecond float64) *rate.Limiter {
 		return rate.NewLimiter(rate.Limit(perSecond), max(int(perSecond*60), minBurst))
 	}
-	b := &Budget{any: limiter(bytesPerSecond * (1 - blockedShare))}
+	b := &Budget{share: blockedShare, any: limiter(bytesPerSecond * (1 - blockedShare))}
 	if blockedShare > 0 {
 		b.blocked = limiter(bytesPerSecond * blockedShare)
 	}
 	return b
+}
+
+// SetRate changes the bytes per second, keeping the blocked share. Safe while
+// the budget is in use.
+func (b *Budget) SetRate(bytesPerSecond float64) {
+	set := func(l *rate.Limiter, perSecond float64) {
+		l.SetLimit(rate.Limit(perSecond))
+		l.SetBurst(max(int(perSecond*60), minBurst))
+	}
+	set(b.any, bytesPerSecond*(1-b.share))
+	if b.blocked != nil {
+		set(b.blocked, bytesPerSecond*b.share)
+	}
 }
 
 // take spends the event's size, giving back a Reservation for when a later
@@ -179,6 +193,20 @@ func identity(r *http.Request) (gateway, commonName string, ok bool) {
 		return "", "", false
 	}
 	return claimed[0], cn, true
+}
+
+// SetRates changes the events' rates, for all gateways together and for
+// each, the gateways already seen included. Safe while serving.
+func (in *Ingest) SetRates(total, perGateway float64) {
+	if in.Total != nil {
+		in.Total.SetRate(total)
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.PerGateway = perGateway
+	for _, b := range in.gateways {
+		b.SetRate(perGateway)
+	}
 }
 
 func (in *Ingest) gateway(name string) *Budget {

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Read the way the inventory tool reads them, so the digests agree.
 use mxwaf_engine::behavior;
 use mxwaf_engine::{
-    ContextSkip, DataFile, Kind, Mode, Policy, RawScan, ReadFailure, RuleSet, Semantic,
+    Category, ContextSkip, DataFile, Kind, Mode, Policy, RawScan, ReadFailure, RuleSet, Semantic,
     SemanticExclusion, SourceFile, TargetExclusion, TruncatedBody, UnparsedBody, Waf,
     EXCLUDABLE_COLLECTIONS, SEMANTIC_COLLECTIONS,
 };
@@ -168,6 +168,9 @@ pub(crate) struct RoutePolicy {
     /// with `waiting_room`; while the process holds the most rooms it is
     /// asked for again on requests (see [`crate::waiting_room::RoomSlot`]).
     pub(crate) room: Option<std::sync::Arc<crate::waiting_room::RoomSlot>>,
+    /// Categories a `source` line named, to refuse one named twice: the
+    /// policy keeps only those the semantic layer decides.
+    pub(crate) sources_named: Vec<Category>,
 }
 
 impl Default for RoutePolicy {
@@ -199,6 +202,7 @@ impl Default for RoutePolicy {
             bulkhead: Vec::new(),
             waiting_room: None,
             room: None,
+            sources_named: Vec::new(),
         }
     }
 }
@@ -409,6 +413,7 @@ const ROUTE_KEYS: &[&str] = &[
     "exclude_rules",
     "exclude_target",
     "exclude_semantic",
+    "source",
     "behavior",
     "behavior_score",
     "behavior_scan",
@@ -458,6 +463,7 @@ const REPEATABLE: &[&str] = &[
     "exclude_rules",
     "exclude_target",
     "exclude_semantic",
+    "source",
     "behavior_exempt",
     "behavior_rate",
     "behavior_release",
@@ -1060,6 +1066,35 @@ fn route_setting(route: &mut RoutePolicy, name: &str, value: &str) -> Result<boo
         "exclude_rules" => policy.excluded_rules.push(rule_range(name, value)?),
         "exclude_target" => policy.excluded_targets.push(target_exclusion(value)?),
         "exclude_semantic" => policy.semantic_exclusions.push(semantic_exclusion(value)?),
+        "source" => {
+            let names: Vec<&str> = Category::ALL.iter().map(|c| c.name()).collect();
+            let usage = || {
+                format!(
+                    "`source` takes a category ({}) and `rules` or `semantic`, got `{value}`",
+                    names.join(", ")
+                )
+            };
+            let (category, source) = value
+                .split_once(|c: char| c.is_ascii_whitespace())
+                .ok_or_else(usage)?;
+            let category = Category::from_name(category).ok_or_else(usage)?;
+            let semantic = match source.trim() {
+                "rules" => false,
+                "semantic" => true,
+                _ => return Err(usage()),
+            };
+            if route.sources_named.contains(&category) {
+                return Err(format!(
+                    "`source` names `{}` more than once",
+                    category.name()
+                ));
+            }
+            route.sources_named.push(category);
+            // Whether the layer can decide it is the policy's check.
+            if semantic {
+                route.policy.semantic_categories.push(category);
+            }
+        }
         "behavior" => {
             route.behavior_on = match value {
                 "on" => true,
@@ -2319,6 +2354,38 @@ mod tests {
 
     fn route(text: &str) -> Result<RoutePolicy, Vec<String>> {
         parse_route(text.as_bytes())
+    }
+
+    #[test]
+    fn a_route_names_who_decides_a_category() {
+        // Unnamed categories are the rules', as before there was a setting.
+        let policy = route("version 1\nmode block\n").expect("valid");
+        assert!(policy.policy.semantic_categories.is_empty());
+        let policy = route(
+            "version 1\nmode block\nsource sqli semantic\nsource xss rules\nsource path-traversal semantic\n",
+        )
+        .expect("valid");
+        assert_eq!(
+            policy.policy.semantic_categories,
+            [Category::Sqli, Category::PathTraversal]
+        );
+        for text in [
+            "version 1\nmode block\nsource sqli\n",
+            "version 1\nmode block\nsource SQLI semantic\n",
+            "version 1\nmode block\nsource sqli Semantic\n",
+            "version 1\nmode block\nsource sqli both\n",
+            "version 1\nmode block\nsource rce semantic\n",
+            // Named twice, whatever the two say.
+            "version 1\nmode block\nsource sqli semantic\nsource sqli rules\n",
+            "version 1\nmode block\nsource sqli rules\nsource sqli rules\n",
+            // Its rules would stop with nothing in their place.
+            "version 1\nmode block\nsource ssrf semantic\n",
+            "version 1\nmode block\nsource php-java semantic\n",
+        ] {
+            assert!(route(text).is_err(), "accepted: {text:?}");
+        }
+        // Nothing is inspected on a route that is off, so nothing is decided.
+        assert!(route("version 1\nmode off\nsource sqli semantic\n").is_err());
     }
 
     // Round 4 H-A: a route's configuration holds its room, the same room

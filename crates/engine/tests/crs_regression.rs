@@ -612,3 +612,91 @@ fn core_rule_set_regression() {
             .join("\n"),
     );
 }
+
+fn decisions_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/crs_decisions.txt")
+}
+
+/// Every decision on the regression cases, request and response, under
+/// three policies, against those of the engine before attack categories had
+/// a source (dev ee4ff67): one FNV-1a digest per rule file and policy, over
+/// the verdict, the cause and every signal. With no category switched,
+/// nothing the engine decides or reports may differ from that.
+/// `MXWAF_WRITE_DECISIONS=1` writes the file instead of comparing.
+#[test]
+fn decisions_are_those_recorded_before_categories() {
+    use mxwaf_engine::{Mode, Semantic};
+    let waf = core_rule_set();
+    let observe = upstream_policy();
+    let block = Policy {
+        mode: Mode::Block,
+        semantic: Semantic::Block,
+        ..upstream_policy()
+    };
+    let combine = Policy {
+        mode: Mode::Block,
+        semantic: Semantic::Combine,
+        ..upstream_policy()
+    };
+    let policies = [
+        ("observe", &observe),
+        ("block", &block),
+        ("combine", &combine),
+    ];
+    let mut out = String::new();
+    let mut stages = 0usize;
+    for path in corpus_files(&regression_dir()) {
+        if !is_case_file(&path) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("regression file is UTF-8");
+        let Ok(file) = load(&source) else { continue };
+        let rule = path
+            .file_stem()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned();
+        for (name, policy) in policies {
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            for case in &file.cases {
+                for (at, stage) in case.stages.iter().enumerate() {
+                    let sent = request(stage);
+                    let answer = backend_response(&sent);
+                    let (decision, inspection) = waf.begin(&sent, policy).request();
+                    let response = inspection.response(&answer);
+                    let text = format!(
+                        "{} {at} {:?} {:?} {:?} {:?} {:?} {:?}",
+                        case.test_id,
+                        decision.action,
+                        decision.verdict,
+                        decision.cause,
+                        decision.signals,
+                        response.verdict,
+                        response.signals
+                    );
+                    for byte in text.bytes() {
+                        digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                    stages += 1;
+                }
+            }
+            let _ = writeln!(out, "{rule} {name} {digest:016x}");
+        }
+    }
+    assert!(stages > 1000, "only {stages} stages: is the corpus there?");
+    if std::env::var_os("MXWAF_WRITE_DECISIONS").is_some() {
+        std::fs::write(decisions_path(), &out).expect("write the decisions");
+        return;
+    }
+    let recorded = std::fs::read_to_string(decisions_path()).expect("read the decisions");
+    let differ: Vec<&str> = recorded
+        .lines()
+        .zip(out.lines())
+        .filter(|(a, b)| a != b)
+        .map(|(a, _)| a)
+        .collect();
+    assert!(
+        differ.is_empty() && recorded.lines().count() == out.lines().count(),
+        "decisions differ from those recorded before categories: {differ:?}"
+    );
+}

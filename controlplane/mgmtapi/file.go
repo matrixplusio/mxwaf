@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	corev1 "k8s.io/api/core/v1"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -136,6 +137,14 @@ func (f fileMode) Get(_ context.Context, key client.ObjectKey, obj client.Object
 		return apierrors.NewNotFound(schema.GroupResource{Group: gatewayGroup, Resource: resource}, key.Name)
 	}
 	switch o := obj.(type) {
+	case *corev1.Namespace:
+		// The one namespace of file mode. It has no creation time: all
+		// events under it are this host's.
+		if key.Name != fileconfig.Namespace {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, key.Name)
+		}
+		*o = corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fileconfig.Namespace}}
+		return nil
 	case *gatewayv1.GatewayClass:
 		if key.Name != fileClass {
 			return notFound("gatewayclasses")
@@ -172,6 +181,9 @@ func (f fileMode) List(_ context.Context, list client.ObjectList, opts ...client
 	lo.ApplyOptions(opts)
 	inFile := lo.Namespace == "" || lo.Namespace == fileconfig.Namespace
 	switch l := list.(type) {
+	case *corev1.NamespaceList:
+		l.Items = []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: fileconfig.Namespace}}}
+		return nil
 	case *gatewayv1.GatewayClassList:
 		l.Items = []gatewayv1.GatewayClass{fileGatewayClass()}
 		return nil
@@ -338,23 +350,109 @@ func accessSpecView(s policy.AccessSpec, t policy.Target) any {
 	return out
 }
 
-// fileGuard answers what file mode refuses before anything else is
-// looked at: a Host other than the loopback names (DNS rebinding), and,
-// once authenticated, any change (405) or a namespace other than "file"
-// (404).
-func fileHost(next http.Handler) http.Handler {
+// fileHost answers what file mode refuses before anything else is
+// looked at: a Host other than the loopback names or the names the
+// installation lists (DNS rebinding: a page on any other name must not be
+// able to reach the API through a browser on this host).
+func fileHost(next http.Handler, allowed []string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !loopbackHost(r.Host) {
-			problem(w, r, http.StatusMisdirectedRequest, "file mode answers only requests to localhost, 127.0.0.1 or [::1]")
+		if !loopbackHost(r.Host) && !listedHost(r.Host, allowed) {
+			problem(w, r, http.StatusMisdirectedRequest, "file mode answers only requests to localhost, 127.0.0.1, [::1] and the names the installation allows")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func fileReadOnly(next http.Handler) http.Handler {
+// ParseAllowedHosts reads a comma-separated list of the names and
+// addresses, without a port, that file mode answers besides the loopback
+// ones, as listedHost compares them: names in lower case, addresses as
+// netip writes them. No wildcards: each name is one the installation
+// owns, or a page on a name it does not could rebind to this host.
+func ParseAllowedHosts(v string) ([]string, error) {
+	var out []string
+	for _, f := range strings.Split(v, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		if a, err := netip.ParseAddr(strings.Trim(f, "[]")); err == nil {
+			if a.Zone() != "" || a.Is4In6() || a.IsUnspecified() {
+				return nil, fmt.Errorf("%q: an address with no zone, IPv4 written as IPv4, and not 0.0.0.0 or ::", f)
+			}
+			out = append(out, a.String())
+			continue
+		}
+		name := strings.ToLower(f)
+		if !dnsName(name) {
+			return nil, fmt.Errorf("%q is neither an address nor a host name such as waf.example.internal (no port, no wildcard, no trailing dot)", f)
+		}
+		out = append(out, name)
+	}
+	if len(out) > 32 {
+		return nil, errors.New("at most 32 names")
+	}
+	return out, nil
+}
+
+func dnsName(n string) bool {
+	if n == "" || len(n) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(n, ".") {
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' || strings.Trim(l, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// listedHost: the Host header names one of allowed, as ParseAllowedHosts
+// wrote them, with or without a port. Names compare without regard to
+// case, as browsers send them in lower case anyway.
+func listedHost(h string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return false
+	}
+	host := h
+	if strings.HasPrefix(h, "[") {
+		end := strings.IndexByte(h, ']')
+		if end < 0 || (end+1 < len(h) && !validPort(h[end+1:])) {
+			return false
+		}
+		a, err := netip.ParseAddr(h[1:end])
+		if err != nil || a.Zone() != "" || !a.Is6() {
+			return false
+		}
+		host = a.String()
+	} else {
+		if i := strings.LastIndexByte(h, ':'); i >= 0 {
+			if !validPort(h[i:]) {
+				return false
+			}
+			host = h[:i]
+		}
+		host = strings.ToLower(host)
+		// An IPv4 address only in its usual spelling, as written in the
+		// list: no leading zeros or other forms some resolvers take.
+		if a, err := netip.ParseAddr(host); err == nil && a.String() != host {
+			return false
+		}
+	}
+	return slices.Contains(allowed, host)
+}
+
+// fileReadOnly refuses writes but, on a host, to the /host paths, which
+// accounts edit the file through, to the accounts themselves, and to the
+// alerting and sign-in settings.
+func fileReadOnly(next http.Handler, host bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
+		p := r.URL.Path
+		hostWrite := host && (strings.HasPrefix(p, apiPrefix+"/host/") || p == apiPrefix+"/accounts" || strings.HasPrefix(p, apiPrefix+"/accounts/") ||
+			p == apiPrefix+"/settings/alerting" || p == apiPrefix+"/settings/alerting/test" || p == apiPrefix+"/settings/appearance" || p == apiPrefix+"/settings/retention" || p == apiPrefix+"/settings/access-log" ||
+			p == apiPrefix+"/settings/login-security" || p == apiPrefix+"/settings/login-security/restore" ||
+			p == apiPrefix+"/settings/traffic" || p == apiPrefix+"/settings/geoip/download" || p == apiPrefix+"/settings/geoip/upload" ||
+			p == apiPrefix+"/settings/api-tokens" || strings.HasPrefix(p, apiPrefix+"/settings/api-tokens/"))
+		if r.Method != http.MethodGet && !hostWrite {
 			w.Header().Set("Allow", "GET")
 			problem(w, r, http.StatusMethodNotAllowed, "the control plane runs in file mode; changes are made in the file")
 			return

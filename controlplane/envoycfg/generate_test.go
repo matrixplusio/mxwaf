@@ -62,6 +62,10 @@ func hcmOf(t *testing.T, g Gateway) *hcmv3.HttpConnectionManager {
 	// Every virtual host starts with the protocol guards; the tests below
 	// look at the routes after them.
 	for _, vh := range hcm.GetRouteConfig().GetVirtualHosts() {
+		// The catch-all answers alone, without guards (catchAll).
+		if vh.Name == welcomeRoute || vh.Name == noSiteRoute {
+			continue
+		}
 		if len(vh.Routes) < 4 || vh.Routes[0].Name != "mxwaf-guard-bad-authority" || vh.Routes[1].Name != "mxwaf-guard-method" ||
 			vh.Routes[2].Name != "mxwaf-guard-repeated-host" || vh.Routes[3].Name != "mxwaf-guard-repeated-content-type" {
 			t.Fatalf("virtual host %s does not start with the guards", vh.Name)

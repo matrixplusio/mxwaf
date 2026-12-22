@@ -63,3 +63,34 @@ How to read it:
 `cmp/semantic-eval/` 直接调用引擎（不经 Envoy），对每条请求给出三个裁决：规则单独、语义层单独（`parse-only.conf` 只留选请求体解析器的规则）、拦截模式下的最终裁决（CRS 加 `deploy/crs/mxwaf-defaults.conf`，PL1、阈值 5、检查 1 MiB，语义层拦截）。输入每行一条请求（方法、目标、请求体、头，均为十六进制），输出每行一条结果，位置以十六进制记录，从不记录取值。它不在工作区内，产品构建不包含它。用法见 `src/main.rs` 文件头；样本集需自行准备，并核对其许可证。
 
 `cmp/semantic-eval/` calls the engine directly (no Envoy) and gives three verdicts per request: the rules alone, the semantic layer alone (`parse-only.conf` keeps only the rules that pick a body parser), and the final verdict in blocking mode (CRS plus `deploy/crs/mxwaf-defaults.conf`, PL1, threshold 5, 1 MiB inspected, semantic layer blocking). Input is one request per line (method, target, body and headers, all hex); output is one line per request, with locations in hex and never a value. It is outside the workspace and not part of the product build. Usage is at the top of `src/main.rs`; bring your own samples and check their licences.
+
+### 放法、归因与过门表 / Placement, attribution and the gate table
+
+同一目录还有三件工具，用来按 [semantic-engine.md](../../docs/design/semantic-engine.md) 第 9 节逐类过门。全部只用 Python 标准库或引擎本身，从不输出取值；测试是 `test_tools.py`，`make test` 会跑它并编译检查这个 crate。
+
+- `gen-place.py`：把带标签的载荷放进请求，每种放法一个文件：查询串 `get`、表单 `form`、`json`、`xml`、Cookie（URL 编码 `cookie-enc` 与原样 `cookie-raw`）、`referer`、`ua`、自定义头 `xhdr`。载荷本身不改。每个载荷按带种子的哈希分进开发集或留出集（默认留出 30%），所有放法里一致；留出集写进单独的 `*.heldout.hexl`，调试时不看它们。`labels.tsv` 记每一行的数据集、类别、放法、所属集合与载荷哈希的前 16 位，不记载荷。
+- `semantic-eval` 的第七个参数是逗号分隔的类别，例如 `sqli`：多出一列「这些类别由语义层判断」时的裁决，以及两种裁决各自的耗时（微秒），供 G4、G5 用；最后两列是语义层单独时有高置信发现、有任何发现的类别。
+- `crs-attrib`（同一个 crate 的第二个程序）：规则单独拦下的每条请求，哪些规则组单独去掉后就不再拦（类别的编号区间取自引擎，其余组见 `--groups`）。这是 G2 的分母：CRS 该类规则造成的误拦。
+- `gates.py`：读上面三者的输出，打印 G1–G5 表：每类、每数据集、每种放法的检出点估计与 Wilson 区间（开发集与留出集分开），误报对照，审查一栏留给人填，切换前后的整体检出与耗时。
+
+Three more tools in the same directory serve passing one category at a time, as in section 9 of [semantic-engine.md](../../docs/design/semantic-engine.md). They use only Python's standard library or the engine itself, and never print a value; the tests are `test_tools.py`, which `make test` runs along with building and linting this crate.
+
+- `gen-place.py`: puts labelled payloads into requests, one file per place: the query string `get`, a form `form`, `json`, `xml`, a cookie (URL-encoded `cookie-enc` and as is `cookie-raw`), `referer`, `ua`, and a custom header `xhdr`. The payload itself is never changed. Each payload goes to the development or the held-out set by a seeded hash (30% held out by default), the same in every place; held-out samples go to separate `*.heldout.hexl` files, which are not looked at while tuning. `labels.tsv` gives each line's data set, category, place, set and the first 16 hex digits of the payload's hash, never the payload.
+- `semantic-eval` takes a seventh argument, comma-separated categories such as `sqli`: one more column gives the verdict with those categories decided by the semantic layer, and two more the time each verdict took (µs), for G4 and G5; the last two columns are the categories the semantic layer alone found certain findings, and any findings, for.
+- `crs-attrib` (the crate's second program): for each request the rules alone block, the groups of rules whose removal alone lets it through (the categories' id ranges come from the engine; the other groups are printed by `--groups`). That is the denominator of G2: the false positives a category's rules cause.
+- `gates.py`: reads the output of the three and prints the table of G1–G5: per category, data set and place the detection point estimate with its Wilson interval (development and held-out apart), the false-positive comparison, a column for the review that people fill in, and the overall detection and time before and after a switch.
+
+```sh
+cd deploy/bench/cmp/semantic-eval
+python3 -I gen-place.py --out /tmp/c --source mysqli sqli url-lines payloads.txt
+cargo build --release && mkdir -p /tmp/o
+B=target/release; CRS=../../../../third_party/coreruleset; D=../../../crs/mxwaf-defaults.conf
+for f in /tmp/c/*.hexl; do $B/semantic-eval $CRS $D parse-only.conf 8 $f /tmp/o/$(basename $f .hexl).tsv sqli; done
+$B/semantic-eval $CRS $D parse-only.conf 8 ordinary.hexl /tmp/legit.tsv sqli
+$B/crs-attrib $CRS $D 8 ordinary.hexl /tmp/attrib.tsv
+python3 -I gates.py --labels /tmp/c/labels.tsv --eval /tmp/o --legit /tmp/legit.tsv --attrib /tmp/attrib.tsv
+```
+
+证明力有限：攻击样本只用公开带标签集，没有执行判定，检出读作对公开已知载荷的覆盖；表头会写明。
+
+The evidence is limited: attacks are public labelled sets with no execution check, so detection reads as coverage of known payloads; the table says so at the top.

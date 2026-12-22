@@ -1,6 +1,8 @@
-import { ApiError, type Backend, type DraftApi } from "./backend.ts";
+import { ApiError, PROBLEM_SHORTENS, type Backend, type DraftApi } from "./backend.ts";
+import { mockHost } from "./mockHost.ts";
 import { mockPaths, mockRate, mockRegions, mockSeries, mockSummary, mockTop } from "./mockTraffic.ts";
 import type {
+  AccessLogSettingsView, HostRelaxation,
   CertificateUse,
   AlertDelivery,
   AlertingView,
@@ -16,6 +18,8 @@ import type {
   AuthPolicy,
   AuthPolicySpec,
   Appearance,
+  AccessLogEntry,
+  PageKey,
   DefaultsRevision,
   DefaultsSettings,
   DefaultsView,
@@ -48,7 +52,7 @@ import { rateProblems } from "../pages/cc/rate.ts";
 import { parseAllowed, secretProblem, settingsProblems, type SecretField } from "../pages/settings/alerts.ts";
 import { cidrProblem } from "../pages/acl/cidr.ts";
 import { changesOf, proxyKey, proxyProblem, proxyWide } from "../pages/settings/defaults.ts";
-import type { EffectiveWAF, WAFPolicy } from "./types.ts";
+import type { ApiToken, EffectiveWAF, GeoIPView, HostRetention, HostRetentionSettings, RetentionShorten, WAFPolicy } from "./types.ts";
 
 // Development only: main.tsx imports this behind import.meta.env.DEV, so it is not in a
 // production bundle. Names use reserved example domains and documentation addresses.
@@ -61,6 +65,74 @@ const GW = "gateway.networking.k8s.io" as const;
 const query = typeof location === "undefined" ? new URLSearchParams() : new URLSearchParams(location.search);
 const RATE_ENABLED = query.get("rate") !== "off";
 const ROUTE_ACTIONS = query.get("routeActions") === "1";
+// The host edition: one gateway from a file the console writes (?host=1).
+const HOST = query.get("host") === "1";
+
+// The host's stored retentions (PUT /settings/retention).
+// Sample host API tokens: one in use, one expired (listed 30 days after).
+const apiTokens: ApiToken[] = [
+  { id: "3f9a0c1d2e4b5a67", name: "deploy-bot", hint: "mxwt_Q7kz", access: "write", createdBy: "admin", created: ago(9 * 24 * 60), expires: new Date(Date.now() + 21 * 86400_000).toISOString(), lastUsed: ago(3) },
+  { id: "8b1c2d3e4f5a6b7c", name: "grafana", hint: "mxwt_x2Pa", access: "read", createdBy: "admin", created: ago(40 * 24 * 60), expires: ago(10 * 24 * 60) },
+];
+let hostRet: { settings: HostRetentionSettings; version: number } = { settings: { eventsHours: 168 }, version: 1 };
+const hostRetentionView = (): HostRetention => ({
+  settings: { ...hostRet.settings },
+  resourceVersion: String(hostRet.version),
+  file: "/var/lib/mxwaf/retention.json",
+  limits: { minEventsHours: 1, maxEventsHours: 8760, minAuditHours: 24, maxAuditHours: 87600, minAccessLogHours: 1, maxAccessLogHours: 8760, minAccessLogMiB: 64, maxAccessLogMiB: 102400 },
+  defaults: { auditHours: 4320, accessLogHours: 168, accessLogMaxMiB: 4096 },
+  accessLog: {
+    dir: "/var/log/mxwaf/access", on: !hostRet.settings.accessLogOff, bytes: 412 * 2 ** 20, files: 161,
+    oldestHour: new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000 - 160 * 3_600_000).toISOString(), measuredAt: new Date(Date.now() - 40_000).toISOString(),
+    keptHours: 160, limitedBySize: true, effectiveMaxBytes: 2.5 * 2 ** 30, limitedBy: "disk", diskFreeBytes: 2.6 * 2 ** 30,
+    written: 1_284_310, dropped: { off: 0, "queue-full": 12, full: 0, "write-error": 0 },
+  },
+});
+
+// A host's sample access log: a request each 20 s over the last 7 days, newest first.
+const ACCESS_PATHS = [["GET", "/"], ["GET", "/api/products"], ["POST", "/api/cart"], ["GET", "/static/app.js"], ["POST", "/login"], ["GET", "/search"]] as const;
+function sampleAccessLog(): AccessLogEntry[] {
+  const out: AccessLogEntry[] = [];
+  const top = Math.floor(Date.now() / 20_000) * 20_000;
+  for (let i = 0; i < 7 * 24 * 180; i++) {
+    const [method, path] = ACCESS_PATHS[i % ACCESS_PATHS.length]!;
+    const status = i % 97 === 0 ? 502 : i % 41 === 0 ? 403 : i % 13 === 0 ? 404 : i % 6 === 2 ? 201 : 200;
+    const ms = 4 + ((i * 37) % 180);
+    out.push({
+      time: new Date(top - i * 20_000).toISOString(), requestId: `req-${String(i).padStart(5, "0")}`, gateway: "main",
+      client: DOC_IPS[i % DOC_IPS.length], peer: "10.0.0.5", method, host: i % 3 === 0 ? "api.example.test" : "shop.example.test", path,
+      protocol: i % 4 === 0 ? "HTTP/2" : "HTTP/1.1", status, responseFlags: status === 502 ? "UF" : status === 403 ? "" : undefined,
+      bytesIn: method === "POST" ? 320 + (i % 900) : 0, bytesOut: status === 200 ? 1200 + ((i * 53) % 40_000) : 180,
+      durationMs: ms, upstreamMs: status === 403 || status === 502 ? undefined : Math.max(1, ms - 3),
+      route: i % 3 === 0 ? "api" : "shop", upstreamCluster: status === 403 ? undefined : i % 3 === 0 ? "api" : "shop", upstreamHost: status === 403 || status === 502 ? undefined : "10.0.1.20:8080",
+      ...(i % 53 === 7 ? { truncated: true } : {}),
+      country: ACCESS_COUNTRIES[i % ACCESS_COUNTRIES.length], scheme: i % 5 === 0 ? "http" : "https", listenerPort: i % 5 === 0 ? 80 : 443,
+      query: method === "GET" && i % 4 === 1 ? "page=2&token=***" : undefined,
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64)", referer: i % 2 === 0 ? "https://shop.example.test/" : undefined,
+      ...(i % 5 === 0 ? {} : { tlsVersion: "TLSv1.3", tlsCipher: "TLS_AES_128_GCM_SHA256", sni: i % 3 === 0 ? "api.example.test" : "shop.example.test" }),
+      requestHeaderBytes: 412, responseHeaderBytes: 236, attempts: status === 502 ? 2 : 1,
+      upstreamFailure: status === 502 ? "connection refused" : undefined, responseDetails: status === 502 ? "upstream_reset_before_response_started{connection_refused}" : "via_upstream",
+      timeToLastRxMs: 1, timeToFirstUpstreamTxMs: status === 403 ? undefined : 2, timeToFirstDownstreamTxMs: Math.max(1, ms - 1), timeToLastDownstreamTxMs: ms,
+      headers: {
+        accept: { value: "application/json", length: 16 },
+        ...(i % 2 === 0 ? { authorization: { length: 151, redacted: true } } : {}),
+        ...(i % 3 === 1 ? { cookie: { length: 412, redacted: true } } : {}),
+      },
+      ...(status === 403
+        ? { waf: { action: "blocked" as const, status: 403, ruleIds: ["942100", "942190"], categories: ["sqli"], layers: ["rules"], route: "shop/shop", eventTime: new Date(top - i * 20_000).toISOString() } }
+        : i % 29 === 0 ? { waf: { action: "flagged" as const, ruleIds: ["920350"], categories: ["protocol"], layers: ["rules"] } } : {}),
+    });
+  }
+  return out;
+}
+let accessLogRows: AccessLogEntry[] | null = null;
+let accessLogSettings: AccessLogSettingsView = {
+  settings: { headers: ["accept", "authorization", "cookie"], query: "redact", redact: ["password", "token"] },
+  resourceVersion: "1", file: "/etc/mxwaf/access-log.json",
+  defaults: { query: "redact", redact: ["access_token", "password", "secret", "token"], sensitiveHeaders: ["authorization", "cookie", "proxy-authorization", "set-cookie"], sensitiveHeaderParts: ["token", "secret", "key", "auth"] },
+  limits: { maxHeaders: 16, maxRedactNames: 64 },
+};
+const ACCESS_COUNTRIES = ["CN", "US", "JP", "DE", undefined, "SG", "internal"];
 const DOC_IPS = ["203.0.113.7", "203.0.113.42", "198.51.100.23", "198.51.100.88", "192.0.2.15", "192.0.2.61", "203.0.113.130", "198.51.100.200"];
 
 const gateways: Gateway[] = [
@@ -642,7 +714,7 @@ function editOf(r: Route): NonNullable<Route["edit"]> {
   return w ? { editable: true, wizardSpec: structuredClone(w) } : { editable: false, reason: "The route uses fields the console cannot edit (filters, other namespaces' backends); change it with kubectl." };
 }
 
-const serviceSet = (w: WizardRouteSpec) => JSON.stringify(w.rules.map((r) => r.backendRefs.map((b) => `${b.name}:${b.port}`)));
+const serviceSet = (w: WizardRouteSpec) => JSON.stringify(w.rules.map((r) => (r.backendRefs ?? []).map((b) => `${b.name}:${b.port}`)));
 
 function needRoute(ns: string, name: string): Route {
   const r = routes.find((x) => x.metadata.namespace === ns && x.metadata.name === name);
@@ -723,6 +795,15 @@ const CERTS: CertificateUse[] = [
   mockCert({ file: "management API", platform: true }, 64),
 ];
 
+// A host's: listener certificates from the file (namespace "file", <listener>.c<index>) and
+// the control plane's own.
+const HOST_CERTS: CertificateUse[] = [
+  mockCert({ namespace: "file", name: "https.c0", gateways: ["file/main"], dnsNames: ["grafana.example.internal", "wiki.example.internal"], platform: true }, 10),
+  mockCert({ namespace: "file", name: "legacy.c0", gateways: ["file/main"], dnsNames: [], platform: true, problem: "missing" }),
+  mockCert({ file: "xDS", platform: true }, 300),
+  mockCert({ file: "management API", platform: true }, 300),
+];
+
 function mockDraft(): DraftApi {
   let actions: SourceAction[] = [
     { id: "a1", client: "203.0.113.42", country: "NL", route: "storefront", action: "ban", signal: "behavior-score", observed: 62, windowSeconds: 60, since: ago(6), until: ago(-4), hits: 318, active: true },
@@ -780,7 +861,29 @@ const LOOK_DEFAULTS: Appearance = {
   brandColor: "#165DFF",
   siteName: "",
   poweredBy: true,
+  pages: {
+    denied: { title: "访问被拒绝 · Access denied", message: "你的网络不在这个网站的允许范围内。\nYour network is not allowed to reach this site." },
+    notFound: { title: "页面不存在 · Page not found", message: "这个地址没有内容。\nThere is nothing at this address." },
+    badGateway: { title: "网站暂时出错 · Bad gateway", message: "网站后端回了错误的响应，请稍后再试。\nThe site's backend answered wrongly; try again later." },
+    unavailable: { title: "网站暂时不可用 · Service unavailable", message: "网站后端暂时连不上，请稍后再试。\nThe site's backend cannot be reached; try again later." },
+    timeout: { title: "网站响应超时 · Gateway timeout", message: "网站后端没有及时响应，请稍后再试。\nThe site's backend did not answer in time; try again later." },
+    noSite: { title: "没有找到站点 · No site here", message: "这个域名还没有配置站点。\n检查域名是否解析到了这台网关，或在后台添加站点。\nNo site is set up for this host name." },
+    welcome: { title: "网关已就绪 · The gateway is up", message: "MXWAF 已经装好并在运行。\n在后台添加站点后，这里会显示你的网站。\nMXWAF is installed and running; add a site to serve it here." },
+  },
 };
+
+// The default error pages the sample backend builds from the look, as the control plane does
+// (a sample page: the real one is the gateway's own default page template).
+function lookErrorPages(a: Appearance): { status: number; contentType: string; body: string }[] {
+  const esc = (x: string) => x.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const page = (k: PageKey) => {
+    const title = a.pages?.[k]?.title || LOOK_DEFAULTS.pages?.[k]?.title || "";
+    const message = a.pages?.[k]?.message || LOOK_DEFAULTS.pages?.[k]?.message || "";
+    const brand = a.brandColor || LOOK_DEFAULTS.brandColor || "#165DFF";
+    return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head><body style="margin:0;font-family:sans-serif;background:${brand};color:#fff;display:grid;place-items:center;min-height:100vh"><main style="max-width:560px;padding:32px"><p>${esc(a.siteName || "")}</p><h1>${esc(title)}</h1><p style="white-space:pre-line">${esc(message)}</p>${a.poweredBy === false ? "" : "<p style=\"opacity:.7\">安全检测能力由 MXWAF 驱动</p>"}</main></body></html>`;
+  };
+  return ([[404, "notFound"], [502, "badGateway"], [503, "unavailable"], [504, "timeout"]] as const).map(([status, k]) => ({ status, contentType: "text/html", body: page(k) }));
+}
 
 const SAMPLE_AUDIT: AuditEntry[] = [
   { time: ago(12), event: "write", actor: "mxwaf-account:ops-admin", source: "192.0.2.15", operation: "update", resource: "wafpolicies", namespace: "shop", name: "storefront-waf", result: "success", status: 200, relaxes: true, request: "req-7f3a91", record: { event: "write", relaxes: true } },
@@ -793,6 +896,13 @@ const SAMPLE_AUDIT: AuditEntry[] = [
 ];
 
 let look: { settings: Appearance; version: number } = { settings: {}, version: 1 };
+// A host's traffic switch and region database, for the sample backend.
+let trafficSwitch = { enabled: false, version: 0 };
+let geo: GeoIPView = {
+  available: true, source: "bundled", databaseType: "DBIP-Country-Lite", buildTime: "2026-12-01T00:00:00Z", size: 7_812_345,
+  sha256: "3f9a1c0b7e2d4a5f6c8b9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c", updatedAt: "2026-12-19T08:00:00Z", fileName: "dbip-country-lite-2026-12.mmdb",
+  attribution: "IP Geolocation by DB-IP", attributionURL: "https://db-ip.com", loaded: true,
+};
 
 // Alert notifications. ?alerting=off answers as an installation without them (503).
 const ALERTING_OFF = query.get("alerting") === "off";
@@ -837,8 +947,8 @@ function alertingView(): AlertingView {
   }
   return {
     settings: structuredClone(alerts.settings), secrets, urls, configMapVersion: String(alerts.cmv), secretVersion: String(alerts.secv),
-    defaults: structuredClone(ALERT_DEFAULTS), configMap: "mxwaf-system/mxwaf-controlplane-alerting", secret: "mxwaf-system/mxwaf-controlplane-alerting",
-    enabled: true, allowedHosts: [...ALERT_HOSTS], types: ["webhook", "feishu", "wecom", "email"], unavailable: [],
+    defaults: structuredClone(ALERT_DEFAULTS), configMap: HOST ? "file/alerting" : "mxwaf-system/mxwaf-controlplane-alerting", secret: HOST ? "file/alerting" : "mxwaf-system/mxwaf-controlplane-alerting",
+    enabled: !HOST, allowedHosts: [...ALERT_HOSTS], types: ["webhook", "feishu", "wecom", "email"], unavailable: [],
   };
 }
 
@@ -905,6 +1015,21 @@ const QUOTA_USED: Record<string, Record<string, [used: number, over?: number]>> 
 
 function quotaView(ns: string | null): QuotaView {
   if (QUOTA_OFF) throw new ApiError(404, "not found");
+  // A host: the file's one namespace, and the totals with the host's limits.
+  if (HOST) {
+    // The shape GET /quota has on a host: per-gateway kinds (the busiest gateway's use) and one total.
+    return {
+      namespaces: [{ namespace: "file", quotas: [
+        { kind: "listeners", used: 2, limit: 64, over: 0 },
+        { kind: "routes", used: 7, limit: 10_000, over: 0 },
+        { kind: "hostnames", used: 3, limit: 20_000, over: 0 },
+        { kind: "backends", used: 5, limit: 10_000, over: 0 },
+        { kind: "endpoints", used: 6, limit: 100_000, over: 0 },
+        { kind: "access_entries", used: 1_204, limit: 400_000, over: 0 },
+      ] }],
+      total: [{ kind: "gateways_total", used: 1, limit: 64, over: 0 }],
+    };
+  }
   const names = ns === null ? Object.keys(QUOTA_USED).sort() : [ns];
   const view: QuotaView = {
     namespaces: names.map((n) => ({
@@ -927,10 +1052,11 @@ function quotaView(ns: string | null): QuotaView {
 
 export function mockBackend(): Backend {
   const events = makeEvents();
-  const inScope = (ns: string, q: Pick<EventQuery, "route" | "since" | "until">) =>
+  // A null namespace: every namespace, as a Gateway's events cross them.
+  const inScope = (ns: string | null, q: Pick<EventQuery, "route" | "since" | "until">) =>
     events.filter(
       (e) =>
-        e.namespace === ns &&
+        (ns === null || e.namespace === ns) &&
         (!q.route || e.route === q.route) &&
         (!q.since || e.time >= q.since) &&
         (!q.until || e.time <= q.until),
@@ -988,9 +1114,30 @@ export function mockBackend(): Backend {
     if (!spec.oidc?.scopes.includes("openid")) throw new ApiError(422, "The policy is not valid", ["the scopes must include openid"], "req-mock");
   };
 
+  const listEventsOf = async (ns: string | null, q: EventQuery): Promise<Page<WafEvent>> => {
+    if (q.requestId !== undefined && !/^[0-9A-Za-z-]{1,64}$/.test(q.requestId)) throw new ApiError(400, "requestId is 1 to 64 letters, digits or hyphens");
+    const rows = inScope(ns, q).filter((e) => {
+      if (q.requestId && e.request_id !== q.requestId) return false;
+      if (!q.type) return true;
+      if (q.type === "uninspected") {
+        const r = passReason(e);
+        return r !== null && (!q.reason || r === q.reason);
+      }
+      if (q.type === "blocked") {
+        if (q.reason) throw new ApiError(400, "reason does not apply to type blocked");
+        return e.type === "decision" && e.outcome !== "allowed";
+      }
+      return e.type === "decision" && passReason(e) === null && (!q.reason || e.cause === q.reason);
+    });
+    return page(rows.slice(0, q.limit ?? 100));
+  };
+
   return {
     draft: mockDraft(),
-    info: async () => ({ auditLog: true, appearance: true, ipGroups: true, defaults: !DEFAULTS_OFF, mode: "kubernetes", writable: true, eventStore: true, routeActions: ROUTE_ACTIONS, behaviorRate: RATE_ENABLED, traffic: { enabled: true, regions: false }, authPolicies: true, signIn: true, routeKinds: ["HTTPRoute", "TCPRoute"], readOnlyPolicies: ["backendpolicies", "gatewaypolicies", "backendtlspolicies"] }),
+    ...mockHost(),
+    info: async () => HOST
+      ? ({ mode: "file", writable: false, hostConfig: true, eventStore: true, auditLog: true, appearance: true, loginSecurity: true, twoStep: true, retentionWrite: true, accessLog: true, apiTokens: true, signIn: true, behaviorRate: RATE_ENABLED, traffic: { enabled: trafficSwitch.enabled, regions: geo.available, switchable: true } })
+      : ({ auditLog: true, appearance: true, loginSecurity: true, twoStep: true, ipGroups: true, defaults: !DEFAULTS_OFF, mode: "kubernetes", writable: true, eventStore: true, routeActions: ROUTE_ACTIONS, behaviorRate: RATE_ENABLED, traffic: { enabled: true, regions: false }, authPolicies: true, signIn: true, routeKinds: ["HTTPRoute", "TCPRoute"], readOnlyPolicies: ["backendpolicies", "gatewaypolicies", "backendtlspolicies"] }),
     trafficSummary: async (view, range) => mockSummary(view, range, Date.now()),
     trafficSeries: async (view, range, step, metrics) => mockSeries(view, range, step, metrics, Date.now()),
     trafficTop: async (view, range, dimension, limit) => mockTop(view, range, dimension, limit ?? 10, Date.now()),
@@ -999,20 +1146,9 @@ export function mockBackend(): Backend {
     trafficRate: async (view, seconds) => mockRate(view, seconds, Date.now()),
     namespaces: async () => ({ items: ["shop", "edge"], truncated: false }),
     quota: async (ns) => quotaView(ns),
-    listEvents: async (ns, q) => {
-      const rows = inScope(ns, q).filter((e) => {
-        if (q.type === "uninspected") {
-          const r = passReason(e);
-          return r !== null && (!q.reason || r === q.reason);
-        }
-        if (q.type === "blocked") {
-          if (q.reason) throw new ApiError(400, "reason does not apply to type blocked");
-          return e.type === "decision" && e.outcome !== "allowed";
-        }
-        return e.type === "decision" && passReason(e) === null && (!q.reason || e.cause === q.reason);
-      });
-      return page(rows.slice(0, q.limit ?? 100));
-    },
+    listEvents: listEventsOf,
+    // The sample events carry no gateway: every sample event stands in for its own.
+    listGatewayEvents: (_ns, _name, q) => listEventsOf(null, q),
     eventSummary: async (ns, q) => page(summarize(inScope(ns, q))),
     eventCounts: async (ns, q) => {
       const rows = ns === null ? events.filter((e) => (!q.since || e.time >= q.since) && (!q.until || e.time <= q.until)) : inScope(ns, q);
@@ -1062,7 +1198,7 @@ export function mockBackend(): Backend {
       wizardSpecs.set(key, structuredClone(spec));
       r.metadata = { ...r.metadata, resourceVersion: String(++rv) };
       r.hostnames = spec.hostnames;
-      r.spec = { rules: spec.rules.map((x) => ({ matches: (x.matches ?? []).map((m) => ({ path: { type: m.path?.type ?? "PathPrefix", value: m.path?.value } })), backends: x.backendRefs.map((b) => ({ name: b.name, port: b.port, weight: b.weight })) })) };
+      r.spec = { rules: spec.rules.map((x) => ({ matches: (x.matches ?? []).map((m) => ({ path: { type: m.path?.type ?? "PathPrefix", value: m.path?.value } })), backends: (x.backendRefs ?? []).map((b) => ({ name: b.name, port: b.port, weight: b.weight })) })) };
       const sec = spec.parentRefs[0]?.sectionName;
       for (const a of r.attachments ?? []) a.sectionNames = sec ? [sec] : undefined;
       return { metadata: structuredClone(r.metadata), spec: structuredClone(spec) };
@@ -1077,7 +1213,12 @@ export function mockBackend(): Backend {
       if (routes.some((r) => r.metadata.namespace === ns && r.metadata.name === name)) throw new ApiError(409, "A route of this name already exists");
       const metadata = { namespace: ns, name, uid: `r${++rv}`, resourceVersion: String(++rv) };
       // Not yet attached: the sample has no control plane to accept it.
-      routes.push({ metadata, hostnames: spec.hostnames, attachments: [] } as Route);
+      const rules = spec.rules.map((x) => ({
+        matches: (x.matches ?? []).map((m) => ({ path: { type: m.path?.type ?? "PathPrefix", value: m.path?.value } })),
+        backends: (x.backendRefs ?? []).map((b) => ({ name: b.name, port: b.port, weight: b.weight })),
+        ...(x.filters ? { filters: x.filters.map((f) => ({ type: f.type, ...f.requestRedirect })) } : {}),
+      }));
+      routes.push({ metadata, hostnames: spec.hostnames, attachments: [], spec: { rules } } as Route);
       wizardSpecs.set(`${ns}/${name}`, structuredClone(spec));
       return { metadata, spec: structuredClone(spec) };
     },
@@ -1131,7 +1272,7 @@ export function mockBackend(): Backend {
       const since = q.since ?? new Date(Date.now() - 7 * 86_400_000).toISOString();
       const items = SAMPLE_AUDIT.filter((a) =>
         a.time >= since && a.time <= until && (!q.actor || a.actor === q.actor) && (!q.event || a.event === q.event)
-        && (!q.operation || a.operation === q.operation) && (!q.result || a.result === q.result) && (q.relaxes === undefined || a.relaxes === q.relaxes));
+        && (!q.resource || a.resource === q.resource) && (!q.operation || a.operation === q.operation) && (!q.result || a.result === q.result) && (q.relaxes === undefined || a.relaxes === q.relaxes));
       const from = q.continue ? Number(q.continue) : 0;
       const limit = q.limit ?? 100;
       const pageItems = items.slice(from, from + limit);
@@ -1152,7 +1293,34 @@ export function mockBackend(): Backend {
       });
       return { tz, since: new Date(start - tz * 60_000).toISOString(), until: new Date().toISOString(), days };
     },
-    getAppearance: async () => ({ settings: structuredClone(look.settings), defaults: { ...LOOK_DEFAULTS }, resourceVersion: String(look.version), configMap: "mxwaf-system/mxwaf-controlplane-appearance" }),
+    getAppearance: async () => ({ settings: structuredClone(look.settings), defaults: { ...LOOK_DEFAULTS }, resourceVersion: String(look.version), configMap: HOST ? "file/appearance" : "mxwaf-system/mxwaf-controlplane-appearance", errorPages: lookErrorPages(look.settings) }),
+    getTrafficSwitch: async () => ({ enabled: trafficSwitch.enabled, resourceVersion: String(trafficSwitch.version) }),
+    putTrafficSwitch: async (enabled, resourceVersion) => {
+      if (resourceVersion !== (String(trafficSwitch.version))) throw new ApiError(409, "the settings changed since they were read");
+      trafficSwitch = { enabled, version: trafficSwitch.version + 1 };
+      return { enabled, resourceVersion: String(trafficSwitch.version) };
+    },
+    getGeoIP: async () => structuredClone(geo),
+    downloadGeoIP: async (force) => {
+      await new Promise((r) => setTimeout(r, 900));
+      const time = new Date().toISOString();
+      if (!force) {
+        geo = { ...geo, lastAttempt: { time, kind: "download", ok: true } };
+        return { ...structuredClone(geo), unchanged: true };
+      }
+      geo = { ...geo, source: "download", updatedAt: time, updatedBy: "admin", lastAttempt: { time, kind: "download", ok: true } };
+      return structuredClone(geo);
+    },
+    uploadGeoIP: async (file, name) => {
+      const time = new Date().toISOString();
+      if (file.size > 64 << 20) throw new ApiError(413, "larger than 64 MiB");
+      if (file.size < 16) {
+        geo = { ...geo, lastAttempt: { time, kind: "upload", ok: false, error: "the file does not open as an mmdb" } };
+        throw new ApiError(422, "the file does not open as an mmdb");
+      }
+      geo = { available: true, source: "upload", databaseType: "GeoLite2-Country", buildTime: "2026-12-10T00:00:00Z", size: file.size, sha256: "a".repeat(64), updatedAt: time, updatedBy: "admin", fileName: name, loaded: false, lastAttempt: { time, kind: "upload", ok: true } };
+      return structuredClone(geo);
+    },
     putAppearance: async (settings, resourceVersion) => {
       if (resourceVersion !== String(look.version)) throw new ApiError(409, "the settings changed since they were read");
       const problems: string[] = [];
@@ -1162,7 +1330,7 @@ export function mockBackend(): Backend {
       if (settings.description && [...settings.description].length > 400) problems.push("description: at most 400 characters");
       if (problems.length) throw new ApiError(422, "the settings are not valid", problems);
       look = { settings: structuredClone(settings), version: look.version + 1 };
-      return { settings: structuredClone(look.settings), defaults: { ...LOOK_DEFAULTS }, resourceVersion: String(look.version), configMap: "mxwaf-system/mxwaf-controlplane-appearance" };
+      return { settings: structuredClone(look.settings), defaults: { ...LOOK_DEFAULTS }, resourceVersion: String(look.version), configMap: HOST ? "file/appearance" : "mxwaf-system/mxwaf-controlplane-appearance" };
     },
     getDefaults: async () => {
       defaultsReady();
@@ -1260,17 +1428,146 @@ export function mockBackend(): Backend {
       ] },
     }),
     retention: async () => ({
+      ...(HOST ? { host: hostRetentionView() } : {}),
       events: {
-        measured: ago(4), retentionSeconds: 7 * 86400, maxBytes: 16 * 2 ** 30, bytes: 13.9 * 2 ** 30, passesStopAt: 0.9, full: false, passesStopped: false,
+        measured: ago(4), retentionSeconds: (hostRet.settings.eventsHours ?? 168) * 3600, maxBytes: 16 * 2 ** 30, bytes: 13.9 * 2 ** 30, passesStopAt: 0.9, full: false, passesStopped: false,
         traffic: { minuteRetentionSeconds: 86400, hourRetentionSeconds: 744 * 3600, maxBytes: 2 * 2 ** 30, bytes: 310 * 2 ** 20, full: false, oldestHour: ago(29 * 24 * 60) },
       },
-      audit: { retentionSeconds: 4320 * 3600, classes: [
+      audit: { retentionSeconds: (hostRet.settings.auditHours ?? 4320) * 3600, classes: [
         { class: "normal", rows: 18_204, limit: 1_000_000, oldest: ago(26 * 24 * 60) },
         { class: "refused", rows: 96_500, limit: 100_000, oldest: ago(3 * 24 * 60) },
         { class: "signin", rows: 412, limit: 100_000, oldest: ago(9 * 24 * 60) },
       ] },
     }),
-    certificates: async () => ({ items: structuredClone(CERTS), warnDays: 30, criticalDays: 7 }),
+    listApiTokens: async () => {
+      if (!HOST) throw new ApiError(404, "no API tokens here");
+      const sorted = [...apiTokens].sort((a, b) => b.created.localeCompare(a.created));
+      const now = Date.now();
+      return {
+        items: sorted.filter((x) => Date.parse(x.expires) > now),
+        expired: sorted.filter((x) => Date.parse(x.expires) <= now).sort((a, b) => b.expires.localeCompare(a.expires)).slice(0, 20),
+        max: 50, maxExpired: 20, minHours: 1, maxHours: 8784, defaultHours: 720,
+      };
+    },
+    createApiToken: async ({ name, access, expiresHours }) => {
+      if (!HOST) throw new ApiError(404, "no API tokens here");
+      if (!/^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$/.test(name)) throw new ApiError(422, "name: lowercase letters, digits, '.', '_' or '-', at most 63");
+      const hours = expiresHours ?? 720;
+      if (!Number.isInteger(hours) || hours < 1 || hours > 8784) throw new ApiError(422, "expiresHours: 1 to 8784");
+      if (apiTokens.filter((x) => Date.parse(x.expires) > Date.now()).length >= 50) throw new ApiError(409, "50 unexpired tokens already");
+      const rand = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"[b % 64]).join("");
+      const secret = `mxwt_${rand(43)}`;
+      const token: ApiToken = { id: Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join(""), name, hint: secret.slice(0, 9), access, createdBy: "admin", created: new Date().toISOString(), expires: new Date(Date.now() + hours * 3600_000).toISOString() };
+      apiTokens.push(token);
+      return { token, secret };
+    },
+    revokeApiToken: async (id) => {
+      const i = apiTokens.findIndex((x) => x.id === id);
+      if (i < 0) throw new ApiError(404, "no such token");
+      const [gone] = apiTokens.splice(i, 1);
+      return gone as ApiToken;
+    },
+    accessLog: async (q) => {
+      if (!HOST) throw new ApiError(503, "this control plane keeps no access log");
+      await new Promise((r) => setTimeout(r, 300));
+      accessLogRows ??= sampleAccessLog();
+      const since = q.since ?? new Date(Date.now() - 3_600_000).toISOString();
+      const until = q.until ?? new Date().toISOString();
+      const status = q.status?.toLowerCase();
+      const items = accessLogRows.filter((e) =>
+        e.time >= since && e.time <= until &&
+        (!q.requestId || e.requestId === q.requestId) &&
+        (!q.host || e.host === q.host) &&
+        (!q.path || (e.path ?? "").startsWith(q.path)) &&
+        (!status || (status.endsWith("xx") ? String(e.status)[0] === status[0] : String(e.status) === status)) &&
+        (!q.client || e.client === q.client || (q.client.includes("/") && (e.client ?? "").startsWith(q.client.split(".").slice(0, 3).join(".")))) &&
+        (!q.method || e.method === q.method));
+      // Past a day, the sample stops as a real search would on its read budget.
+      const partial = Date.parse(until) - Date.parse(since) > 86_400_000;
+      const from = partial ? new Date(Date.parse(until) - 86_400_000).toISOString() : since;
+      const shown = items.filter((e) => e.time >= from).slice(0, q.limit ?? 100);
+      return { since, until, items: structuredClone(shown), partial, ...(partial ? { reason: "budget" as const, scannedFrom: from } : {}), scannedBytes: 268_435_456, skippedLines: partial ? 2 : 0, wafUnavailable: false };
+    },
+    exportAccessLog: async (q, format, signal) => {
+      if (!HOST) throw new ApiError(503, "this control plane keeps no access log");
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 2500);
+        signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new ApiError(0, "request cancelled")); }, { once: true });
+      });
+      const since = q.since ?? new Date(Date.now() - 7 * 86_400_000).toISOString();
+      const until = q.until ?? new Date().toISOString();
+      const span = Date.parse(until) - Date.parse(since);
+      if (span > 90 * 86_400_000) throw new ApiError(400, "the range is longer than 90 days");
+      const narrowed = q.requestId || q.host || q.path || q.status || q.client || q.method;
+      if (span > 3 * 86_400_000 && !narrowed) throw new ApiError(413, "the export would pass 1 GiB");
+      accessLogRows ??= sampleAccessLog();
+      const rows = accessLogRows.slice(0, 200).map(({ waf: _waf, ...e }) => e);
+      const text = format === "csv"
+        ? ["time,status,method,host,path,headers", ...rows.map((e) => [e.time, e.status, e.method, e.host, e.path, JSON.stringify(JSON.stringify(e.headers ?? {}))].join(","))].join("\n")
+        : rows.map((e) => JSON.stringify(e)).join("\n");
+      const stamp = (iso: string) => iso.slice(0, 19).replace(/[-:]/g, "");
+      return { blob: new Blob([text], { type: "application/gzip" }), name: `access-log-${stamp(since)}-${stamp(until)}.${format}.gz` };
+    },
+    getAccessLogSettings: async () => {
+      if (!HOST) throw new ApiError(404, "no access log here");
+      return structuredClone(accessLogSettings);
+    },
+    putAccessLogSettings: async ({ settings, resourceVersion, confirmRelax, reason }) => {
+      if (!HOST) throw new ApiError(404, "no access log here");
+      if (resourceVersion !== accessLogSettings.resourceVersion) throw new ApiError(409, "the settings changed since they were read");
+      const norm = (xs: string[]) => [...new Set(xs.map((x) => x.trim().toLowerCase()).filter(Boolean))].sort();
+      const next = { headers: norm(settings.headers), query: settings.query, redact: norm(settings.redact) };
+      const problems: string[] = [];
+      if (next.headers.length > accessLogSettings.limits.maxHeaders) problems.push(`headers: at most ${accessLogSettings.limits.maxHeaders}`);
+      if (next.redact.length > accessLogSettings.limits.maxRedactNames) problems.push(`redact: at most ${accessLogSettings.limits.maxRedactNames}`);
+      if (next.headers.some((h) => !/^[a-z0-9!#$%&'*+.^_`|~-]{1,64}$/.test(h))) problems.push("headers: not a header name");
+      if (problems.length) throw new ApiError(422, "invalid", problems);
+      const was = accessLogSettings.settings;
+      const relaxations = [];
+      const added = next.headers.filter((h) => !was.headers.includes(h));
+      if (added.length) relaxations.push({ field: "headers", names: added });
+      const rank = { off: 0, redact: 1, full: 2 } as const;
+      if (rank[next.query] > rank[was.query]) relaxations.push({ field: "query", from: was.query, to: next.query });
+      const dropped = was.redact.filter((n) => !next.redact.includes(n));
+      if (dropped.length) relaxations.push({ field: "redact", names: dropped });
+      if (relaxations.length && !(confirmRelax && reason?.trim())) {
+        throw new ApiError(409, "the change keeps more", [], undefined, { type: "urn:mxwaf:problem:relaxes", relaxations: relaxations as unknown as HostRelaxation[] });
+      }
+      accessLogSettings = { ...accessLogSettings, settings: next, resourceVersion: String(Number(accessLogSettings.resourceVersion) + 1) };
+      return structuredClone(accessLogSettings);
+    },
+    putRetention: async ({ settings, resourceVersion, confirmShorten, reason }) => {
+      if (!HOST) throw new ApiError(405, "not on a host");
+      if (resourceVersion !== String(hostRet.version)) throw new ApiError(409, "the settings changed since they were read");
+      const problems: string[] = [];
+      const e = settings.eventsHours || undefined;
+      const a = settings.auditHours || undefined;
+      if (e !== undefined && (e < 1 || e > 8760)) problems.push("eventsHours: 1 to 8760");
+      if (a !== undefined && (a < 24 || a > 87600)) problems.push("auditHours: 24 to 87600");
+      if (problems.length) throw new ApiError(422, "invalid", problems);
+      // The event store's own flag is not known here: unset reads as not known.
+      const shortens: RetentionShorten[] = [];
+      const ef = hostRet.settings.eventsHours ?? null;
+      if ((e ?? null) !== ef && (e === undefined || ef === null || e < ef)) shortens.push({ field: "eventsHours", fromHours: ef, toHours: e ?? null });
+      // The sample store has a 16 GiB bound: any longer retention may fill it.
+      else if (e !== undefined && ef !== null && e > ef) shortens.push({ field: "eventsHours", fromHours: ef, toHours: e, fills: true, usedBytes: Math.round(13.9 * 2 ** 30), maxBytes: 16 * 2 ** 30, passesStopAt: 0.9, defaultBytesPerSecond: 64 * 1024 });
+      const af = hostRet.settings.auditHours ?? 4320;
+      const at = a ?? 4320;
+      if (at < af) shortens.push({ field: "auditHours", fromHours: af, toHours: at });
+      const lh = settings.accessLogHours || undefined;
+      const lm = settings.accessLogMaxMiB || undefined;
+      if (lh !== undefined && (lh < 1 || lh > 8760)) throw new ApiError(422, "invalid", ["accessLogHours: 1 to 8760"]);
+      if (lm !== undefined && (lm < 64 || lm > 102400)) throw new ApiError(422, "invalid", ["accessLogMaxMiB: 64 to 102400"]);
+      const lhf = hostRet.settings.accessLogHours ?? 168;
+      if ((lh ?? 168) < lhf) shortens.push({ field: "accessLogHours", fromHours: lhf, toHours: lh ?? 168 });
+      const lmf = hostRet.settings.accessLogMaxMiB ?? 1024;
+      if ((lm ?? 1024) < lmf) shortens.push({ field: "accessLogMaxMiB", fromHours: null, toHours: null, fromMiB: lmf, toMiB: lm ?? 1024 });
+      if (settings.accessLogOff && !hostRet.settings.accessLogOff) shortens.push({ field: "accessLogOff", fromHours: null, toHours: null });
+      if (shortens.length && !(confirmShorten && reason?.trim())) throw new ApiError(409, "the change may delete records; confirm it and give a reason", [], undefined, { type: PROBLEM_SHORTENS, shortens });
+      hostRet = { settings: { ...(e ? { eventsHours: e } : {}), ...(a ? { auditHours: a } : {}), ...(lh ? { accessLogHours: lh } : {}), ...(lm ? { accessLogMaxMiB: lm } : {}), ...(settings.accessLogOff ? { accessLogOff: true } : {}) }, version: hostRet.version + 1 };
+      return hostRetentionView();
+    },
+    certificates: async () => ({ items: structuredClone(HOST ? HOST_CERTS : CERTS), warnDays: 30, criticalDays: 7 }),
     listIpGroups: async (ns) => ({ items: groups.filter((g) => g.metadata.namespace === ns).map(groupSummary).sort((a, b) => a.metadata.name.localeCompare(b.metadata.name)), truncated: false }),
     getIpGroup: async (ns, name) => {
       const g = groups.find((x) => x.metadata.namespace === ns && x.metadata.name === name);

@@ -1,6 +1,6 @@
 import { Alert, Button, Table, Tooltip } from "@arco-design/web-react";
-import { useMemo, useState } from "react";
-import type { AccessPolicySpec, AnyPolicy, AuthPolicy, Condition, Gateway, InventoryRule, Level, Listener, Mode, Route, RouteSummary, RuleInventory, WAFPolicySpec } from "../../api/types.ts";
+import { useCallback, useMemo, useState } from "react";
+import type { EventQuery, AccessPolicySpec, AnyPolicy, AuthPolicy, Condition, Gateway, InventoryRule, Level, Listener, Mode, Route, RouteSummary, RuleInventory, WAFPolicySpec } from "../../api/types.ts";
 import { I } from "../../components/icons.tsx";
 import { Async, Badge, ConditionBadge, Empty, NotEnabled, PageHead, Panel } from "../../components/ui.tsx";
 import { compact } from "../../lib/events.ts";
@@ -9,6 +9,7 @@ import { useLang } from "../../lib/i18n.tsx";
 import { href } from "../../lib/route.ts";
 import { perSecond, trafficOn } from "../../lib/traffic.ts";
 import { CopyButton } from "../attack/overview.tsx";
+import { RequestIdBox, RequestLookup } from "../attack/RequestLookup.tsx";
 import { Kpi } from "../apps/detailParts.tsx";
 import { HOUR, listEvents, sumHourly, type ListEvents } from "../apps/listData.ts";
 import { authKindsText, routeAuth, summaryState } from "../apps/model.ts";
@@ -508,6 +509,21 @@ function GatewayPolicies({ namespace, name, attached, auth, authError }: {
   );
 }
 
+// One request's events through this Gateway, of every route and namespace, also those naming
+// no route (refused before routing); the server checks the caller may read them.
+function GatewayRequestLookup({ namespace, name }: { namespace: string; name: string }) {
+  const { backend } = useApp();
+  const { t } = useLang();
+  const [rid, setRid] = useState("");
+  const list = useCallback((q: EventQuery) => backend.listGatewayEvents(namespace, name, q), [backend, namespace, name]);
+  return (
+    <Panel title={t("按请求 ID 查找", "Find by request ID")} sub={t("拦截页上的请求 ID；查经这个网关的事件，含没匹配到路由的", "The request ID on a block page; looks through this Gateway's events, also those matching no route")} flush>
+      <RequestIdBox rid={rid} onFind={setRid} />
+      {rid && <RequestLookup key={rid} rid={rid} list={list} />}
+    </Panel>
+  );
+}
+
 export function GatewayDetail({ namespace, name }: { namespace: string; name: string }) {
   const { backend, namespace: current, info } = useApp();
   const { t } = useLang();
@@ -583,6 +599,8 @@ export function GatewayDetail({ namespace, name }: { namespace: string; name: st
                   <Conditions list={g.conditions ?? []} />
                 </Panel>
               </div>
+
+              {info.eventStore && <GatewayRequestLookup namespace={namespace} name={name} />}
 
               <Panel title={t("监听", "Listeners")} sub={t("协议、端口、域名、证书与客户端证书校验；状态来自网关的监听状态", "Protocol, port, host, certificates and client certificate checks; state from the Gateway's listener status")} flush>
                 <Table rowKey={(l) => l.name ?? `${l.protocol}-${l.port}`} data={listeners} pagination={false} hover border={false}
@@ -680,8 +698,7 @@ export function GatewayDetail({ namespace, name }: { namespace: string; name: st
                 <Async state={rules}>{(i) => <Inventory inv={i} />}</Async>
               </Panel>
 
-              <Panel title={t("受信代理", "Trusted proxies")} sub={t("网关前面的代理的地址段", "Address ranges of the proxies in front of the Gateway")}>
-                <p className="dim gw-help">{t("只有连接的对端落在这些地址段里，才从右往左读 X-Forwarded-For 认定客户端地址；直连网关的客户端写什么转发头都没用。只填代理自己的地址。", "Only when the connection's peer is in these ranges is X-Forwarded-For read, from the right, to find the client; a client connecting directly is its own connection whatever it sends. List the proxies' own addresses only.")}</p>
+              <Panel title={t("受信代理", "Trusted proxies")} sub={t("网关前面的代理的地址段。只有连接的对端落在这些地址段里，才从右往左读 X-Forwarded-For 认定客户端地址；直连网关的客户端写什么转发头都没用。只填代理自己的地址。", "Address ranges of the proxies in front of the Gateway. Only when the connection's peer is in these ranges is X-Forwarded-For read, from the right, to find the client; a client connecting directly is its own connection whatever it sends. List the proxies' own addresses only.")}>
                 {(g.trustedProxies ?? []).length === 0 ? (
                   <p className="faint">{t("没有配置：客户端地址就是连接的对端。", "None configured: the client address is the connection's peer.")}</p>
                 ) : (

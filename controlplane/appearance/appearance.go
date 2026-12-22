@@ -30,8 +30,13 @@ const (
 	MaxSiteName    = 80
 )
 
-// maxStored bounds what is read back: four short texts and a colour.
-const maxStored = 8 << 10
+// MaxPageMessage bounds a page's text; the pages the gateway answers by
+// itself explain more than the block page does (a missing site, say).
+const MaxPageMessage = 800
+
+// maxStored bounds what is read back: a few short texts, a colour and the
+// texts of the gateway's own pages, three bytes a character at most.
+const maxStored = 48 << 10
 
 // Defaults are what the pages show with nothing set, as the module has them.
 const (
@@ -52,6 +57,126 @@ type Settings struct {
 	SiteName string `json:"siteName,omitempty"`
 	// PoweredBy false leaves out the footer line naming MXWAF.
 	PoweredBy *bool `json:"poweredBy,omitempty"`
+	// Pages are the texts of the pages the gateway answers by itself, in
+	// the same look; an empty text is the built-in one.
+	Pages *Pages `json:"pages,omitempty"`
+}
+
+// PageText is one page's title and text.
+type PageText struct {
+	Title   string `json:"title,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// Pages names the gateway's own answers a browser is shown a page for.
+type Pages struct {
+	// Denied: 403, an access list refuses the client.
+	Denied *PageText `json:"denied,omitempty"`
+	// NotFound: 404, nothing at that path of a site.
+	NotFound *PageText `json:"notFound,omitempty"`
+	// BadGateway: 502, the backend answered wrongly or broke off.
+	BadGateway *PageText `json:"badGateway,omitempty"`
+	// Unavailable: 503, no backend could be reached.
+	Unavailable *PageText `json:"unavailable,omitempty"`
+	// Timeout: 504, the backend did not answer in time.
+	Timeout *PageText `json:"timeout,omitempty"`
+	// NoSite: 404, a host no site is set up for.
+	NoSite *PageText `json:"noSite,omitempty"`
+	// Welcome: 200, a listener with no site yet.
+	Welcome *PageText `json:"welcome,omitempty"`
+}
+
+// Page names one of Pages.
+type Page string
+
+const (
+	PageDenied      Page = "denied"
+	PageNotFound    Page = "notFound"
+	PageBadGateway  Page = "badGateway"
+	PageUnavailable Page = "unavailable"
+	PageTimeout     Page = "timeout"
+	PageNoSite      Page = "noSite"
+	PageWelcome     Page = "welcome"
+)
+
+// AllPages lists them in a fixed order.
+var AllPages = []Page{PageDenied, PageNotFound, PageBadGateway, PageUnavailable, PageTimeout, PageNoSite, PageWelcome}
+
+func (p *Pages) slot(k Page) **PageText {
+	switch k {
+	case PageDenied:
+		return &p.Denied
+	case PageNotFound:
+		return &p.NotFound
+	case PageBadGateway:
+		return &p.BadGateway
+	case PageUnavailable:
+		return &p.Unavailable
+	case PageTimeout:
+		return &p.Timeout
+	case PageNoSite:
+		return &p.NoSite
+	case PageWelcome:
+		return &p.Welcome
+	}
+	panic("appearance: unknown page " + string(k))
+}
+
+// Set sets one page's text.
+func (p *Pages) Set(k Page, t *PageText) { *p.slot(k) = t }
+
+// DefaultPages are the built-in texts, bilingual as the block page's.
+var DefaultPages = Pages{
+	Denied: &PageText{
+		Title:   "访问被拒绝 · Access denied",
+		Message: "你所在的网络不在这个网站允许访问的范围内。如需访问，请联系网站管理员。\nYour network is not allowed to reach this site. Ask the site owner if you need access.",
+	},
+	NotFound: &PageText{
+		Title:   "页面不存在 · Page not found",
+		Message: "这个网站上没有你要找的地址，请检查链接是否正确。\nThere is nothing at this address on the site. Check that the link is right.",
+	},
+	BadGateway: &PageText{
+		Title:   "网站暂时出错 · Bad gateway",
+		Message: "网站的后端服务没有正常响应，请稍后再试。如果一直这样，请联系网站管理员。\nThe site's backend did not answer properly. Try again later, and ask the site owner if it goes on.",
+	},
+	Unavailable: &PageText{
+		Title:   "服务暂时不可用 · Service unavailable",
+		Message: "网站的后端服务暂时连不上，请稍后再试。如果一直这样，请联系网站管理员。\nThe site's backend cannot be reached for now. Try again later, and ask the site owner if it goes on.",
+	},
+	Timeout: &PageText{
+		Title:   "网站响应超时 · Gateway timeout",
+		Message: "网站的后端服务长时间没有响应，请稍后再试。\nThe site's backend took too long to answer. Try again later.",
+	},
+	NoSite: &PageText{
+		Title: "没有找到站点 · No site here",
+		Message: "这个域名还没有在网关上配置站点。\n" +
+			"可能的原因：域名解析指向了这台网关，但还没有添加对应的站点；访问时用了 IP 地址或写错了域名；站点刚添加，配置还没生效。\n" +
+			"解决办法：网站管理员在控制台「站点」里为这个域名添加站点，保存后几秒内生效。\n" +
+			"No site is set up for this host name on the gateway. Its administrator can add one under Sites in the console.",
+	},
+	Welcome: &PageText{
+		Title: "MXWAF 已运行 · MXWAF is running",
+		Message: "网关已经正常运行，但还没有配置站点。\n" +
+			"在控制台「站点」里添加第一个站点，保存后这里就会转发到你的网站，并由 WAF 保护。\n" +
+			"The gateway is up and has no site yet. Add one under Sites in the console and this address will lead to it.",
+	},
+}
+
+// PageText returns the text a page is shown with: what is set, the
+// built-in text where it is not.
+func (s Settings) PageText(k Page) PageText {
+	out := **DefaultPages.slot(k)
+	if s.Pages != nil {
+		if set := *s.Pages.slot(k); set != nil {
+			if set.Title != "" {
+				out.Title = set.Title
+			}
+			if set.Message != "" {
+				out.Message = set.Message
+			}
+		}
+	}
+	return out
 }
 
 // ShowPoweredBy says whether the footer line is shown.
@@ -59,7 +184,19 @@ func (s Settings) ShowPoweredBy() bool { return s.PoweredBy == nil || *s.Powered
 
 // IsZero says nothing is set.
 func (s Settings) IsZero() bool {
-	return s.Title == "" && s.Description == "" && s.BrandColor == "" && s.SiteName == "" && s.PoweredBy == nil
+	return s.Title == "" && s.Description == "" && s.BrandColor == "" && s.SiteName == "" && s.PoweredBy == nil && s.Pages.empty()
+}
+
+func (p *Pages) empty() bool {
+	if p == nil {
+		return true
+	}
+	for _, k := range AllPages {
+		if t := *p.slot(k); t != nil && (t.Title != "" || t.Message != "") {
+			return false
+		}
+	}
+	return true
 }
 
 var color = regexp.MustCompile(`^#[0-9A-Fa-f]{6}$`)
@@ -117,6 +254,14 @@ func (s Settings) Problems() []string {
 	out = append(out, text("title", s.Title, MaxTitle, false)...)
 	out = append(out, text("description", s.Description, MaxDescription, true)...)
 	out = append(out, text("siteName", s.SiteName, MaxSiteName, false)...)
+	if s.Pages != nil {
+		for _, k := range AllPages {
+			if t := *s.Pages.slot(k); t != nil {
+				out = append(out, text("pages."+string(k)+".title", t.Title, MaxTitle, false)...)
+				out = append(out, text("pages."+string(k)+".message", t.Message, MaxPageMessage, true)...)
+			}
+		}
+	}
 	if s.BrandColor != "" && !color.MatchString(s.BrandColor) {
 		out = append(out, "brandColor is # and six hex digits")
 	}

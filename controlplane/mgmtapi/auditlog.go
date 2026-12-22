@@ -65,16 +65,30 @@ const (
 	// classSignIn: refused sign-ins and their challenges, which nobody
 	// signed in causes. 100000 rows keep at least 14 hours at its rate.
 	classSignIn = "signin"
+	// classRead: the access log's searches that were not refused. An
+	// administrator may make many, and they must never take the place of
+	// what was changed or exported: a row bound of their own, and a rate
+	// per caller, so that one caller's searches leave room for another's.
+	classRead = "read"
 )
 
-// AuditLimits are the classes' row bounds.
-type AuditLimits struct{ Normal, Refused, SignIn int64 }
+// readEvents are the reads audited in classRead.
+var readEvents = map[string]bool{"access log search": true}
+
+// unthrottledEvents are kept whatever the rate of their class: an export of
+// the whole access log is the read most worth a record, and is bounded
+// where it is asked for (one at a time, a few a minute per caller).
+var unthrottledEvents = map[string]bool{"access log export": true}
+
+// AuditLimits are the classes' row bounds; Read 0 is the default, and its
+// class is then not shown (an edition without audited reads).
+type AuditLimits struct{ Normal, Refused, SignIn, Read int64 }
 
 // DefaultAuditLimits and MinAuditLimits are the row bounds by default and at
 // the least.
 var (
-	DefaultAuditLimits = AuditLimits{Normal: 1_000_000, Refused: 100_000, SignIn: 100_000}
-	MinAuditLimits     = AuditLimits{Normal: 10_000, Refused: 1_000, SignIn: 1_000}
+	DefaultAuditLimits = AuditLimits{Normal: 1_000_000, Refused: 100_000, SignIn: 100_000, Read: 100_000}
+	MinAuditLimits     = AuditLimits{Normal: 10_000, Refused: 1_000, SignIn: 1_000, Read: 1_000}
 )
 
 func (l AuditLimits) of(class string) int64 {
@@ -83,6 +97,11 @@ func (l AuditLimits) of(class string) int64 {
 		return max(l.Refused, MinAuditLimits.Refused)
 	case classSignIn:
 		return max(l.SignIn, MinAuditLimits.SignIn)
+	case classRead:
+		if l.Read == 0 {
+			return DefaultAuditLimits.Read
+		}
+		return max(l.Read, MinAuditLimits.Read)
 	}
 	return max(l.Normal, MinAuditLimits.Normal)
 }
@@ -103,6 +122,10 @@ const (
 	auditRate, auditBurst               = 20, 400
 	auditRefusedRate, auditRefusedBurst = 5, 100
 	auditAnonRate, auditAnonBurst       = 2, 60
+	auditReadRate, auditReadBurst       = 5, 100
+	// auditSpare is the room in the queue only the normal class may take:
+	// a flood of the others leaves it for what was changed or exported.
+	auditSpare = auditQueue / 4
 )
 
 // anonymousEvents are the records anyone can cause without signing in.
@@ -120,14 +143,14 @@ var (
 	auditDBPurged = prometheus.NewCounter(prometheus.CounterOpts{Name: "mxwaf_controlplane_audit_db_purged_total",
 		Help: "Audit records deleted from the account database's copy past their retention."})
 	auditDBTrimmed = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "mxwaf_controlplane_audit_db_trimmed_total",
-		Help: "Audit records deleted from the account database's copy, the oldest of their class first, past its row bound, by class: normal (--audit-max-rows), refused (--audit-max-refused-rows), signin (--audit-max-signin-rows)."}, []string{"class"})
+		Help: "Audit records deleted from the account database's copy, the oldest of their class first, past its row bound, by class: normal (--audit-max-rows), refused (--audit-max-refused-rows), signin (--audit-max-signin-rows), read (a host's access log searches not refused)."}, []string{"class"})
 	auditUnauthCount = prometheus.NewCounter(prometheus.CounterOpts{Name: "mxwaf_controlplane_audit_unauthenticated_total",
 		Help: "Writes refused without an accepted credential, recorded on standard output alone, never in the database's copy."})
 )
 
 func init() {
 	metrics.Registry.MustRegister(auditDBWritten, auditDBDropped, auditDBPurged, auditDBTrimmed, auditUnauthCount)
-	for _, c := range []string{classNormal, classRefused, classSignIn} {
+	for _, c := range []string{classNormal, classRefused, classSignIn, classRead} {
 		auditDBTrimmed.WithLabelValues(c)
 	}
 	for _, r := range []string{"queue-full", "rate", "database", "stopping"} {
@@ -149,6 +172,33 @@ type AuditLog struct {
 	db        atomic.Pointer[auditBox]
 	failLog   *rate.Limiter
 	rates     map[string]*rate.Limiter
+	// readRates holds classRead's rate per caller.
+	readRates *keyedLimiter
+	// retentionNow, if set (SetRetentionSource), replaces retention: a
+	// duration when set, none to keep it, or false with a negative
+	// duration when the setting cannot be read, and then nothing is
+	// deleted by age.
+	retentionNow atomic.Pointer[func() (time.Duration, bool)]
+}
+
+// SetRetentionSource makes the copy's retention follow a setting read at
+// each round of deletion (a host's retention file).
+func (a *AuditLog) SetRetentionSource(f func() (time.Duration, bool)) { a.retentionNow.Store(&f) }
+
+// keep is the retention now, and false when the setting cannot be read.
+func (a *AuditLog) keep() (time.Duration, bool) {
+	f := a.retentionNow.Load()
+	if f == nil {
+		return a.retention, true
+	}
+	d, set := (*f)()
+	switch {
+	case set:
+		return d, true
+	case d < 0:
+		return a.retention, false
+	}
+	return a.retention, true
 }
 
 type auditBox struct{ AuditDB }
@@ -159,7 +209,8 @@ func NewAuditLog(lines *JSONLines, retention time.Duration, limits AuditLimits, 
 	return &AuditLog{lines: lines, retention: retention, limits: limits, log: log, queue: make(chan accounts.AuditRow, auditQueue),
 		failLog: rate.NewLimiter(rate.Every(time.Minute), 3),
 		rates: map[string]*rate.Limiter{classNormal: rate.NewLimiter(auditRate, auditBurst),
-			classRefused: rate.NewLimiter(auditRefusedRate, auditRefusedBurst), classSignIn: rate.NewLimiter(auditAnonRate, auditAnonBurst)}}
+			classRefused: rate.NewLimiter(auditRefusedRate, auditRefusedBurst), classSignIn: rate.NewLimiter(auditAnonRate, auditAnonBurst)},
+		readRates: newKeyedLimiter(auditReadRate, auditReadBurst)}
 }
 
 // SetDB is called once the database is reached.
@@ -177,10 +228,19 @@ func (a *AuditLog) store() AuditDB {
 // reached standard output or the database.
 var secretKeys = []string{"password", "token", "csrf", "session", "secret", "authorization", "cookie"}
 
+// notSecret are the exact field names that look like a credential but are
+// not one: an API token's public id and the account that made it, which a
+// record must carry to say which token acted or was made or revoked (review
+// L-4). The secret itself never reaches a record under any name.
+var notSecret = map[string]bool{"callerToken": true, "callerTokenCreatedBy": true, "apiTokenId": true}
+
 // scrub takes out of a record whatever field is named like a credential.
 func scrub(fields map[string]any) {
 	var removed []string
 	for k := range fields {
+		if notSecret[k] {
+			continue
+		}
 		lower := strings.ToLower(k)
 		for _, s := range secretKeys {
 			if strings.Contains(lower, s) {
@@ -206,8 +266,12 @@ func (a *AuditLog) Record(fields map[string]any) {
 	}
 	a.lines.write(b)
 	row := auditRowOf(fields, b, at)
-	if !a.rates[row.Class].Allow() {
+	if !a.allow(row) {
 		auditDBDropped.WithLabelValues("rate").Inc()
+		return
+	}
+	if row.Class != classNormal && len(a.queue) >= auditQueue-auditSpare {
+		auditDBDropped.WithLabelValues("queue-full").Inc()
 		return
 	}
 	select {
@@ -215,6 +279,17 @@ func (a *AuditLog) Record(fields map[string]any) {
 	default:
 		auditDBDropped.WithLabelValues("queue-full").Inc()
 	}
+}
+
+// allow says whether a record is within its rate.
+func (a *AuditLog) allow(row accounts.AuditRow) bool {
+	switch {
+	case row.Class == classNormal && unthrottledEvents[row.Event]:
+		return true
+	case row.Class == classRead:
+		return a.readRates.allow(row.Actor)
+	}
+	return a.rates[row.Class].Allow()
 }
 
 // RecordOutputOnly writes a record to standard output alone: what a caller
@@ -260,9 +335,9 @@ func auditResult(event, outcome string) string {
 		return "refused"
 	}
 	switch outcome {
-	case "", "applied", "done", "changed", "accepted", "passed":
+	case "", "applied", "done", "changed", "accepted", "passed", "enabled", "disabled", "started":
 		return "success"
-	case "refused", "required", "invalid", "replayed":
+	case "refused", "required", "invalid", "replayed", "suspended":
 		return "refused"
 	}
 	return "unknown"
@@ -284,6 +359,8 @@ func auditRowOf(fields map[string]any, line []byte, at time.Time) accounts.Audit
 		r.Class = classSignIn
 	case r.Result == "refused":
 		r.Class = classRefused
+	case readEvents[r.Event]:
+		r.Class = classRead
 	default:
 		r.Class = classNormal
 	}
@@ -403,12 +480,16 @@ func (a *AuditLog) drain(db AuditDB) {
 func (a *AuditLog) purge(db AuditDB) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	n, err := db.PurgeAudit(ctx, time.Now().Add(-a.retention))
-	auditDBPurged.Add(float64(n))
-	if err != nil && a.failLog.Allow() {
-		a.log.Info("audit records past their retention could not all be deleted; tried again within 10 minutes")
+	// A setting that cannot be read deletes nothing by age: the flag may be
+	// shorter than what it was keeping. The row bounds still hold.
+	if keep, ok := a.keep(); ok {
+		n, err := db.PurgeAudit(ctx, time.Now().Add(-keep))
+		auditDBPurged.Add(float64(n))
+		if err != nil && a.failLog.Allow() {
+			a.log.Info("audit records past their retention could not all be deleted; tried again within 10 minutes")
+		}
 	}
-	for _, class := range []string{classRefused, classSignIn, classNormal} {
+	for _, class := range []string{classRefused, classSignIn, classRead, classNormal} {
 		most := a.limits.of(class)
 		n, err := db.TrimAudit(ctx, class, most)
 		auditDBTrimmed.WithLabelValues(class).Add(float64(n))
@@ -453,10 +534,13 @@ const (
 )
 
 var (
-	auditEvent   = regexp.MustCompile(`^[a-z][a-z -]{0,63}$`)
-	auditParams  = []string{"since", "until", "actor", "event", "operation", "result", "relaxes"}
-	auditResults = map[string]bool{"success": true, "refused": true, "unknown": true, "intent": true}
-	auditOps     = map[string]bool{string(opCreate): true, string(opReplace): true, string(opDelete): true}
+	auditEvent  = regexp.MustCompile(`^[a-z][a-z -]{0,63}$`)
+	auditParams = []string{"since", "until", "actor", "event", "operation", "result", "relaxes", "resource"}
+	// auditResource is a resource as the records name one: settings/login-security,
+	// host/config, wafpolicies.
+	auditResource = regexp.MustCompile(`^[a-z][a-z0-9./-]{0,127}$`)
+	auditResults  = map[string]bool{"success": true, "refused": true, "unknown": true, "intent": true}
+	auditOps      = map[string]bool{string(opCreate): true, string(opReplace): true, string(opDelete): true}
 )
 
 // platformAdmin authorises what only global administrators read, as the
@@ -570,6 +654,10 @@ func auditQuery(w http.ResponseWriter, r *http.Request, now time.Time) (accounts
 	}
 	if q.Operation = values.Get("operation"); q.Operation != "" && !auditOps[q.Operation] {
 		problem(w, r, http.StatusBadRequest, "operation is create, update or delete")
+		return q, false
+	}
+	if q.Resource = values.Get("resource"); q.Resource != "" && !auditResource.MatchString(q.Resource) {
+		problem(w, r, http.StatusBadRequest, "resource is a resource's name, such as settings/login-security or host/config")
 		return q, false
 	}
 	if q.Result = values.Get("result"); q.Result != "" && !auditResults[q.Result] {
@@ -719,8 +807,11 @@ type AuditCounter interface {
 // AuditStanding is the audit log copy's retention and bounds, and what it
 // holds by class.
 type AuditStanding struct {
-	RetentionSeconds int64             `json:"retentionSeconds"`
-	Classes          []auditClassUsage `json:"classes"`
+	RetentionSeconds int64 `json:"retentionSeconds"`
+	// RetentionUnreadable says a host's retention setting cannot be read:
+	// nothing is deleted by age until it can, RetentionSeconds is the flag's.
+	RetentionUnreadable bool              `json:"retentionUnreadable,omitempty"`
+	Classes             []auditClassUsage `json:"classes"`
 	// Problem is not-reached (the database is not reached yet) or
 	// unreadable; the counts are then unknown.
 	Problem string `json:"problem,omitempty"`
@@ -736,8 +827,12 @@ type auditClassUsage struct {
 // Standing says how the copy stands. Counts are left nil, not 0, when they
 // cannot be read.
 func (a *AuditLog) Standing(ctx context.Context) AuditStanding {
-	st := AuditStanding{RetentionSeconds: int64(a.retention / time.Second)}
+	keep, ok := a.keep()
+	st := AuditStanding{RetentionSeconds: int64(keep / time.Second), RetentionUnreadable: !ok}
 	for _, c := range accounts.AuditClasses {
+		if c == classRead && a.limits.Read == 0 {
+			continue
+		}
 		st.Classes = append(st.Classes, auditClassUsage{Class: c, Limit: a.limits.of(c)})
 	}
 	db := a.store()

@@ -472,7 +472,7 @@ func TestTrafficTopPathsRegionsModules(t *testing.T) {
 		t.Errorf("%v", paths)
 	}
 	regions := get("regions?namespaces=shop")
-	if regions["available"] != false || len(regions["items"].([]any)) != 0 || regions["unknown"] != 3.0 || regions["unresolved"] != 2.0 {
+	if regions["available"] != false || len(regions["items"].([]any)) != 0 || regions["unknown"] != 3.0 || regions["unresolved"] != 2.0 || regions["internal"] != 0.0 {
 		t.Errorf("%v", regions)
 	}
 	ft.state.Regions = true

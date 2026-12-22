@@ -124,3 +124,44 @@ export function backupCommands(cp: ControlPlane | null): BackupCommands {
     objects: "kubectl get wafpolicies,accesspolicies,ipgroups,authpolicies,gateways,httproutes -A -o yaml > mxwaf-objects.yaml",
   };
 }
+
+// ---------- host API tokens ----------
+
+// The server's rule for a token's name (management-api.yaml createApiToken).
+export const TOKEN_NAME_RE = /^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$/;
+
+export type TokenNameProblem = "empty" | "form" | "taken";
+
+// A name already on a live token is refused only to keep the list readable; the server
+// tells tokens apart by id.
+export function tokenNameProblem(name: string, taken: string[]): TokenNameProblem | null {
+  if (name === "") return "empty";
+  if (!TOKEN_NAME_RE.test(name)) return "form";
+  return taken.includes(name) ? "taken" : null;
+}
+
+export function tokenExpired(expires: string, now = Date.now()): boolean {
+  const at = Date.parse(expires);
+  return !Number.isFinite(at) || at <= now;
+}
+
+// The presets the server's range allows; the host's top is 8784 hours, a leap year.
+export function tokenPresets(min: number, max: number): { key: string; hours: number }[] {
+  return DURATION_PRESETS.filter((p) => p.hours >= min && p.hours <= max);
+}
+
+export function tokenHoursValid(h: unknown, min: number, max: number): h is number {
+  return typeof h === "number" && Number.isInteger(h) && h >= min && h <= max;
+}
+
+// The try-it line keeps the secret out of the command: it reads $MXWAF_TOKEN, so the secret
+// does not land in shell history from a pasted line.
+export function bearerTryCommand(origin: string): string {
+  return `curl -sS -H "Authorization: Bearer $MXWAF_TOKEN" ${apiBase(origin)}/info`;
+}
+
+// Whole days to go, rounded down; 0 within the last day.
+export function tokenDaysLeft(expires: string, now = Date.now()): number {
+  const at = Date.parse(expires);
+  return Number.isFinite(at) ? Math.max(0, Math.floor((at - now) / 86_400_000)) : 0;
+}

@@ -140,3 +140,13 @@ func TestListenerParamsOutOfRangeRefused(t *testing.T) {
 		}
 	}
 }
+
+// ListenerDefaults is what an unset parameter runs with.
+func TestListenerDefaultsAreTheConstants(t *testing.T) {
+	d := ListenerDefaults()
+	if *d.ConnectTimeout != connectTimeout || *d.IdleConnectionTimeout != idleConnectionTimeout || *d.RequestHeadersTimeout != requestHeadersTimeout ||
+		*d.StreamIdleTimeout != streamIdleTimeout || *d.ConnectionWindowBytes != http2ConnectionWindow || *d.MaxConcurrentStreams != maxConcurrentStreams ||
+		*d.MaxRequestHeaders != maxRequestHeaders || len(d.Validate()) != 0 {
+		t.Errorf("%+v", d)
+	}
+}

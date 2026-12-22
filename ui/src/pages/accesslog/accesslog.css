@@ -1,0 +1,29 @@
+.alog-filters { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--border); }
+.alog-alert { margin: var(--sp-3) var(--sp-4) 0; width: auto; }
+.alog-pad { padding: var(--sp-4); }
+.alog-foot { padding: var(--sp-2) var(--sp-4) var(--sp-3); font-size: 12px; }
+.alog-rid { display: inline-flex; align-items: center; gap: 4px; }
+.alog-flags { margin-left: 6px; font-size: 11px; color: var(--bad); }
+.alog-detail { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 6px var(--sp-4); margin: 0; padding: var(--sp-2) var(--sp-3); }
+.alog-detail dt { color: var(--text-3); }
+.alog-detail dd { margin: 0; word-break: break-all; }
+
+.alog-grow { flex: 1; }
+.alog-client { display: inline-flex; flex-direction: column; line-height: 1.3; }
+.alog-client .faint { font-size: 12px; }
+.alog-waf { display: inline-flex; align-items: center; gap: 6px; }
+.alog-waf a { cursor: pointer; color: var(--brand); font-size: 12px; }
+.alog-expand { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.alog-raw { min-width: 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.alog-raw-head { display: flex; justify-content: space-between; align-items: center; padding: 4px 8px 4px 12px; background: var(--surface-2); font-size: 12px; }
+.alog-raw-acts { display: inline-flex; gap: 2px; }
+.alog-raw-text { margin: 0; padding: 10px 12px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; max-height: 320px; overflow: auto; }
+.alog-export .row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.alog-export .k { width: 48px; color: var(--text-3); }
+.alog-export .arco-alert { margin-top: 8px; }
+@media (max-width: 1100px) { .alog-expand { grid-template-columns: 1fr; } }
+.alog-groups h4 { margin: 8px 12px 2px; font-size: 12px; font-weight: 600; color: var(--text-3); }
+.alog-groups h4:first-child { margin-top: 0; }
+.alog-none { margin: 2px 12px 8px; font-size: 12px; }
+.alog-trunc { grid-column: 1 / -1; }
+.alog-cut { margin-left: 6px; padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; font-size: 11px; color: var(--text-3); }

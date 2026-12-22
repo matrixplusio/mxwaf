@@ -1,0 +1,19 @@
+# Issues again the internal certificates that expire within 30 days. The
+# services take renewed certificates up without a restart.
+[Unit]
+Description=MXWAF internal certificate renewal
+Documentation=file:///opt/mxwaf/current/packaging/host/README.md
+
+[Service]
+Type=oneshot
+# oneshot has no start timeout by default; a stuck run would keep the timer
+# from starting it again.
+TimeoutStartSec=10min
+ExecStart=/usr/local/sbin/mxwaf-pki renew
+# Root, for the CA keys; nothing else on the system is written.
+ProtectSystem=strict
+ReadWritePaths=/etc/mxwaf-pki
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes

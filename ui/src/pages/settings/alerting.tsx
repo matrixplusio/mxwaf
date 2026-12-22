@@ -2,7 +2,7 @@ import { Alert, Button, Checkbox, Input, InputNumber, Message, Modal, Popconfirm
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { AlertCategory, AlertChannel, AlertChannelType, AlertDelivery, AlertRules, AlertingView, AlertTestResult } from "../../api/types.ts";
 import { I } from "../../components/icons.tsx";
-import { Async, Badge, Drawer, Empty, LoadError, Panel } from "../../components/ui.tsx";
+import { Async, Badge, Drawer, Empty, LoadError, Panel, Tip } from "../../components/ui.tsx";
 import { asApiError, isGlobalAdmin, useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import {
@@ -67,36 +67,39 @@ function fieldHelp(f: SecretField, type: AlertChannelType, t: T): string {
 }
 
 // The installation's state, as the view says it.
-function Status({ view, writable }: { view: AlertingView; writable: boolean }) {
+function Status({ view, writable, host }: { view: AlertingView; writable: boolean; host: boolean }) {
   const { t } = useLang();
+  // Where the installation's own settings live: Helm values in a cluster,
+  // /etc/sysconfig/mxwaf on a host.
+  const sw = host ? "MXWAF_ALERTING" : "alerting.enabled";
   const unavailable = view.unavailable.filter((c) => c === "attack" || c === "events");
   return (
-    <Panel title={t("告警通知", "Alert notifications")} sub={t("控制面主副本观察网关、证书、事件与攻击，发到下面的渠道", "The control plane's leader watches gateways, certificates, events and attacks, and tells the channels below")}>
+    <Panel sub={writable ? undefined : t("只读", "Read only")} title={<>{t("告警通知", "Alert notifications")}<Tip>
+      {host ? t("控制面观察网关、证书、事件与攻击，发到下面的渠道。", "The control plane watches gateways, certificates, events and attacks, and tells the channels below.") : t("控制面主副本观察网关、证书、事件与攻击，发到下面的渠道。", "The control plane's leader watches gateways, certificates, events and attacks, and tells the channels below.")}{"\n"}
+      {host ? t("渠道、规则、地址、密钥与口令都在本机设置里，只有控制面能读；每次修改记审计日志。", "Channels, rules, URLs, keys and passwords are kept in this host's settings, readable by the control plane alone. Every change is in the audit log.") : t(`设置在 ConfigMap ${view.configMap}，地址、密钥与口令在 Secret ${view.secret}；每次修改记审计日志。另一种告警方式是 chart 自带的 Prometheus 规则加 Alertmanager，两种都打开时同一件事会收到两遍，一般只用一种。`, `Settings in the ConfigMap ${view.configMap}; URLs, keys and passwords in the Secret ${view.secret}. Every change is in the audit log. The other way to be alerted is the chart's Prometheus rules with Alertmanager; with both on, the same thing is told twice, so use one.`)}
+    </Tip></>}>
       <div className="set-form">
-        {!view.enabled && <Alert type="warning" content={t("安装开关 alerting.enabled 关着：不会发出任何告警（测试消息也不会）。设置仍可先在这里准备好，打开开关后生效。", "The installation's switch alerting.enabled is off: no alert is sent, nor a test. Settings can still be prepared here and take effect once it is on.")} />}
-        {view.problem === "missing" && <Alert type="warning" content={t(`保存告警设置的 ConfigMap ${view.configMap} 或 Secret ${view.secret} 不存在，保存会失败。重新运行 helm upgrade 会建回它们。`, `The ConfigMap ${view.configMap} or the Secret ${view.secret} that keeps the settings is gone, so a save fails. Running helm upgrade again makes them.`)} />}
-        {view.unreadable && <Alert type="warning" content={t(`ConfigMap ${view.configMap} 里的告警设置被直接改成了读不了的内容，这里按空设置显示、不会按它发送。在这里保存一次会替换成可用的内容。`, `The alerting settings in the ConfigMap ${view.configMap} were written past the API with what cannot be read: shown empty here and not sent by. Saving here once replaces them.`)} />}
+        {!view.enabled && <Alert type="warning" content={t(`安装开关 ${sw} 关着：不会发出任何告警（测试消息也不会）。设置仍可先在这里准备好，打开开关后生效。`, `The installation's switch ${sw} is off: no alert is sent, nor a test. Settings can still be prepared here and take effect once it is on.`)} />}
+        {!host && view.problem === "missing" && <Alert type="warning" content={t(`保存告警设置的 ConfigMap ${view.configMap} 或 Secret ${view.secret} 不存在，保存会失败。重新运行 helm upgrade 会建回它们。`, `The ConfigMap ${view.configMap} or the Secret ${view.secret} that keeps the settings is gone, so a save fails. Running helm upgrade again makes them.`)} />}
+        {view.unreadable && <Alert type="warning" content={host ? t("本机的告警设置被直接改成了读不了的内容，这里按空设置显示、不会按它发送。在这里保存一次会替换成可用的内容。", "This host's alert settings were changed into what cannot be read: shown empty here and not sent by. Saving here once replaces it.") : t(`ConfigMap ${view.configMap} 里的告警设置被直接改成了读不了的内容，这里按空设置显示、不会按它发送。在这里保存一次会替换成可用的内容。`, `The alerting settings in the ConfigMap ${view.configMap} were written past the API with what cannot be read: shown empty here and not sent by. Saving here once replaces them.`)} />}
         <dl className="kv set-kv al-kv">
           <dt>{t("安装开关", "Switch")}</dt>
-          <dd>{view.enabled ? <Badge tone="good">{t("已打开（alerting.enabled）", "On (alerting.enabled)")}</Badge> : <Badge tone="muted" icon="minus">{t("关闭（alerting.enabled）", "Off (alerting.enabled)")}</Badge>}</dd>
-          <dt>{t("允许的目的地", "Allowed")}</dt>
+          <dd>{view.enabled ? <Badge tone="good">{t(`已打开（${sw}）`, `On (${sw})`)}</Badge> : <Badge tone="muted" icon="minus">{t(`关闭（${sw}）`, `Off (${sw})`)}</Badge>}</dd>
+          <dt>{t("允许的目的地", "Allowed")}<Tip>{host ? t("告警只能发到这些主机与端口，地址在连接时再查一次，不能指向本机与未放行的内网。", "Alerts can go only to these hosts and ports; the address is checked again as it is connected to, and may not be this host or a private network not allowed.") : t("告警只能发到这些主机与端口，地址在连接时再查一次，不能指向集群内网。", "Alerts can go only to these hosts and ports; the address is checked again as it is connected to, and may not be the cluster's own.")}</Tip></dt>
           <dd>
             {view.allowedHosts.length > 0 ? (
-              <span className="al-hosts"><Chips items={view.allowedHosts} max={6} /><span className="faint set-help">{t("告警只能发到这些主机与端口，地址在连接时再查一次，不能指向集群内网。", "Alerts can go only to these hosts and ports; the address is checked again as it is connected to, and may not be the cluster's own.")}</span></span>
+              <span className="al-hosts"><Chips items={view.allowedHosts} max={6} /></span>
             ) : (
-              <span><Badge tone="warn" icon="alert">{t("没有", "None")}</Badge> <span className="faint set-help">{t("安装没有配允许的目的地，任何告警都发不出去。请在 Helm 的 alerting.allowedHosts 里列出要用的主机。", "The installation allows no destination, so no alert can be sent. List the hosts to use under alerting.allowedHosts in Helm.")}</span></span>
+              <span><Badge tone="warn" icon="alert">{t("没有", "None")}</Badge> <span className="faint set-help">{host ? t("主机没有配允许的目的地，任何告警都发不出去。请在 /etc/sysconfig/mxwaf 的 MXWAF_ALERTING_HOSTS 里列出要用的主机，再重启 mxwaf-controlplane。", "The host allows no destination, so no alert can be sent. List the hosts to use in MXWAF_ALERTING_HOSTS in /etc/sysconfig/mxwaf, then restart mxwaf-controlplane.") : t("安装没有配允许的目的地，任何告警都发不出去。请在 Helm 的 alerting.allowedHosts 里列出要用的主机。", "The installation allows no destination, so no alert can be sent. List the hosts to use under alerting.allowedHosts in Helm.")}</span></span>
             )}
           </dd>
           {unavailable.length > 0 && (
             <>
-              <dt>{t("不可用", "Unavailable")}</dt>
-              <dd><span className="set-chips">{unavailable.map((c) => <Badge key={c} tone="warn" icon={null}>{categoryName(c, t)}</Badge>)}</span> <span className="faint set-help">{t("这两类要读事件存储，这个安装没有配事件存储（eventStore.enabled）。", "These two read the event store, and this installation has none (eventStore.enabled).")}</span></dd>
+              <dt>{t("不可用", "Unavailable")}<Tip>{host ? t("这两类要读事件存储，这台主机没有事件存储。", "These two read the event store, and this host has none.") : t("这两类要读事件存储，这个安装没有配事件存储（eventStore.enabled）。", "These two read the event store, and this installation has none (eventStore.enabled).")}</Tip></dt>
+              <dd><span className="set-chips">{unavailable.map((c) => <Badge key={c} tone="warn" icon={null}>{categoryName(c, t)}</Badge>)}</span></dd>
             </>
           )}
-          <dt>{t("保存在", "Kept in")}</dt>
-          <dd className="faint">{t(`设置在 ConfigMap ${view.configMap}，地址、密钥与口令在 Secret ${view.secret}；每次修改记审计日志。`, `Settings in the ConfigMap ${view.configMap}; URLs, keys and passwords in the Secret ${view.secret}. Every change is in the audit log.`)}</dd>
         </dl>
-        {!writable && <p className="faint set-note">{t("只有管理全部命名空间的管理员账号能修改与发送测试；这里只读。", "Only an administrator account of all namespaces may change these and send tests; read-only here.")}</p>}
       </div>
     </Panel>
   );
@@ -117,7 +120,7 @@ function SecretInput({ d, field, view, disabled, onChange }: { d: DraftChannel; 
   return (
     <div className="set-f">
       <span className="al-sec-h">
-        {fieldName(field, d.channel.type, t)} {state}
+        {fieldName(field, d.channel.type, t)}<Tip>{fieldHelp(field, d.channel.type, t)}</Tip> {state}
         {stored?.set && stored.updated && typed === undefined && <span className="faint set-help">{t("更新于", "Updated")} <When iso={stored.updated} /></span>}
       </span>
       {url && typed === undefined && <span className="mono dim al-url">{url}</span>}
@@ -127,7 +130,6 @@ function SecretInput({ d, field, view, disabled, onChange }: { d: DraftChannel; 
         {stored?.set && typed === undefined && <Button size="small" disabled={disabled} onClick={() => onChange("")}>{t("清除", "Clear")}</Button>}
         {typed !== undefined && <Button size="small" type="text" disabled={disabled} onClick={() => onChange(undefined)}>{t("撤销", "Undo")}</Button>}
       </span>
-      <span className="faint set-help">{fieldHelp(field, d.channel.type, t)}</span>
     </div>
   );
 }
@@ -166,6 +168,9 @@ function ChannelEditor({ initial, others, view, allowed, writable, onClose, onDo
     }),
   ];
   const warnings = channelWarnings(d, view, allowed, t);
+  // A new channel is checked when it is first offered, not while it is still empty; an
+  // existing one from the start.
+  const [tried, setTried] = useState(Boolean(d.origin));
   const typeOptions = [
     ...view.types.filter((x): x is AlertChannelType => x === "webhook" || x === "feishu" || x === "wecom" || x === "email").map((x) => ({ value: x, label: typeName(x, t) })),
     {
@@ -186,56 +191,52 @@ function ChannelEditor({ initial, others, view, allowed, writable, onClose, onDo
       footer={
         <div className="al-drawer-f">
           <Button onClick={onClose}>{t("取消", "Cancel")}</Button>
-          {writable && <Button type="primary" disabled={problems.length > 0} onClick={() => onDone(d)}>{t("确定（保存页面后生效）", "Done (takes effect on save)")}</Button>}
+          {writable && <Button type="primary" disabled={tried && problems.length > 0} onClick={() => { setTried(true); if (problems.length === 0) onDone(d); }}>{t("确定（保存页面后生效）", "Done (takes effect on save)")}</Button>}
         </div>
       }
     >
       <div className="set-form">
-        <label className="set-f"><span>{t("类型", "Type")}</span>
+        <div className="set-f"><span>{t("类型", "Type")}</span>
           <Select disabled={!writable} value={c.type} onChange={(v: AlertChannelType) => setType(v)} options={typeOptions} />
           {d.origin && c.type !== d.origin.type && <span className="faint set-help">{t("换了类型：原来的地址与密钥保存时清掉，要重新填。", "The type changed: the old URL and keys are cleared on save; fill them again.")}</span>}
-        </label>
-        <label className="set-f"><span>{t("标识", "ID")}</span>
+        </div>
+        <label className="set-f"><span>{t("标识", "ID")}<Tip>{d.origin ? t("保存后不能改：密钥与历史按它记。要换就删掉再加一个。", "Fixed once saved: secrets and history go by it. Delete and add another to change it.") : t("1–32 个小写字母、数字，中间可有连字符；密钥与历史按它记，保存后不能改。", "1 to 32 lower-case letters, digits and inner hyphens; secrets and history go by it, fixed once saved.")}</Tip></span>
           <Input disabled={!writable || Boolean(d.origin)} value={c.id} maxLength={32} placeholder="ops" onChange={(v) => set({ id: v.trim() })} />
-          <span className="faint set-help">{d.origin ? t("保存后不能改：密钥与历史按它记。要换就删掉再加一个。", "Fixed once saved: secrets and history go by it. Delete and add another to change it.") : t("1–32 个小写字母、数字，中间可有连字符；密钥与历史按它记，保存后不能改。", "1 to 32 lower-case letters, digits and inner hyphens; secrets and history go by it, fixed once saved.")}</span>
         </label>
         <label className="set-f"><span>{t("名称", "Name")}</span>
           <Input disabled={!writable} value={c.name ?? ""} maxLength={MAX_NAME} showWordLimit placeholder={t("可选，如「运维值班群」", "Optional, as “Ops on call”")} onChange={(v) => set({ name: v })} />
         </label>
         <label className="set-check"><Switch size="small" disabled={!writable} checked={c.enabled} onChange={(v) => set({ enabled: v })} />{t("启用", "Enabled")}</label>
-        <div className="set-f"><span>{t("类别", "Categories")}</span>
+        <div className="set-f"><span>{t("类别", "Categories")}<Tip>{t("都不选就是全部类别。", "None ticked sends every category.")}</Tip></span>
           <Checkbox.Group disabled={!writable} value={c.categories ?? []} onChange={(v: AlertCategory[]) => set({ categories: v })} options={CATEGORIES.map((x) => ({ value: x, label: categoryName(x, t) }))} />
-          <span className="faint set-help">{t("都不选就是全部类别。", "None ticked sends every category.")}</span>
         </div>
-        <label className="set-f"><span>{t("最低级别", "Minimum severity")}</span>
+        <div className="set-f"><span>{t("最低级别", "Minimum severity")}</span>
           <Select disabled={!writable} value={c.minSeverity ?? ""} onChange={(v: AlertChannel["minSeverity"]) => set({ minSeverity: v })} options={["", "warning", "critical"].map((x) => ({ value: x, label: severityName(x, t) }))} />
-        </label>
+        </div>
         {c.type === "email" && (
           <>
             <div className="al-two">
-              <label className="set-f"><span>{t("SMTP 服务器", "SMTP server")}</span>
+              <label className="set-f"><span>{t("SMTP 服务器", "SMTP server")}<Tip>{t("服务器与端口也要在允许的目的地里；不接受不加密的连接。", "The server and port must be allowed destinations too; unencrypted connections are refused.")}</Tip></span>
                 <Input disabled={!writable} value={c.email?.host ?? ""} placeholder="smtp.example.com" onChange={(v) => setEmail({ host: v.trim() })} />
               </label>
-              <label className="set-f"><span>{t("端口", "Port")}</span>
+              <div className="set-f"><span>{t("端口", "Port")}</span>
                 <Select disabled={!writable} value={c.email?.port ?? 465} onChange={(v: number) => setEmail({ port: v })} options={[{ value: 465, label: t("465 · TLS", "465 · TLS") }, { value: 587, label: t("587 · STARTTLS（必须）", "587 · STARTTLS (required)") }]} />
-              </label>
+              </div>
             </div>
-            <span className="faint set-help">{t("服务器与端口也要在允许的目的地里；不接受不加密的连接。", "The server and port must be allowed destinations too; unencrypted connections are refused.")}</span>
             <label className="set-f"><span>{t("用户名", "User name")}</span>
               <Input disabled={!writable} value={c.email?.username ?? ""} placeholder={t("可选", "Optional")} onChange={(v) => setEmail({ username: v })} />
             </label>
             <label className="set-f"><span>{t("发件人", "From")}</span>
               <Input disabled={!writable} value={c.email?.from ?? ""} placeholder="alerts@example.com" onChange={(v) => setEmail({ from: v.trim() })} />
             </label>
-            <label className="set-f"><span>{t("收件人", "To")}</span>
+            <label className="set-f"><span>{t("收件人", "To")}<Tip>{t(`每行一个地址，写成 user@domain，不带名字、逗号或尖括号；至多 ${MAX_RECIPIENTS} 个。`, `One address a line, as user@domain, with no name, comma or angle brackets; at most ${MAX_RECIPIENTS}.`)}</Tip></span>
               <Input.TextArea disabled={!writable} value={toText} rows={3} placeholder={"sec@example.com\noncall@example.com"} onChange={(v) => { setToText(v); setEmail({ to: recipientLines(v) }); }} />
-              <span className="faint set-help">{t(`每行一个地址，写成 user@domain，不带名字、逗号或尖括号；至多 ${MAX_RECIPIENTS} 个。`, `One address a line, as user@domain, with no name, comma or angle brackets; at most ${MAX_RECIPIENTS}.`)}</span>
             </label>
           </>
         )}
         {fields.map((f) => <SecretInput key={`${c.type}-${f}`} d={d} field={f} view={view} disabled={!writable} onChange={(v) => setSecret(f, v)} />)}
-        {warnings.length > 0 && <Alert type="warning" content={<ul className="set-problems">{warnings.map((w) => <li key={w}>{w}</li>)}</ul>} />}
-        {problems.length > 0 && <Alert type="error" content={<ul className="set-problems">{problems.map((p) => <li key={p}>{p}</li>)}</ul>} />}
+        {tried && warnings.length > 0 && <Alert type="warning" content={<ul className="set-problems">{warnings.map((w) => <li key={w}>{w}</li>)}</ul>} />}
+        {tried && problems.length > 0 && <Alert type="error" content={<ul className="set-problems">{problems.map((p) => <li key={p}>{p}</li>)}</ul>} />}
       </div>
     </Drawer>
   );
@@ -247,39 +248,37 @@ function RuleRow({ title, watches, on, disabled, onToggle, unavailable, children
     <div className={`al-rule${on ? "" : " off"}`}>
       <div className="al-rule-h">
         <Switch size="small" disabled={disabled} checked={on} onChange={onToggle} aria-label={title} />
-        <b>{title}</b>
+        <b>{title}</b><Tip>{watches}</Tip>
         {unavailable && <Badge tone="warn" icon={null}>{t("不可用：需要事件存储", "Unavailable: needs the event store")}</Badge>}
       </div>
-      <p className="faint al-rule-w">{watches}</p>
       {children && <div className="al-rule-f">{children}</div>}
     </div>
   );
 }
 
-function Rules({ rules, defaults, unavailable, writable, onChange }: { rules: AlertRules; defaults: AlertRules; unavailable: AlertCategory[]; writable: boolean; onChange: (r: AlertRules) => void }) {
+function Rules({ rules, defaults, unavailable, writable, host, onChange }: { rules: AlertRules; defaults: AlertRules; unavailable: AlertCategory[]; writable: boolean; host: boolean; onChange: (r: AlertRules) => void }) {
   const { t } = useLang();
   const set = <K extends keyof AlertRules>(k: K, patch: Partial<AlertRules[K]>) => onChange({ ...rules, [k]: { ...rules[k], ...patch } });
   // Empty is the default, sent as absent.
   const num = (v: number | undefined) => (v === undefined || v === null || Number.isNaN(v) ? 0 : v);
   return (
-    <Panel title={t("告警规则", "Rules")} sub={t("各类告警看什么、何时触发；留空用默认值", "What each category watches and when it fires; empty keeps the default")}>
+    <Panel title={<>{t("告警规则", "Rules")}<Tip>{t("各类告警看什么、何时触发；留空用默认值。", "What each category watches and when it fires; empty keeps the default.")}</Tip></>}>
       <div className="al-rules">
         <RuleRow title={t("网关异常", "Gateway trouble")} on={!rules.gateway.disabled} disabled={!writable} onToggle={(v) => set("gateway", { disabled: !v })}
-          watches={t("网关 2 分钟未就绪（Programmed 不为 True）；路由 5 分钟未检查、降级或返回 503；代理拒收配置或配置构建失败。", "A Gateway not Programmed for 2 minutes; routes uninspected, degraded or answering 503 for 5 minutes; proxies refusing their configuration, or builds failing.")} />
+          watches={host ? t("网关 2 分钟没准备好；路由 5 分钟未检查、降级或返回 503；网关拒收配置或配置生成失败。", "The gateway not ready for 2 minutes; routes uninspected, degraded or answering 503 for 5 minutes; the gateway refusing its configuration, or builds failing.") : t("网关 2 分钟未就绪（Programmed 不为 True）；路由 5 分钟未检查、降级或返回 503；代理拒收配置或配置构建失败。", "A Gateway not Programmed for 2 minutes; routes uninspected, degraded or answering 503 for 5 minutes; proxies refusing their configuration, or builds failing.")} />
         <RuleRow title={t("证书将到期", "Certificates expiring")} on={!rules.certificate.disabled} disabled={!writable} onToggle={(v) => set("certificate", { disabled: !v })}
-          watches={t("监听器引用的 TLS Secret 与控制面自己的证书。", "The TLS Secrets listeners refer to, and the control plane's own certificates.")}>
+          watches={host ? t("监听器配置的证书文件与控制面自己的证书。", "The certificate files listeners are configured with, and the control plane's own certificates.") : t("监听器引用的 TLS Secret 与控制面自己的证书。", "The TLS Secrets listeners refer to, and the control plane's own certificates.")}>
           <label className="al-num"><span>{t("提前预警（天）", "Warn (days before)")}</span>
             <InputNumber size="small" disabled={!writable} min={1} max={90} precision={0} value={rules.certificate.warnDays || undefined} placeholder={String(defaults.certificate.warnDays ?? 14)} onChange={(v) => set("certificate", { warnDays: num(v) })} />
           </label>
-          <label className="al-num"><span>{t("严重（天）", "Critical (days before)")}</span>
+          <label className="al-num"><span>{t("严重（天）", "Critical (days before)")}<Tip>{t("严重天数不能大于预警天数。", "Critical days may not exceed the warning days.")}</Tip></span>
             <InputNumber size="small" disabled={!writable} min={1} max={90} precision={0} value={rules.certificate.criticalDays || undefined} placeholder={String(defaults.certificate.criticalDays ?? 3)} onChange={(v) => set("certificate", { criticalDays: num(v) })} />
           </label>
-          <span className="faint set-help">{t("严重天数不能大于预警天数。", "Critical days may not exceed the warning days.")}</span>
         </RuleRow>
         <RuleRow title={t("事件丢失", "Events lost")} on={!rules.events.disabled} disabled={!writable} onToggle={(v) => set("events", { disabled: !v })} unavailable={unavailable.includes("events")}
-          watches={t("事件存储已满、将满、中断或连不上数据库，以及网关事件边车丢弃事件，持续 10 分钟。", "The event store full, nearly full, down or without its database, and gateway sidecars dropping events, for 10 minutes.")} />
+          watches={host ? t("事件存储已满、将满、中断或连不上数据库，以及网关转发事件时丢弃，持续 10 分钟。", "The event store full, nearly full, down or without its database, and the gateway dropping events it forwards, for 10 minutes.") : t("事件存储已满、将满、中断或连不上数据库，以及网关事件边车丢弃事件，持续 10 分钟。", "The event store full, nearly full, down or without its database, and gateway sidecars dropping events, for 10 minutes.")} />
         <RuleRow title={t("攻击突增", "Attack surge")} on={!rules.attack.disabled} disabled={!writable} onToggle={(v) => set("attack", { disabled: !v })} unavailable={unavailable.includes("attack")}
-          watches={t("最近 5 分钟的拦截数不少于「最少拦截数」，且不少于前一小时 5 分钟平均值的「倍数」倍；整个安装与各命名空间分别判断。", "The last 5 minutes' blocks are at least the minimum, and at least the factor times the hour before's 5-minute average; for the installation and for each namespace.")}>
+          watches={host ? t("最近 5 分钟的拦截数不少于「最少拦截数」，且不少于前一小时 5 分钟平均值的「倍数」倍。", "The last 5 minutes' blocks are at least the minimum, and at least the factor times the hour before's 5-minute average.") : t("最近 5 分钟的拦截数不少于「最少拦截数」，且不少于前一小时 5 分钟平均值的「倍数」倍；整个安装与各命名空间分别判断。", "The last 5 minutes' blocks are at least the minimum, and at least the factor times the hour before's 5-minute average; for the installation and for each namespace.")}>
           <label className="al-num"><span>{t("最少拦截数", "Minimum blocks")}</span>
             <InputNumber size="small" disabled={!writable} min={1} max={10_000_000} precision={0} value={rules.attack.min || undefined} placeholder={String(defaults.attack.min ?? 300)} onChange={(v) => set("attack", { min: num(v) })} />
           </label>
@@ -300,18 +299,18 @@ function ResultBadge({ r }: { r: AlertDelivery["result"] }) {
     : <Badge tone="muted" icon={null}>{t("已丢弃", "Dropped")}</Badge>;
 }
 
-function History({ tick }: { tick: number }) {
+function History({ tick, host }: { tick: number; host: boolean }) {
   const { t } = useLang();
   const { backend } = useApp();
   const [n, setN] = useState(0);
   const state = useLoad((() => backend.alertingHistory()), [backend, tick, n]);
   return (
-    <Panel title={t("发送记录", "Deliveries")} sub={t("在应答这次请求的控制面副本的内存里，最近 200 条，重启后清空", "In the memory of the control plane replica that answered, the last 200; gone at a restart")}
+    <Panel title={<>{t("发送记录", "Deliveries")}<Tip>{host ? t("在控制面的内存里，最近 200 条，重启后清空。", "In the control plane's memory, the last 200; gone at a restart.") : t("在应答这次请求的控制面副本的内存里，最近 200 条，重启后清空。", "In the memory of the control plane replica that answered, the last 200; gone at a restart.")}</Tip></>}
       actions={<Button size="small" type="text" icon={<I name="refresh" />} loading={state.loading} onClick={() => setN((x) => x + 1)}>{t("刷新", "Refresh")}</Button>} flush>
       <Async state={state}>
         {(h) => (
           <>
-            {!h.sending && <p className="faint set-pad">{t("应答的副本不是正在发送告警的主副本，这里可能是空的或不全；主副本的记录只在它那里。", "The replica that answered is not the leader sending alerts, so this may be empty or partial; the leader's records are only on it.")}</p>}
+            {!host && !h.sending && <p className="faint set-pad">{t("应答的副本不是正在发送告警的主副本，这里可能是空的或不全；主副本的记录只在它那里。", "The replica that answered is not the leader sending alerts, so this may be empty or partial; the leader's records are only on it.")}</p>}
             {h.items.length === 0 ? <Empty kind="quiet">{t("还没有发送记录。", "Nothing sent yet.")}</Empty> : (
               <Table<AlertDelivery> rowKey={(d) => `${d.time}/${d.channel}/${d.attempt}/${d.result}`} data={h.items} pagination={h.items.length > 20 ? { pageSize: 20, size: "small" } : false} border={false} columns={[
                 { title: t("时间", "Time"), width: 110, render: (_, d) => <When iso={d.time} /> },
@@ -355,7 +354,8 @@ export function Alerting() {
   }, [state.data]);
 
   // Writes and tests are for administrator accounts of all namespaces; the server checks again.
-  const writable = Boolean(info.writable && isGlobalAdmin(account, demo));
+  // A host's file is read-only to the console, but its alerting settings are not.
+  const writable = Boolean((info.writable || info.hostConfig) && isGlobalAdmin(account, demo));
   const allowed = useMemo(() => parseAllowed(view?.allowedHosts ?? []), [view]);
   const next = useMemo(() => cleanSettings({ channels: drafts.map((d) => d.channel), rules }), [drafts, rules]);
   const secrets = useMemo(() => secretChanges(drafts), [drafts]);
@@ -377,7 +377,9 @@ export function Alerting() {
       <Panel title={t("告警通知", "Alert notifications")}>
         <Empty kind="quiet">
           <b>{t("这个安装没有配置告警通知", "This installation has no alert notifications configured")}</b>
-          <div>{t("在 Helm 里设置 alerting（alerting.enabled、alerting.allowedHosts）并升级后，这里可以配置渠道与规则。也可以用 Prometheus 规则加 Alertmanager 告警。", "Set alerting in Helm (alerting.enabled, alerting.allowedHosts) and upgrade to configure channels and rules here. The Prometheus rules with Alertmanager are the other way to be alerted.")}</div>
+          <div>{info.hostConfig
+            ? t("控制面没有带 -alerting-file 启动。用安装包的 systemd 单元（重新运行 install.sh）即可。", "The control plane was started without -alerting-file. The package's systemd unit has it: run install.sh again.")
+            : t("在 Helm 里设置 alerting（alerting.enabled、alerting.allowedHosts）并升级后，这里可以配置渠道与规则。也可以用 Prometheus 规则加 Alertmanager 告警。", "Set alerting in Helm (alerting.enabled, alerting.allowedHosts) and upgrade to configure channels and rules here. The Prometheus rules with Alertmanager are the other way to be alerted.")}</div>
           {state.error.message && <div className="faint mono">{state.error.message}</div>}
         </Empty>
       </Panel>
@@ -395,7 +397,7 @@ export function Alerting() {
     if (!view) return;
     Modal.confirm({
       title: t("保存告警设置？", "Save the alert settings?"),
-      content: t("渠道与规则一起保存，主副本下一轮检查起按新设置发送；地址、密钥与口令只写不读。", "Channels and rules are saved together; the leader sends by them from its next round. URLs, keys and passwords are write-only."),
+      content: info.hostConfig ? t("渠道与规则一起保存，控制面下一轮检查起按新设置发送；地址、密钥与口令只写不读。", "Channels and rules are saved together; the control plane sends by them from its next round. URLs, keys and passwords are write-only.") : t("渠道与规则一起保存，主副本下一轮检查起按新设置发送；地址、密钥与口令只写不读。", "Channels and rules are saved together; the leader sends by them from its next round. URLs, keys and passwords are write-only."),
       okText: t("保存", "Save"),
       cancelText: t("取消", "Cancel"),
       onOk: async () => {
@@ -410,7 +412,7 @@ export function Alerting() {
           else if (err.status === 409 && /secrets were not/.test(err.message)) {
             Modal.warning({
               title: t("设置已保存，密钥没有保存", "The settings were saved, the secrets were not"),
-              content: t("保存期间 Secret 被别人改过，地址、密钥与口令没有写进去。页面将重新读取，请再填一次这次改的密钥并保存。", "The Secret changed meanwhile, so the URLs, keys and passwords were not written. The page reads them again: type the secrets you changed once more and save."),
+              content: info.hostConfig ? t("保存期间告警设置文件被别人改过，地址、密钥与口令没有写进去。页面将重新读取，请再填一次这次改的密钥并保存。", "The alerting file changed meanwhile, so the URLs, keys and passwords were not written. The page reads it again: type the secrets you changed once more and save.") : t("保存期间 Secret 被别人改过，地址、密钥与口令没有写进去。页面将重新读取，请再填一次这次改的密钥并保存。", "The Secret changed meanwhile, so the URLs, keys and passwords were not written. The page reads them again: type the secrets you changed once more and save."),
             });
             state.reload();
           } else if (err.status === 409) {
@@ -453,11 +455,11 @@ export function Alerting() {
     <Async state={state}>
       {() => view && (
         <>
-          <Status view={view} writable={writable} />
+          <Status view={view} writable={writable} host={info.hostConfig === true} />
 
           <Panel
             title={<>{t("通知渠道", "Channels")} <span className="faint set-count">{t(`（${drafts.length}/${MAX_CHANNELS}）`, `(${drafts.length}/${MAX_CHANNELS})`)}</span></>}
-            sub={t("Webhook、飞书、企业微信与邮件；测试按已保存的设置发送", "Webhook, Feishu, WeCom and email; a test sends by the saved settings")}
+            sub={<Tip>{t("Webhook、飞书、企业微信与邮件；测试按已保存的设置发送。", "Webhook, Feishu, WeCom and email; a test sends by the saved settings.")}</Tip>}
             actions={writable && (
               <Button size="small" type="primary" icon={<I name="plus" />} disabled={drafts.length >= MAX_CHANNELS}
                 onClick={() => setEditing({ index: null, draft: { channel: { id: "", type: "webhook", enabled: true, categories: [], minSeverity: "" }, secrets: {} } })}>
@@ -520,7 +522,7 @@ export function Alerting() {
             {!view.enabled && drafts.length > 0 && <p className="faint set-pad">{t("安装开关关着，测试也发不出去。", "With the installation's switch off, tests are not sent either.")}</p>}
           </Panel>
 
-          <Rules rules={rules} defaults={view.defaults} unavailable={view.unavailable} writable={writable} onChange={setRules} />
+          <Rules rules={rules} defaults={view.defaults} unavailable={view.unavailable} writable={writable} host={info.hostConfig === true} onChange={setRules} />
 
           {writable && (dirty || serverProblems.length > 0) && (
             <div className="panel al-save" role="region" aria-label={t("保存", "Save")}>
@@ -536,11 +538,8 @@ export function Alerting() {
             </div>
           )}
 
-          <History tick={historyTick} />
+          <History tick={historyTick} host={info.hostConfig === true} />
 
-          <p className="faint set-note al-prom">
-            {t("另一种告警方式是 chart 自带的 Prometheus 规则加 Alertmanager。两种都打开时同一件事会收到两遍，一般只用一种。", "The other way to be alerted is the chart's Prometheus rules with Alertmanager. With both on, the same thing is told twice; use one of them.")}
-          </p>
 
           {editing && (
             <ChannelEditor

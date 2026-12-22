@@ -11,6 +11,8 @@ import {
   formOf,
   formProblems,
   formatBytes,
+  hostProxyProblem,
+  proxyLocal,
   proxyProblem,
   proxyWide,
   reasonProblem,
@@ -147,4 +149,14 @@ test("a revision is summed up a line a field, unset as built-in", () => {
   const cleared = { time: "", by: "x", relaxes: false, before: { trustedProxies: ["192.0.2.1"] }, after: {} };
   assert.deepEqual(revisionSummary(cleared, builtIn, t), ["Trusted proxies: −192.0.2.1 (none trusted)"]);
   assert.equal(valueText("inspectBodyBytes", { inspectBodyBytes: 2 * MIB }, builtIn, t), "2 MiB");
+});
+
+test("the host takes a balancer on its own loopback, with a warning", () => {
+  const t = (_zh: string, en: string) => en;
+  for (const ok of ["127.0.0.1/32", "127.0.0.1", "::1", "169.254.1.1", "192.0.2.10", "2001:db8::/48"]) assert.equal(hostProxyProblem(ok, t), null, ok);
+  for (const bad of ["0.0.0.0/0", "::/0", "0.0.0.0", "::", "192.0.2.300", "not-an-address"]) assert.notEqual(hostProxyProblem(bad, t), null, bad);
+  assert.equal(proxyLocal("127.0.0.1/32"), true);
+  assert.equal(proxyLocal("::1"), true);
+  assert.equal(proxyLocal("192.0.2.10"), false);
+  assert.notEqual(proxyProblem("127.0.0.1/32", t), null);
 });

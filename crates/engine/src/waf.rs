@@ -7,6 +7,7 @@
 //! done, and gives later layers (semantic, context, behaviour) a place to
 //! confirm or outweigh one another instead of each raising its own alarm.
 
+use crate::category::Category;
 use crate::request::{Request, Response};
 use crate::ruleset::{EngineMode, RuleSet};
 use crate::semantic::{Confidence, Held, Kind, Offer};
@@ -162,6 +163,13 @@ pub struct Policy {
     /// the most exact on that value.
     pub semantic_exclusions: Vec<SemanticExclusion>,
     pub semantic: Semantic,
+    /// Categories decided by the semantic layer instead of the rule set: their
+    /// rules do not run, and a finding of theirs that the layer is certain of
+    /// blocks in block mode whatever `semantic` says. Every other category is
+    /// decided by the rules, as before. Not an exclusion: removing rules
+    /// releases the semantic findings of their kind, leaving them out this way
+    /// hands those findings the decision.
+    pub semantic_categories: Vec<Category>,
     /// The interface definition requests are checked against, if any.
     pub context: Option<ContextPolicy>,
 }
@@ -362,6 +370,7 @@ impl Policy {
                 &exclusion.name,
             ));
         }
+        problems.extend(crate::category::problems(&self.semantic_categories));
         problems
     }
 }
@@ -389,6 +398,7 @@ impl Default for Policy {
             excluded_rules: Vec::new(),
             excluded_targets: Vec::new(),
             semantic_exclusions: Vec::new(),
+            semantic_categories: Vec::new(),
             context: None,
             // Recorded until its findings have been measured against
             // ordinary traffic; until then they inform, they do not decide.
@@ -536,6 +546,7 @@ impl Waf {
             excluded_rules: &policy.excluded_rules,
             excluded_targets: &policy.excluded_targets,
             semantic_exclusions: &policy.semantic_exclusions,
+            unloaded: &policy.semantic_categories,
         };
         Inspection {
             waf: self,
@@ -1012,6 +1023,8 @@ fn raw_scan_signals(
     request: &Request,
     scope: &RawScope,
     mode: Semantic,
+    decides: &[Kind],
+    truncated_body: TruncatedBody,
     hold: Option<&str>,
     signals: &mut Vec<Signal>,
     verdict: &mut Action,
@@ -1102,7 +1115,8 @@ fn raw_scan_signals(
             held_back = true;
         } else if hold.is_none() {
             // Behaviour counts what the route asked this layer to judge.
-            if matches!(mode, Semantic::Block | Semantic::Combine) {
+            if matches!(mode, Semantic::Block | Semantic::Combine) || decides.contains(&found.kind)
+            {
                 *points = points.saturating_add(if certain { 5 } else { 2 });
             }
             if certain && *verdict == Action::Allow {
@@ -1152,7 +1166,8 @@ fn raw_scan_signals(
         // to block asked for what was not looked at too.
         // Not for compressed data, which passes on every route. Text under the
         // same header is text.
-        if matches!(mode, Semantic::Block | Semantic::Combine)
+        if (matches!(mode, Semantic::Block | Semantic::Combine)
+            || (crate::category::reads_values(decides) && truncated_body == TruncatedBody::Block))
             && hold.is_none()
             && *verdict == Action::Allow
             && !is_compressed(request)
@@ -1171,6 +1186,12 @@ struct SemanticRun<'a> {
     hold: Option<&'a str>,
     /// Rules for a kind of attack that matched, to agree with.
     hits: &'a [RuleHit],
+    /// Kinds whose category the semantic layer decides: their certain
+    /// findings block whatever `mode` is, and their rules did not run.
+    decides: &'a [Kind],
+    /// What the policy does with what was not inspected whole, which is what
+    /// a category the layer decides goes by when the layer runs out of budget.
+    truncated_body: TruncatedBody,
 }
 
 /// Adds the semantic layer's findings and works out what they mean for the
@@ -1184,8 +1205,14 @@ fn semantic_signals(
     points: &mut u32,
     budget: &mut Budget,
 ) {
-    let SemanticRun { mode, hold, hits } = *run;
-    if mode == Semantic::Off {
+    let SemanticRun {
+        mode,
+        hold,
+        hits,
+        decides,
+        truncated_body,
+    } = *run;
+    if mode == Semantic::Off && !crate::category::reads_values(decides) {
         return;
     }
     let Some((inputs, nodes_left_out)) = inputs else {
@@ -1208,8 +1235,15 @@ fn semantic_signals(
     // budget, so the sum across layers stays bounded.
     let mut layer = crate::semantic::BUDGET.min(budget.bytes_left);
     let before = layer;
-    let report = crate::semantic::analyze_within(&inputs, &mut layer);
+    let mut report = crate::semantic::analyze_within(&inputs, &mut layer);
     budget.bytes_left -= before - layer;
+    // Switched off for the categories the rules decide; it ran only for the
+    // ones it decides.
+    if mode == Semantic::Off {
+        report
+            .findings
+            .retain(|found| decides.contains(&found.kind));
+    }
     // What each finding means, before any is listed: at most MAX_FINDINGS
     // become signals, and the ones that block must not be among those left
     // out, whatever else the request carries.
@@ -1223,10 +1257,14 @@ fn semantic_signals(
                 .iter()
                 .filter(|hit| hit.kinds.contains(&found.kind))
                 .find(|hit| found.confidence == Confidence::High || hit.matched(&found.location));
-            let blocking = match mode {
-                Semantic::Block => found.confidence == Confidence::High,
-                Semantic::Combine => agreeing.is_some(),
-                Semantic::Off | Semantic::Record => false,
+            let blocking = if decides.contains(&found.kind) {
+                found.confidence == Confidence::High
+            } else {
+                match mode {
+                    Semantic::Block => found.confidence == Confidence::High,
+                    Semantic::Combine => agreeing.is_some(),
+                    Semantic::Off | Semantic::Record => false,
+                }
             };
             (found, agreeing, blocking)
         })
@@ -1243,7 +1281,10 @@ fn semantic_signals(
     for (index, (found, agreeing, blocking)) in decided.into_iter().enumerate() {
         // Findings that only inform (`record`, while the layer's false
         // positives are being measured) do not count either.
-        if hold.is_none() && found.held.is_none() && mode != Semantic::Record {
+        if hold.is_none()
+            && found.held.is_none()
+            && (mode != Semantic::Record || decides.contains(&found.kind))
+        {
             *points = points.saturating_add(match found.confidence {
                 Confidence::High => 5,
                 Confidence::Medium => 2,
@@ -1347,8 +1388,12 @@ fn semantic_signals(
             ),
         ));
         // Combining needs a finding to agree with, and what was not analyzed
-        // has none: it is treated as blocking does.
-        if matches!(mode, Semantic::Block | Semantic::Combine) {
+        // has none: it is treated as blocking does. A category the layer
+        // decides has no rules looking at the rest, so the policy's answer for
+        // what is not inspected whole applies.
+        if matches!(mode, Semantic::Block | Semantic::Combine)
+            || (crate::category::reads_values(decides) && truncated_body == TruncatedBody::Block)
+        {
             if let Some(why) = hold {
                 held_back.get_or_insert_with(|| why.to_string());
             } else if *verdict == Action::Allow {
@@ -1827,7 +1872,9 @@ impl<'a> Inspection<'a> {
             None
         };
         // Not collected for a layer that is off; it says nothing then.
-        let inputs = if policy.semantic == Semantic::Off {
+        let decides = crate::category::decided_kinds(&policy.semantic_categories);
+        let inputs = if policy.semantic == Semantic::Off && !crate::category::reads_values(&decides)
+        {
             None
         } else {
             self.session.inputs()
@@ -1844,6 +1891,8 @@ impl<'a> Inspection<'a> {
                 mode: policy.semantic,
                 hold,
                 hits: &hits,
+                decides: &decides,
+                truncated_body: policy.truncated_body,
             },
             &mut signals,
             &mut verdict,
@@ -1865,6 +1914,8 @@ impl<'a> Inspection<'a> {
                 self.request,
                 &scope,
                 policy.semantic,
+                &decides,
+                policy.truncated_body,
                 hold,
                 &mut signals,
                 &mut verdict,

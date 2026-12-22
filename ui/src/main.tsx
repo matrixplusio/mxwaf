@@ -1,9 +1,11 @@
+import { Message } from "@arco-design/web-react";
 import { StrictMode, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Backend } from "./api/backend.ts";
 import { httpBackend } from "./api/http.ts";
 import { currentSession, signOut, type Session } from "./api/session.ts";
-import { LangProvider } from "./lib/i18n.tsx";
+import { LangProvider, useLang } from "./lib/i18n.tsx";
+import { passwordRulesOf } from "./lib/password.ts";
 import { Login } from "./Login.tsx";
 import { Shell } from "./Shell.tsx";
 import "./styles.css";
@@ -13,10 +15,11 @@ const reload = () => location.reload();
 // The server serves this page to a session only; one that has ended since, or the development
 // server, which serves it to anyone, gets the sign-in form here.
 function Connected() {
+  const { t } = useLang();
   const [session, setSession] = useState<Session | null | undefined>(undefined);
   useEffect(() => {
     currentSession()
-      .then((s) => setSession(s && !s.account.mustChangePassword ? s : null))
+      .then((s) => setSession(s && !s.account.mustChangePassword && !s.account.mustEnrollTOTP ? s : null))
       .catch(() => setSession(null));
   }, []);
   const backend = useMemo(() => (session ? httpBackend(session.csrfToken, reload) : null), [session]);
@@ -28,8 +31,14 @@ function Connected() {
       demo={false}
       account={session.account}
       csrf={session.csrfToken}
+      passwordRules={passwordRulesOf(session)}
+      twoStep={session.twoStep ?? null}
       onSignOut={() => {
-        void signOut(session.csrfToken).finally(reload);
+        // A refused sign-out leaves the session alive, so say so rather than reload into a
+        // page that looks signed in, or show a sign-in form for a session that still works.
+        signOut(session.csrfToken).then(reload, () => {
+          Message.error(t("没有退出：服务器拒绝了这次请求，会话仍然有效。请刷新页面后再试。", "Not signed out: the server refused, and the session is still valid. Reload the page and try again."));
+        });
       }}
     />
   );

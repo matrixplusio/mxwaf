@@ -10,8 +10,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +27,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+
+	"github.com/matrixplusio/mxwaf/controlplane/sitelocation"
 
 	"github.com/matrixplusio/mxwaf/controlplane/dataplane"
 	"github.com/matrixplusio/mxwaf/controlplane/envoycfg"
@@ -42,7 +47,8 @@ const (
 	// management API shows in file mode.
 	Namespace = "file"
 
-	maxGateways = 64
+	// MaxGateways bounds the gateways of one file.
+	MaxGateways = 64
 	maxDepth    = 16
 )
 
@@ -66,12 +72,26 @@ type Gateway struct {
 	// Definitions are the interface definitions the policies name, by path,
 	// with their digests where given.
 	Definitions Definitions
+	// Location is where the gateway's sites are, for display only.
+	Location *sitelocation.Location
 }
 
 // The types below are the file format. Field names are part of it.
 
 type fileRoot struct {
 	Gateways []fileGateway `json:"gateways"`
+	// IPGroups are named address lists the gateways' and routes' access
+	// lists may name, as the Kubernetes edition's IPGroups.
+	IPGroups []fileIPGroup `json:"ipGroups"`
+}
+
+// fileIPGroup is a named list of addresses. Entries are written as in an
+// access list; an empty group lets nobody through as an allow group and
+// refuses no one as a deny group.
+type fileIPGroup struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Entries     []string `json:"entries"`
 }
 
 type fileGateway struct {
@@ -83,6 +103,18 @@ type fileGateway struct {
 	WAF                   *fileWAF       `json:"waf"`
 	Access                *fileAccess    `json:"access"`
 	Listeners             []fileListener `json:"listeners"`
+	// ProxyProtocol, when set, makes every listener of the gateway take a
+	// PROXY protocol header from a layer 4 load balancer in front of it, and
+	// only from its ranges (envoycfg.Operations).
+	ProxyProtocol *fileProxyProtocol `json:"proxyProtocol"`
+	// Location is where the gateway's sites are, for the dashboard's map.
+	Location *sitelocation.Location `json:"location"`
+}
+
+type fileProxyProtocol struct {
+	// From are the load balancers' addresses or ranges as the gateway sees
+	// the connections' peers.
+	From []string `json:"from"`
 }
 
 type fileSettings struct {
@@ -90,6 +122,21 @@ type fileSettings struct {
 	MergeSlashes      *string `json:"mergeSlashes"`
 	EscapedSlashes    *string `json:"escapedSlashes"`
 	UnderscoreHeaders *string `json:"underscoreHeaders"`
+
+	// The listener parameters, named and bounded as GatewayPolicy's
+	// (docs/design/configurable-layer.md, batch 1); unset is the built-in
+	// value. Buffers and the connection cap are not among them.
+	ConnectTimeout        *string            `json:"connectTimeout"`
+	IdleConnectionTimeout *string            `json:"idleConnectionTimeout"`
+	RequestHeadersTimeout *string            `json:"requestHeadersTimeout"`
+	StreamIdleTimeout     *string            `json:"streamIdleTimeout"`
+	MaxRequestHeaders     *int64             `json:"maxRequestHeaders"`
+	HTTP2                 *fileHTTP2Settings `json:"http2"`
+}
+
+type fileHTTP2Settings struct {
+	ConnectionWindowBytes *int64 `json:"connectionWindowBytes"`
+	MaxConcurrentStreams  *int64 `json:"maxConcurrentStreams"`
 }
 
 // fileHTTP opens methods and HTTP/1.0 beyond the protocol guards and puts
@@ -128,6 +175,17 @@ type fileListener struct {
 	Port   uint32      `json:"port"`
 	TLS    *fileTLS    `json:"tls"`
 	Routes []fileRoute `json:"routes"`
+	// TCP, in place of tls and routes, forwards every connection to its
+	// backends as it is: nothing reads what it carries, so neither the WAF
+	// nor access lists apply to it.
+	TCP *fileTCP `json:"tcp"`
+}
+
+// fileTCP is a listener's one TCP route.
+type fileTCP struct {
+	Name     string         `json:"name"`
+	Backend  *fileBackend   `json:"backend"`
+	Backends []fileWeighted `json:"backends"`
 }
 
 // fileTLS makes a listener terminate TLS. Each certificate serves the
@@ -161,6 +219,45 @@ type fileRoute struct {
 	Retry    *fileRetry     `json:"retry"`
 	// DirectResponse answers in place of backends.
 	DirectResponse *fileResponse `json:"directResponse"`
+	// Redirect answers, in place of backends, with a redirect to HTTPS:
+	// same host and path, on a listener without TLS only.
+	Redirect *fileRedirect `json:"redirect"`
+}
+
+// fileRedirect sends a plain HTTP request to HTTPS and changes nothing
+// else: the path is kept, and the host is the route's own name, or the
+// request's for a route without one or with "*" (envoycfg.redirectAction),
+// which the guard has already checked. No redirect written here can send a
+// visitor to another site, or from HTTPS down to HTTP (review M-1).
+type fileRedirect struct {
+	// Scheme is "https", the default and the only one.
+	Scheme string `json:"scheme"`
+	// Port 0 is the scheme's well-known port.
+	Port uint32 `json:"port"`
+	// Status is 301 (the default), 302, 303, 307 or 308.
+	Status uint32 `json:"status"`
+}
+
+func (f fileRedirect) model(problem func(string)) envoycfg.Redirect {
+	d := envoycfg.Redirect{Scheme: f.Scheme, Port: f.Port, Status: f.Status}
+	if d.Scheme == "" {
+		d.Scheme = "https"
+	}
+	if d.Scheme != "https" {
+		problem("redirect scheme must be https: " + quote(f.Scheme))
+	}
+	if d.Port > 65535 {
+		problem(fmt.Sprintf("redirect port must be 1 to 65535, or 0 for the scheme's own: %d", d.Port))
+	}
+	if d.Status == 0 {
+		d.Status = 301
+	}
+	switch d.Status {
+	case 301, 302, 303, 307, 308:
+	default:
+		problem(fmt.Sprintf("redirect status must be 301, 302, 303, 307 or 308: %d", d.Status))
+	}
+	return d
 }
 
 // fileTimeouts and fileRetry mirror Gateway API's, durations included
@@ -195,6 +292,83 @@ type fileWeighted struct {
 type fileBackend struct {
 	Name      string         `json:"name"`
 	Endpoints []fileEndpoint `json:"endpoints"`
+	// TLS makes the gateway speak TLS to the backend and check its
+	// certificate; there is no way to skip the check.
+	TLS *fileBackendTLS `json:"tls"`
+}
+
+// fileBackendTLS is how a backend's certificate is checked: it must chain to
+// the CA file, or to the host's system bundle, and carry one of
+// subjectAltNames, or serverName when there are none.
+type fileBackendTLS struct {
+	ServerName      string   `json:"serverName"`
+	CAFile          string   `json:"caFile"`
+	SystemCA        bool     `json:"systemCA"`
+	SubjectAltNames []string `json:"subjectAltNames"`
+}
+
+// systemCAFiles are where Rocky/RHEL and Debian/Ubuntu keep the bundle of
+// trusted CAs, in that order.
+var systemCAFiles = []string{"/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"}
+
+// systemCAFile is the host's bundle, "" when there is none. The gateway is
+// on the same host as the control plane, so what is found here is what the
+// proxy reads.
+func systemCAFile() string {
+	for _, p := range systemCAFiles {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			return p
+		}
+	}
+	return ""
+}
+
+func (b fileBackend) model(problem func(string)) envoycfg.Backend {
+	out := envoycfg.Backend{Name: b.Name}
+	for _, e := range b.Endpoints {
+		out.Endpoints = append(out.Endpoints, envoycfg.Endpoint{Host: e.Host, Port: e.Port})
+	}
+	t := b.TLS
+	if t == nil {
+		return out
+	}
+	where := "backend " + quote(b.Name) + " tls: "
+	u := &envoycfg.UpstreamTLS{ServerName: t.ServerName, CAFile: t.CAFile}
+	switch {
+	case t.SystemCA == (t.CAFile != ""):
+		problem(where + "give either caFile or systemCA")
+	case t.SystemCA:
+		if u.CAFile = systemCAFile(); u.CAFile == "" {
+			problem(where + "this host has no system CA bundle")
+		}
+	}
+	for _, n := range t.SubjectAltNames {
+		u.SubjectAltNames = append(u.SubjectAltNames, envoycfg.SubjectAltName{Value: n})
+	}
+	out.TLS = u
+	return out
+}
+
+// backends reads a route's backend or its weighted backends; exactly one
+// of the two is given.
+func backends(one *fileBackend, many []fileWeighted, problem func(string)) (single envoycfg.Backend, split []envoycfg.WeightedBackend) {
+	switch {
+	case (one == nil) == (many == nil):
+		problem("give either backend or backends")
+	case one == nil && len(many) == 0:
+		problem("backends lists no backend")
+	case one != nil:
+		single = one.model(problem)
+	default:
+		for _, b := range many {
+			w := uint32(1)
+			if b.Weight != nil {
+				w = *b.Weight
+			}
+			split = append(split, envoycfg.WeightedBackend{Backend: b.fileBackend.model(problem), Weight: w})
+		}
+	}
+	return single, split
 }
 
 type fileEndpoint struct {
@@ -280,10 +454,215 @@ func proxyRanges(problems *[]string, where string, list []string) []netip.Prefix
 type fileAccess struct {
 	Allow []string `json:"allow"`
 	Deny  []string `json:"deny"`
+	// AllowGroups and DenyGroups name IP groups whose entries are added to
+	// the lists. Groups set allow even when they hold nothing: an allow list
+	// of empty groups lets nobody through rather than everyone.
+	AllowGroups []string `json:"allowGroups"`
+	DenyGroups  []string `json:"denyGroups"`
 }
 
-func (a *fileAccess) spec() policy.AccessSpec {
-	return policy.AccessSpec{Allow: a.Allow, Deny: a.Deny}
+func (a *fileAccess) spec(problems *[]string, where string, groups *groupExpander) policy.AccessSpec {
+	s := policy.AccessSpec{Allow: a.Allow, Deny: a.Deny}
+	if len(a.AllowGroups) > 0 {
+		s.Allow = groups.expand(problems, where+" allowGroups", append([]string{}, a.Allow...), a.AllowGroups)
+	}
+	if len(a.DenyGroups) > 0 {
+		s.Deny = groups.expand(problems, where+" denyGroups", a.Deny, a.DenyGroups)
+	}
+	return s
+}
+
+// The Kubernetes edition's bounds on groups (api/v1alpha1 IPGroup and
+// kube.MaxGroupsPerNamespace): a file is one namespace.
+const (
+	MaxIPGroups           = 64
+	MaxIPGroupEntries     = 1024
+	maxIPGroupDescription = 256
+	maxIPGroupName        = 63
+)
+
+// ipGroups are the file's groups by name, their entries in canonical form;
+// nil for a group with a problem, already reported.
+type ipGroups map[string][]string
+
+// MaxGroupExpansion bounds the entries groups add across the whole file,
+// each reference counting its group's entries (review H-1): a short file
+// naming four full groups on thousands of routes would otherwise expand
+// into gigabytes before any later budget. It is the gateway access
+// budget, envoycfg.MaxGatewayAccessEntries, so a file within it never needs
+// more than one gateway may hold.
+const MaxGroupExpansion = 400000
+
+// groupExpander expands references within MaxGroupExpansion, reusing one
+// set for the checks of every list.
+type groupExpander struct {
+	groups ipGroups
+	added  int
+	over   bool
+	seen   map[string]struct{}
+	// done keeps each expansion made, by its inline list and references:
+	// routes naming the same groups share one list, clipped so that an
+	// append anywhere copies it rather than writing into another's.
+	done map[string][]string
+}
+
+func parseIPGroups(problems *[]string, in []fileIPGroup) ipGroups {
+	if len(in) > MaxIPGroups {
+		*problems = append(*problems, fmt.Sprintf("more than %d IP groups", MaxIPGroups))
+		in = in[:MaxIPGroups]
+	}
+	out := make(ipGroups, len(in))
+	for _, fg := range in {
+		where := "IP group " + quote(fg.Name)
+		if !validGroupName(fg.Name) {
+			*problems = append(*problems, where+": the name is 1 to 63 lower-case letters, digits and '-', starting and ending with a letter or digit")
+			continue
+		}
+		if _, dup := out[fg.Name]; dup {
+			*problems = append(*problems, where+": defined twice")
+			continue
+		}
+		out[fg.Name] = nil
+		// As on Kubernetes: bytes, and only printable characters on one
+		// line, the description being shown wherever the group is picked
+		// (review L-5).
+		if len(fg.Description) > maxIPGroupDescription {
+			*problems = append(*problems, fmt.Sprintf("%s: description longer than %d bytes", where, maxIPGroupDescription))
+			continue
+		}
+		if strings.IndexFunc(fg.Description, func(c rune) bool { return !unicode.IsPrint(c) }) >= 0 {
+			*problems = append(*problems, where+": description: only printable characters on one line")
+			continue
+		}
+		if len(fg.Entries) > MaxIPGroupEntries {
+			*problems = append(*problems, fmt.Sprintf("%s: more than %d entries", where, MaxIPGroupEntries))
+			continue
+		}
+		entries := make([]string, 0, len(fg.Entries))
+		seen := make(map[string]bool, len(fg.Entries))
+		bad := false
+		for _, e := range fg.Entries {
+			c, err := policy.CanonicalAccessEntry(e)
+			if err != nil {
+				*problems = append(*problems, fmt.Sprintf("%s: entry %s: %v", where, quote(e), err))
+				bad = true
+				break
+			}
+			if !seen[c] {
+				seen[c] = true
+				entries = append(entries, c)
+			}
+		}
+		if !bad {
+			out[fg.Name] = entries
+		}
+	}
+	return out
+}
+
+func validGroupName(n string) bool {
+	if n == "" || len(n) > maxIPGroupName || n[0] == '-' || n[len(n)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// expand adds to list the entries of the groups refs name, each once. A
+// group that does not exist or has a problem, or one named twice, is a
+// problem of the file, which is then refused whole; so is a list longer
+// than policy.MaxAccessEntries, where the expansion stops, and expansions
+// past MaxGroupExpansion in all.
+func (x *groupExpander) expand(problems *[]string, where string, list, refs []string) (out []string) {
+	if x.seen == nil {
+		x.seen = map[string]struct{}{}
+	}
+	if len(refs) > MaxIPGroups {
+		*problems = append(*problems, fmt.Sprintf("%s: more than %d IP groups named", where, MaxIPGroups))
+		return list
+	}
+	// Every part with its length: no entry or name, whatever bytes it holds,
+	// can make two inputs one key (review L-A). Only an expansion without
+	// problems is kept, so a hit is the same input, already checked.
+	var kb strings.Builder
+	for _, part := range [][]string{list, refs} {
+		fmt.Fprintf(&kb, "%d;", len(part))
+		for _, e := range part {
+			fmt.Fprintf(&kb, "%d:%s", len(e), e)
+		}
+	}
+	key := kb.String()
+	if got, ok := x.done[key]; ok {
+		// Counted again: the lists are still each walked downstream.
+		for _, ref := range refs {
+			x.added += len(x.groups[ref])
+		}
+		if x.added > MaxGroupExpansion && !x.over {
+			x.over = true
+			*problems = append(*problems, fmt.Sprintf("%s: the IP groups named across the file add more than %d entries in all; name fewer groups on fewer routes, or put the routes under one gateway-wide list", where, MaxGroupExpansion))
+		}
+		if x.over {
+			// Refused already: past the bound nothing more is expanded.
+			return list
+		}
+		return got
+	}
+	before := len(*problems)
+	defer func() {
+		if len(*problems) == before {
+			if x.done == nil {
+				x.done = map[string][]string{}
+			}
+			x.done[key] = slices.Clip(list)
+		}
+	}()
+	clear(x.seen)
+	for _, e := range list {
+		if c, err := policy.CanonicalAccessEntry(e); err == nil {
+			x.seen[c] = struct{}{}
+		} else {
+			x.seen[e] = struct{}{}
+		}
+	}
+	for i, ref := range refs {
+		entries, ok := x.groups[ref]
+		switch {
+		case slices.Contains(refs[:i], ref):
+			*problems = append(*problems, fmt.Sprintf("%s: IP group %s is named more than once", where, quote(ref)))
+			continue
+		case !ok:
+			*problems = append(*problems, fmt.Sprintf("%s: IP group %s does not exist", where, quote(ref)))
+			continue
+		case entries == nil:
+			*problems = append(*problems, fmt.Sprintf("%s: IP group %s is not valid", where, quote(ref)))
+			continue
+		}
+		if x.over {
+			continue
+		}
+		if x.added += len(entries); x.added > MaxGroupExpansion {
+			x.over = true
+			*problems = append(*problems, fmt.Sprintf("%s: the IP groups named across the file add more than %d entries in all; name fewer groups on fewer routes, or put the routes under one gateway-wide list", where, MaxGroupExpansion))
+			continue
+		}
+		for _, e := range entries {
+			if _, dup := x.seen[e]; dup {
+				continue
+			}
+			if len(x.seen) == policy.MaxAccessEntries {
+				*problems = append(*problems, fmt.Sprintf("%s: more than %d entries with the groups'", where, policy.MaxAccessEntries))
+				return list
+			}
+			x.seen[e] = struct{}{}
+			list = append(list, e)
+		}
+	}
+	return list
 }
 
 // choice maps a value that is present to the model's, and refuses anything
@@ -515,7 +894,7 @@ func (f *fileSettings) settings(problems *[]string, where string) policy.Gateway
 		return policy.GatewaySettings{}
 	}
 	toggle := map[string]policy.Toggle{"On": policy.On, "Off": policy.Off}
-	return policy.GatewaySettings{
+	out := policy.GatewaySettings{
 		NormalizePath: choice(problems, where, "normalizePath", f.NormalizePath, toggle),
 		MergeSlashes:  choice(problems, where, "mergeSlashes", f.MergeSlashes, toggle),
 		EscapedSlashes: choice(problems, where, "escapedSlashes", f.EscapedSlashes, map[string]policy.EscapedSlashAction{
@@ -523,6 +902,42 @@ func (f *fileSettings) settings(problems *[]string, where string) policy.Gateway
 		UnderscoreHeaders: choice(problems, where, "underscoreHeaders", f.UnderscoreHeaders, map[string]policy.UnderscoreHeaderAction{
 			"RejectRequest": policy.UnderscoreRejectRequest, "DropHeader": policy.UnderscoreDropHeader, "Allow": policy.UnderscoreAllow}),
 	}
+	dur := func(field string, v *string) *time.Duration {
+		if v == nil {
+			return nil
+		}
+		d, ok := envoycfg.ParseDuration(*v)
+		if !ok {
+			*problems = append(*problems, fmt.Sprintf("%s: %s: %s is not a duration such as 10s", where, field, quote(*v)))
+			return nil
+		}
+		return &d
+	}
+	// Counts are read wide and bounded here, so that a negative or huge
+	// number is named as out of range instead of wrapping.
+	count := func(field string, v *int64, lo, hi uint32) *uint32 {
+		if v == nil {
+			return nil
+		}
+		if *v < int64(lo) || *v > int64(hi) {
+			*problems = append(*problems, fmt.Sprintf("%s: %s must be from %d to %d", where, field, lo, hi))
+			return nil
+		}
+		u := uint32(*v)
+		return &u
+	}
+	out.ConnectTimeout = dur("connectTimeout", f.ConnectTimeout)
+	out.IdleConnectionTimeout = dur("idleConnectionTimeout", f.IdleConnectionTimeout)
+	out.RequestHeadersTimeout = dur("requestHeadersTimeout", f.RequestHeadersTimeout)
+	out.StreamIdleTimeout = dur("streamIdleTimeout", f.StreamIdleTimeout)
+	out.MaxRequestHeaders = count("maxRequestHeaders", f.MaxRequestHeaders, policy.MinRequestHeaders, policy.MaxRequestHeadersCap)
+	if h := f.HTTP2; h != nil {
+		out.ConnectionWindowBytes = count("http2.connectionWindowBytes", h.ConnectionWindowBytes, policy.MinConnectionWindowBytes, policy.MaxConnectionWindowBytes)
+		out.MaxConcurrentStreams = count("http2.maxConcurrentStreams", h.MaxConcurrentStreams, policy.MinConcurrentStreams, policy.MaxConcurrentStreamsCap)
+	}
+	// The durations' bounds are checked once, with the rest of the
+	// gateway in Parse (g.Model.Validate), so a value is not named twice.
+	return out
 }
 
 // Parse reads a configuration file.
@@ -551,12 +966,13 @@ func Parse(data []byte) ([]Gateway, error) {
 	if len(root.Gateways) == 0 {
 		return nil, fmt.Errorf("%w: no gateways", ErrInvalid)
 	}
-	if len(root.Gateways) > maxGateways {
-		return nil, fmt.Errorf("%w: more than %d gateways", ErrInvalid, maxGateways)
+	if len(root.Gateways) > MaxGateways {
+		return nil, fmt.Errorf("%w: more than %d gateways", ErrInvalid, MaxGateways)
 	}
 
 	var problems []string
 	var out []Gateway
+	groups := &groupExpander{groups: parseIPGroups(&problems, root.IPGroups)}
 	gatewayNames := map[string]bool{}
 	// Policies refer to a route by name alone, so a name must mean one route
 	// in the whole file, not just in its listener.
@@ -575,9 +991,27 @@ func Parse(data []byte) ([]Gateway, error) {
 				TrustedProxies:        proxyRanges(&problems, where, fg.TrustedProxies),
 				AllowLoopbackBackends: fg.AllowLoopbackBackends,
 				HTTP:                  fg.HTTP.options(),
+				// A host's first file has a listener and no site: the
+				// welcome page shows the install works.
+				Welcome: true,
 			},
 			RouteOwner:  map[string]policy.ObjectRef{},
 			Definitions: Definitions{},
+		}
+		if pp := fg.ProxyProtocol; pp != nil {
+			g.Model.Operations = &envoycfg.Operations{ProxyProtocol: true, ProxyProtocolFrom: proxyRanges(&problems, where+" proxyProtocol", pp.From)}
+			if len(pp.From) == 0 {
+				// Envoy believes the header from any peer: without ranges, a
+				// client reaching the gateway directly could pick its address.
+				problems = append(problems, where+": proxyProtocol needs from")
+			}
+		}
+		if fg.Location != nil {
+			for _, p := range fg.Location.Problems() {
+				problems = append(problems, where+": "+p)
+			}
+			loc := *fg.Location
+			g.Location = &loc
 		}
 		gwRef := policy.ObjectRef{Namespace: Namespace, Name: fg.Name}
 		if fg.WAF != nil {
@@ -589,7 +1023,7 @@ func Parse(data []byte) ([]Gateway, error) {
 		if fg.Access != nil {
 			g.Access = append(g.Access, policy.Policy[policy.AccessSpec]{
 				Meta: policy.Meta{Namespace: Namespace, Name: fg.Name + ".system", Target: policy.Target{Scope: policy.ScopeGateway, Name: fg.Name}},
-				Spec: fg.Access.spec(),
+				Spec: fg.Access.spec(&problems, where+" access", groups),
 			})
 		}
 		if len(fg.Listeners) == 0 {
@@ -599,6 +1033,25 @@ func Parse(data []byte) ([]Gateway, error) {
 		}
 		for _, fl := range fg.Listeners {
 			l := envoycfg.Listener{Name: fl.Name, Port: fl.Port}
+			if t := fl.TCP; t != nil {
+				lwhere := where + " listener " + quote(fl.Name)
+				if fl.TLS != nil || fl.Routes != nil {
+					problems = append(problems, lwhere+": a TCP listener has neither tls nor routes")
+				}
+				if routeNames[t.Name] {
+					problems = append(problems, lwhere+": the route name is used more than once in the file")
+				}
+				routeNames[t.Name] = true
+				r := envoycfg.L4Route{Name: t.Name}
+				single, split := backends(t.Backend, t.Backends, func(msg string) { problems = append(problems, lwhere+" tcp: "+msg) })
+				if t.Backend != nil {
+					split = []envoycfg.WeightedBackend{{Backend: single, Weight: 1}}
+				}
+				r.Backends = split
+				l.L4 = &envoycfg.L4Listener{Routes: []envoycfg.L4Route{r}}
+				g.Model.Listeners = append(g.Model.Listeners, l)
+				continue
+			}
 			if fl.TLS != nil {
 				l.TLS = &envoycfg.ListenerTLS{}
 				if len(fl.TLS.Certificates) == 0 {
@@ -638,34 +1091,28 @@ func Parse(data []byte) ([]Gateway, error) {
 				for _, m := range fr.Query {
 					r.Query = append(r.Query, envoycfg.ValueMatch{Name: m.Name, Value: m.Value})
 				}
-				toBackend := func(b fileBackend) envoycfg.Backend {
-					out := envoycfg.Backend{Name: b.Name}
-					for _, e := range b.Endpoints {
-						out.Endpoints = append(out.Endpoints, envoycfg.Endpoint{Host: e.Host, Port: e.Port})
-					}
-					return out
-				}
 				switch {
+				case fr.DirectResponse != nil && fr.Redirect != nil:
+					problems = append(problems, rwhere+": a route answers directly or redirects, not both")
+				case fr.Redirect != nil:
+					if fr.Backend != nil || fr.Backends != nil {
+						problems = append(problems, rwhere+": a route that redirects has no backends")
+					}
+					// On TLS it would send HTTPS to itself, or to another
+					// port of the same host (review L-2).
+					if fl.TLS != nil {
+						problems = append(problems, rwhere+": a route that redirects to HTTPS belongs on a listener without TLS")
+					}
+					d := fr.Redirect.model(func(msg string) { problems = append(problems, rwhere+": "+msg) })
+					r.Redirect = &d
 				case fr.DirectResponse != nil:
 					if fr.Backend != nil || fr.Backends != nil {
 						problems = append(problems, rwhere+": a route that answers directly has no backends")
 					}
 					d := fr.DirectResponse.model()
 					r.DirectResponse = &d
-				case (fr.Backend == nil) == (fr.Backends == nil):
-					problems = append(problems, rwhere+": give either backend or backends")
-				case fr.Backend == nil && len(fr.Backends) == 0:
-					problems = append(problems, rwhere+": backends lists no backend")
-				case fr.Backend != nil:
-					r.Backend = toBackend(*fr.Backend)
 				default:
-					for _, b := range fr.Backends {
-						w := uint32(1)
-						if b.Weight != nil {
-							w = *b.Weight
-						}
-						r.Split = append(r.Split, envoycfg.WeightedBackend{Backend: toBackend(b.fileBackend), Weight: w})
-					}
+					r.Backend, r.Split = backends(fr.Backend, fr.Backends, func(msg string) { problems = append(problems, rwhere+": "+msg) })
 				}
 				timing(fr, &r, func(msg string) { problems = append(problems, rwhere+": "+msg) })
 				l.Routes = append(l.Routes, r)
@@ -681,7 +1128,7 @@ func Parse(data []byte) ([]Gateway, error) {
 				if fr.Access != nil {
 					g.Access = append(g.Access, policy.Policy[policy.AccessSpec]{
 						Meta: policy.Meta{Namespace: Namespace, Name: fr.Name + ".site", Target: policy.Target{Scope: policy.ScopeRoute, Name: fr.Name}},
-						Spec: fr.Access.spec(),
+						Spec: fr.Access.spec(&problems, rwhere+" access", groups),
 					})
 				}
 			}
@@ -768,7 +1215,7 @@ func timing(fr fileRoute, r *envoycfg.Route, problem func(string)) {
 var fieldNames = map[string]bool{}
 
 func init() {
-	for _, t := range []any{fileRoot{}, fileGateway{}, fileSettings{}, fileListener{}, fileRoute{}, fileBackend{}, fileWeighted{}, fileEndpoint{}, fileWAF{}, fileTarget{}, fileSemantic{}, fileMatch{}, fileAccess{}, fileTimeouts{}, fileRetry{}, fileTLS{}, fileCert{}, fileContext{}, fileDefinition{}, fileHTTP{}, fileResponse{}} {
+	for _, t := range []any{fileRoot{}, fileGateway{}, fileSettings{}, fileListener{}, fileRoute{}, fileBackend{}, fileWeighted{}, fileEndpoint{}, fileWAF{}, fileTarget{}, fileSemantic{}, fileMatch{}, fileAccess{}, fileIPGroup{}, fileTimeouts{}, fileRetry{}, fileTLS{}, fileCert{}, fileContext{}, fileDefinition{}, fileHTTP{}, fileResponse{}, fileRedirect{}, fileProxyProtocol{}, fileTCP{}, fileBackendTLS{}, fileHTTP2Settings{}, sitelocation.Location{}} {
 		rt := reflect.TypeOf(t)
 		for i := range rt.NumField() {
 			// An embedded struct's fields are listed with its own type.
@@ -881,6 +1328,132 @@ func LoadSecrets(g *Gateway) error {
 		secrets[i] = envoycfg.Secret{Name: s.Name, CertPEM: cert, KeyPEM: key}
 	}
 	g.Model.Secrets = secrets
+	return InlineCAs(g)
+}
+
+// InlineCAs reads the CA files of a gateway's backends into its model.
+func InlineCAs(g *Gateway) error {
+	// A backend's CA is read here and sent inline, as the certificates are:
+	// the proxy runs as another user, which cannot read the control plane's
+	// files. Only the system's bundle stays a file name: it is readable by
+	// all and may hold more CAs than are sent inline.
+	read := map[string][]byte{}
+	checked := map[string]error{}
+	var caErr error
+	EachBackend(g, func(b *envoycfg.Backend) {
+		t := b.TLS
+		if caErr != nil || t == nil || t.CAFile == "" {
+			return
+		}
+		if slices.Contains(systemCAFiles, t.CAFile) {
+			// Read and parsed once per gateway, not per backend (review2
+			// N-2: a large bundle times many backends, under the lock).
+			if _, done := checked[t.CAFile]; !done {
+				checked[t.CAFile] = checkCAFile(t.CAFile)
+			}
+			caErr = checked[t.CAFile]
+		} else {
+			pemData, ok := read[t.CAFile]
+			if !ok {
+				var err error
+				if pemData, err = readCAFile(t.CAFile); err != nil {
+					caErr = fmt.Errorf("backend %s: %w", b.Name, err)
+					return
+				}
+				read[t.CAFile] = pemData
+			}
+			c := *t
+			c.CAPEM, c.CAFile = pemData, ""
+			b.TLS = &c
+		}
+		if caErr != nil {
+			caErr = fmt.Errorf("backend %s: %w", b.Name, caErr)
+		}
+	})
+	return caErr
+}
+
+// EachBackend calls f with every backend of the gateway's listeners, in
+// place.
+func EachBackend(g *Gateway, f func(*envoycfg.Backend)) {
+	for i := range g.Model.Listeners {
+		l := &g.Model.Listeners[i]
+		for j := range l.Routes {
+			r := &l.Routes[j]
+			f(&r.Backend)
+			for k := range r.Split {
+				f(&r.Split[k].Backend)
+			}
+		}
+		if l.L4 != nil {
+			for j := range l.L4.Routes {
+				for k := range l.L4.Routes[j].Backends {
+					f(&l.L4.Routes[j].Backends[k].Backend)
+				}
+			}
+		}
+	}
+}
+
+// readCAFile reads a CA file to be sent inline: its certificates alone,
+// written out again, so that comments between them are not refused, within
+// the bounds of what is inlined.
+func readCAFile(path string) ([]byte, error) {
+	if err := checkCAFile(path); err != nil {
+		return nil, err
+	}
+	data, err := readRegular(path, maxCAFile)
+	if err != nil {
+		return nil, err
+	}
+	var out []byte
+	for rest := data; ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes})...)
+		}
+	}
+	if err := envoycfg.CheckCABundle(out); err != nil {
+		return nil, fmt.Errorf("%s: %w", quote(path), err)
+	}
+	return out, nil
+}
+
+// maxCAFile bounds a CA file, the system's bundle included (about 200 KiB
+// on current distributions).
+const maxCAFile = 4 << 20
+
+// checkCAFile wants at least one certificate in the file. Text between the
+// blocks is allowed: system bundles carry comments, and the proxy's TLS
+// library skips them too.
+func checkCAFile(path string) error {
+	if !envoycfg.ValidFilePath(path) {
+		return fmt.Errorf("the CA file must be an absolute, clean path")
+	}
+	data, err := readRegular(path, maxCAFile)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for rest := data; ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return fmt.Errorf("%s: a certificate cannot be parsed", quote(path))
+		}
+		n++
+	}
+	if n == 0 {
+		return fmt.Errorf("%s holds no certificate", quote(path))
+	}
 	return nil
 }
 

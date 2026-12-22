@@ -4,11 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	upstreamhttpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	"slices"
 	"strings"
 	"testing"
+
+	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	upstreamhttpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	mutationv3 "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
@@ -111,6 +113,35 @@ func asBefore(t *testing.T, s *Snapshot) string {
 					m.Mutations = slices.DeleteFunc(m.Mutations, func(x *mutationv3.HeaderMutation) bool { return x.GetRemove() == "mxwaf-pass" })
 					repack(t, e.TypedConfig, m)
 				}
+				// The access-denied page came later, on all gateways.
+				if lr := hcm.LocalReplyConfig; lr != nil {
+					// So did the default site and error pages, on the same
+					// page: every mapper that asks CEL is one of them.
+					var asksCEL func(f *accesslogv3.AccessLogFilter) bool
+					asksCEL = func(f *accesslogv3.AccessLogFilter) bool {
+						if f.GetExtensionFilter() != nil {
+							return true
+						}
+						for _, g := range append(slices.Clone(f.GetAndFilter().GetFilters()), f.GetOrFilter().GetFilters()...) {
+							if asksCEL(g) {
+								return true
+							}
+						}
+						return false
+					}
+					// And the lines of the gateway's own 5xx for API clients.
+					var lineFor func(f *accesslogv3.AccessLogFilter) bool
+					lineFor = func(f *accesslogv3.AccessLogFilter) bool {
+						if strings.HasPrefix(f.GetStatusCodeFilter().GetComparison().GetValue().GetRuntimeKey(), "mxwaf.default_line.") {
+							return true
+						}
+						return slices.ContainsFunc(f.GetAndFilter().GetFilters(), lineFor)
+					}
+					lr.Mappers = slices.DeleteFunc(lr.Mappers, func(m *hcmv3.ResponseMapper) bool { return asksCEL(m.GetFilter()) || lineFor(m.GetFilter()) })
+					if len(lr.Mappers) == 0 {
+						hcm.LocalReplyConfig = nil
+					}
+				}
 				repack(t, f.GetTypedConfig(), hcm)
 			}
 		}
@@ -118,6 +149,10 @@ func asBefore(t *testing.T, s *Snapshot) string {
 	}
 	for _, rc := range res.Routes {
 		rc = proto.Clone(rc).(*routev3.RouteConfiguration)
+		// The catch-all host came later, on all gateways.
+		rc.VirtualHosts = slices.DeleteFunc(rc.VirtualHosts, func(vh *routev3.VirtualHost) bool {
+			return vh.Name == ".mxwaf-welcome" || vh.Name == ".mxwaf-no-site"
+		})
 		for _, vh := range rc.VirtualHosts {
 			vh.Routes = slices.DeleteFunc(vh.Routes, func(r *routev3.Route) bool { return r.Name == ".mxwaf-challenge" })
 			for _, r := range vh.Routes {

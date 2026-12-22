@@ -13,9 +13,10 @@ import (
 )
 
 // What the installation keeps and for how long, and the certificates in use
-// (docs/design/management-api.md, "Retention and certificates"): read only.
-// Retentions are installation parameters (the chart's values), changed with
-// helm upgrade: shortened, what is past them is deleted for good.
+// (docs/design/management-api.md, "Retention and certificates"). In a
+// cluster read only: retentions are installation parameters (the chart's
+// values), changed with helm upgrade; shortened, what is past them is
+// deleted for good. On a host they are changed here (hostretention.go).
 
 // retentionView is GET /settings/retention.
 type retentionView struct {
@@ -25,6 +26,9 @@ type retentionView struct {
 	// read).
 	EventsProblem string         `json:"eventsProblem,omitempty"`
 	Audit         *AuditStanding `json:"audit,omitempty"`
+	// Host is a host's stored settings, which global administrator
+	// accounts change; absent elsewhere, where retentions are Helm values.
+	Host *hostRetentionView `json:"host,omitempty"`
 }
 
 type eventRetention struct {
@@ -34,8 +38,11 @@ type eventRetention struct {
 	MaxBytes         int64     `json:"maxBytes"`
 	Bytes            *int64    `json:"bytes"`
 	PassesStopAt     float64   `json:"passesStopAt,omitempty"`
-	Full             bool      `json:"full"`
-	PassesStopped    bool      `json:"passesStopped"`
+	// RetentionUnreadable: a host's setting cannot be read, nothing is
+	// deleted by age.
+	RetentionUnreadable bool `json:"retentionUnreadable,omitempty"`
+	Full                bool `json:"full"`
+	PassesStopped       bool `json:"passesStopped"`
 	// Traffic is absent with statistics off.
 	Traffic *summaryRetention `json:"traffic,omitempty"`
 }
@@ -78,6 +85,11 @@ func (s *server) retention(w http.ResponseWriter, r *http.Request) {
 		st := a.Standing(ctx)
 		v.Audit = &st
 	}
+	// The host's settings hold the audit log's retention as well, and are
+	// changed by its readers only: shown to them alone (review L-1).
+	if s.mayReadAudit(r) {
+		v.Host = s.hostRetention(ctx)
+	}
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -97,7 +109,7 @@ func eventRetentionOf(reps []eventstore.ReplicaStatus) *eventRetention {
 		return nil
 	}
 	c, l := best.Counts, best.Counts.Limits
-	e := &eventRetention{RetentionSeconds: l.RetentionSeconds, MaxBytes: l.MaxBytes, PassesStopAt: l.PassesStopAt, Full: c.Full, PassesStopped: c.PassesStopped}
+	e := &eventRetention{RetentionSeconds: l.RetentionSeconds, RetentionUnreadable: l.RetentionUnreadable, MaxBytes: l.MaxBytes, PassesStopAt: l.PassesStopAt, Full: c.Full, PassesStopped: c.PassesStopped}
 	if c.Measured > 0 {
 		e.Measured = time.Unix(int64(c.Measured), 0).UTC()
 	}

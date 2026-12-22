@@ -37,6 +37,11 @@ type UpstreamTLS struct {
 	ServerName string
 	// CAPEM holds the trusted CA certificates.
 	CAPEM []byte
+	// CAFile, in place of CAPEM, names a file of CA certificates on the
+	// proxy's own host, such as the system's bundle: for a gateway that runs
+	// on a host rather than in a pod, where the file is the host's to keep
+	// and Envoy reloads it when it changes. Exactly one of the two is set.
+	CAFile string
 	// SubjectAltNames, when set, replace ServerName as the names accepted.
 	SubjectAltNames []SubjectAltName
 }
@@ -91,13 +96,24 @@ func CheckCABundle(b []byte) error {
 	return nil
 }
 
-func upstreamTLSProblems(t *UpstreamTLS) []string {
+func upstreamTLSProblems(t *UpstreamTLS, cas *caMemo) []string {
 	var problems []string
 	if strings.HasPrefix(t.ServerName, "*.") || !validName(t.ServerName) {
 		problems = append(problems, "TLS server name is not valid: "+quote(t.ServerName))
 	}
-	if err := CheckCABundle(t.CAPEM); err != nil {
-		problems = append(problems, "TLS: "+err.Error())
+	switch {
+	case t.CAFile != "" && len(t.CAPEM) > 0:
+		problems = append(problems, "TLS: give either the CA certificates or a CA file, not both")
+	case t.CAFile != "":
+		// Clean and absolute: the proxy's working directory is not ours to
+		// know, and a path with ".." reads differently once a link moves.
+		if !validFilePath(t.CAFile) {
+			problems = append(problems, "TLS: the CA file is not a clean absolute path: "+quote(t.CAFile))
+		}
+	default:
+		if err := cas.check(t.CAPEM); err != nil {
+			problems = append(problems, "TLS: "+err.Error())
+		}
 	}
 	if len(t.SubjectAltNames) > maxSubjectAltNames {
 		return append(problems, fmt.Sprintf("more than %d subject alternative names", maxSubjectAltNames))
@@ -127,14 +143,18 @@ func ValidURISAN(s string) bool {
 
 // signature identifies the TLS settings, for telling apart two backends of
 // one name that would be one cluster.
-func (t *UpstreamTLS) signature() string {
+func (t *UpstreamTLS) signature() string { return t.signatureWith(nil) }
+
+func (t *UpstreamTLS) signatureWith(cas *caMemo) string {
 	if t == nil {
 		return ""
 	}
 	h := sha256.New()
 	h.Write([]byte(t.ServerName))
 	h.Write([]byte{0})
-	h.Write(t.CAPEM)
+	h.Write(cas.digest(t.CAPEM))
+	h.Write([]byte{0})
+	h.Write([]byte(t.CAFile))
 	for _, s := range t.SubjectAltNames {
 		h.Write([]byte{0})
 		if s.URI {
@@ -167,6 +187,10 @@ func upstreamTLS(c *clusterv3.Cluster, t *UpstreamTLS, http2 bool) error {
 		}
 		sans = append(sans, m)
 	}
+	ca := &corev3.DataSource{Specifier: &corev3.DataSource_InlineBytes{InlineBytes: t.CAPEM}}
+	if t.CAFile != "" {
+		ca = &corev3.DataSource{Specifier: &corev3.DataSource_Filename{Filename: t.CAFile}}
+	}
 	common := &tlsv3.CommonTlsContext{
 		// Envoy's client default maximum is 1.2.
 		TlsParams: &tlsv3.TlsParameters{
@@ -175,7 +199,7 @@ func upstreamTLS(c *clusterv3.Cluster, t *UpstreamTLS, http2 bool) error {
 			CipherSuites:              tlsCipherSuites,
 		},
 		ValidationContextType: &tlsv3.CommonTlsContext_ValidationContext{ValidationContext: &tlsv3.CertificateValidationContext{
-			TrustedCa:                 &corev3.DataSource{Specifier: &corev3.DataSource_InlineBytes{InlineBytes: t.CAPEM}},
+			TrustedCa:                 ca,
 			MatchTypedSubjectAltNames: sans,
 		}},
 	}
@@ -192,4 +216,64 @@ func upstreamTLS(c *clusterv3.Cluster, t *UpstreamTLS, http2 bool) error {
 	}
 	c.TransportSocket = &corev3.TransportSocket{Name: tlsSocketName, ConfigType: &corev3.TransportSocket_TypedConfig{TypedConfig: typed}}
 	return nil
+}
+
+// caMemo remembers, for one validation, what was found of each CA bundle:
+// backends given the same file share its bytes, and checking or hashing a
+// large bundle once per backend made validation take seconds. Keyed by the
+// bytes' location, so two equal bundles read apart are checked twice,
+// never one taken for another. A nil memo remembers nothing.
+type caMemo struct {
+	checked map[caKey]error
+	digests map[caKey][]byte
+}
+
+type caKey struct {
+	p *byte
+	n int
+}
+
+func keyOf(b []byte) (caKey, bool) {
+	if len(b) == 0 {
+		return caKey{}, false
+	}
+	return caKey{&b[0], len(b)}, true
+}
+
+func (m *caMemo) check(b []byte) error {
+	k, ok := keyOf(b)
+	if m == nil || !ok {
+		return CheckCABundle(b)
+	}
+	if err, done := m.checked[k]; done {
+		return err
+	}
+	if m.checked == nil {
+		m.checked = map[caKey]error{}
+	}
+	err := CheckCABundle(b)
+	m.checked[k] = err
+	return err
+}
+
+// digest stands for the bundle in a signature.
+func (m *caMemo) digest(b []byte) []byte {
+	k, ok := keyOf(b)
+	if !ok {
+		return nil
+	}
+	if m != nil {
+		if d, done := m.digests[k]; done {
+			return d
+		}
+	}
+	sum := sha256.Sum256(b)
+	d := sum[:]
+	if m != nil {
+		if m.digests == nil {
+			m.digests = map[caKey][]byte{}
+		}
+		m.digests[k] = d
+	}
+	return d
 }

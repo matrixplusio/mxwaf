@@ -31,9 +31,17 @@ pub enum Kind {
     FileInclusion,
     CommandInjection,
     TemplateInjection,
+    /// Findings about the request's framing rather than a value: method,
+    /// protocol, headers. From built-in checks, not an analyzer of values.
+    Protocol,
+    /// A client naming itself as a scanner.
+    Scanner,
+    SessionFixation,
 }
 
 impl Kind {
+    /// The kinds the analyzers of values report: what exclusions name and
+    /// what the semantic layer's budget is spent on.
     pub(crate) const ALL: [Kind; 6] = [
         Self::Sqli,
         Self::Xss,
@@ -44,9 +52,8 @@ impl Kind {
     ];
 
     /// Tags of rules that look for the same attack (the core rule set's
-    /// names). A rule that removes a value from those rules, or removes the
-    /// rules, means the value is expected there, and the finding of this
-    /// kind must not block either.
+    /// names), for agreement under `combine`. Which rules release a finding
+    /// when removed goes by rule id instead ([`released_by`]).
     pub(crate) fn rule_tags(self) -> &'static [&'static str] {
         match self {
             Self::Sqli => &["attack-sqli"],
@@ -55,7 +62,21 @@ impl Kind {
             Self::FileInclusion => &["attack-lfi", "attack-rfi"],
             Self::CommandInjection => &["attack-rce"],
             Self::TemplateInjection => &["attack-ssti", "attack-injection-java"],
+            Self::Protocol | Self::Scanner | Self::SessionFixation => &[],
         }
+    }
+
+    /// The kind reads values, so the semantic layer's budget bounds what it
+    /// saw: only then does running out of budget leave it undecided.
+    pub(crate) fn reads_values(self) -> bool {
+        Self::ALL.contains(&self)
+    }
+
+    /// Something reports findings of this kind. The three kinds from
+    /// built-in checks have none yet; their category cannot be switched
+    /// until they do.
+    pub(crate) fn produced(self) -> bool {
+        Self::ALL.contains(&self)
     }
 
     /// Tags of rules whose match agrees with a finding of this kind. Wider
@@ -71,7 +92,8 @@ impl Kind {
         }
     }
 
-    /// What [`Kind::name`] gives, for every kind.
+    /// What [`Kind::name`] gives, for every kind in [`Kind::ALL`]: the ones
+    /// exclusions may name.
     pub const ALL_NAMES: [&'static str; 6] = [
         "sqli",
         "xss",
@@ -95,6 +117,9 @@ impl Kind {
             Self::FileInclusion => "file-inclusion",
             Self::CommandInjection => "command-injection",
             Self::TemplateInjection => "template-injection",
+            Self::Protocol => "protocol",
+            Self::Scanner => "scanner",
+            Self::SessionFixation => "session-fixation",
         }
     }
 }
@@ -108,12 +133,27 @@ pub enum Confidence {
     High,
 }
 
-/// The kinds of finding that stop blocking when a rule with these tags is
-/// removed or excluded. Published in the rule inventory, so that whoever
-/// writes policies reads the same answer the engine acts on.
+/// The kinds of finding that stop blocking when the rule with this id is
+/// removed or excluded: those of the category its id belongs to
+/// (`category.rs`) that something reports, and no other. By id, not by
+/// tag: tags are shared across categories (`attack-rce` is on command,
+/// Node.js, Java and response rules alike), and excluding a Java rule must
+/// not stop command injection from being blocked. Published in the rule inventory, so that whoever writes
+/// policies reads the same answer the engine acts on.
 #[must_use]
-pub fn released_by(tags: &[String]) -> Vec<Kind> {
-    kinds_tagged(tags, Kind::rule_tags)
+pub fn released_by(rule_id: u64) -> Vec<Kind> {
+    // Only kinds something reports: releasing one nothing reports would only
+    // read as a relaxation where there is none.
+    crate::category::Category::of(rule_id)
+        .map(|category| {
+            category
+                .kinds()
+                .iter()
+                .copied()
+                .filter(|kind| kind.produced())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The kinds of finding a match of a rule with these tags agrees with.

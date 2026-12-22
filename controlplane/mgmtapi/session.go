@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/matrixplusio/mxwaf/controlplane/accounts"
@@ -29,6 +30,10 @@ const (
 	csrfHeader        = "X-MXWAF-CSRF"
 	sessionPath       = apiPrefix + "/session"
 	passwordPath      = sessionPath + "/password"
+	secondStepPath    = sessionPath + "/second-step"
+	enrollmentPath    = sessionPath + "/totp/enrollment"
+	confirmPath       = enrollmentPath + "/confirm"
+	disableTOTPPath   = sessionPath + "/totp/disable"
 	maxLoginBody      = 4 << 10
 	accountPrefix     = "mxwaf-account:"
 )
@@ -56,20 +61,27 @@ func (s *server) sessionID(r *http.Request) (string, bool) {
 	return id, n == 1 && id != ""
 }
 
-func (s *server) setSession(w http.ResponseWriter, id string) {
-	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: id, Path: "/", HttpOnly: true, Secure: s.cfg.File == nil,
-		SameSite: http.SameSiteStrictMode, MaxAge: int(accounts.AbsoluteTimeout.Seconds())})
+// secureCookie: always outside file mode; in file mode whenever the
+// request came over TLS, as it does on a host (review L-1).
+func (s *server) secureCookie(r *http.Request) bool {
+	return s.cfg.File == nil || r.TLS != nil
 }
 
-func (s *server) clearSession(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: "", Path: "/", HttpOnly: true, Secure: s.cfg.File == nil,
+func (s *server) setSession(w http.ResponseWriter, r *http.Request, id string) {
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: id, Path: "/", HttpOnly: true, Secure: s.secureCookie(r),
+		SameSite: http.SameSiteStrictMode, MaxAge: int(s.limits().AbsoluteTimeout.Seconds())})
+}
+
+func (s *server) clearSession(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: "", Path: "/", HttpOnly: true, Secure: s.secureCookie(r),
 		SameSite: http.SameSiteStrictMode, MaxAge: -1})
 }
 
 // userFor is who an account acts as. In file mode it is the static token's
 // holder, whom file mode's authoriser knows.
 func (s *server) userFor(a accounts.Account) User {
-	if s.cfg.File != nil {
+	// On a host the account is kept: its role decides who writes.
+	if s.cfg.File != nil && s.cfg.Host == nil {
 		return fileUser
 	}
 	return User{Name: accountPrefix + a.Name, account: &a}
@@ -116,6 +128,19 @@ func beforePasswordChange(r *http.Request) bool {
 	return false
 }
 
+// beforeEnrollment are the requests a session that must set up two-step
+// verification first may make: no more than seeing itself, signing out
+// and the set-up.
+func beforeEnrollment(r *http.Request) bool {
+	switch r.URL.Path {
+	case sessionPath:
+		return r.Method == http.MethodGet || r.Method == http.MethodDelete
+	case enrollmentPath, confirmPath:
+		return r.Method == http.MethodPost
+	}
+	return false
+}
+
 // authenticateAny sends bearer requests to authenticate and the rest to
 // the session check.
 func (s *server) authenticateAny(next http.Handler) http.Handler {
@@ -150,16 +175,20 @@ func (s *server) serveSession(w http.ResponseWriter, r *http.Request, id string,
 		}
 		// Counted like a refused token: guessing session ids is guessing.
 		s.sources.allow(source)
-		s.clearSession(w)
+		s.clearSession(w, r)
 		problem(w, r, http.StatusUnauthorized, "")
 		return
 	}
 	if !safeMethod(r.Method) && (!accounts.CheckCSRF(id, r.Header.Get(csrfHeader)) || !sameOrigin(r)) {
-		problem(w, r, http.StatusForbidden, "the request did not carry this session's "+csrfHeader+" header, or came from another site")
+		writeProblem(w, r, http.StatusForbidden, problemStalePage, "the request did not carry this session's "+csrfHeader+" header, or came from another site", nil)
 		return
 	}
 	if a.MustChangePassword && !beforePasswordChange(r) {
 		problem(w, r, http.StatusForbidden, "the password must be changed first")
+		return
+	}
+	if !a.MustChangePassword && a.MustEnrollTOTP && !beforeEnrollment(r) {
+		problem(w, r, http.StatusForbidden, "two-step verification must be set up first")
 		return
 	}
 	u := s.userFor(a)
@@ -183,7 +212,7 @@ func (s *server) signedIn(r *http.Request) bool {
 		return false
 	}
 	a, err := s.cfg.Accounts.Session(r.Context(), id)
-	return err == nil && !a.MustChangePassword
+	return err == nil && !a.MustChangePassword && !a.MustEnrollTOTP
 }
 
 // record writes an audit record; file mode has no sink, and logs instead.
@@ -202,6 +231,27 @@ func (s *server) record(fields map[string]any) {
 type sessionView struct {
 	Account   accounts.Account `json:"account"`
 	CSRFToken string           `json:"csrfToken"`
+	// MinPasswordLength is the shortest new password now, for the forms
+	// that set one; TwoStep whether two-step verification can be set up.
+	MinPasswordLength int `json:"minPasswordLength"`
+	// AllowWeakPasswords and PasswordCharClasses are the rest of the
+	// password rules now, for the same forms to show.
+	AllowWeakPasswords  bool         `json:"allowWeakPasswords,omitempty"`
+	PasswordCharClasses int          `json:"passwordCharClasses,omitempty"`
+	TwoStep             twoStepState `json:"twoStep"`
+}
+
+func (s *server) sessionView(ctx context.Context, a accounts.Account, id string) sessionView {
+	l := s.limits()
+	v := sessionView{Account: a, CSRFToken: accounts.CSRFToken(id), MinPasswordLength: l.MinPassword,
+		AllowWeakPasswords: l.AllowWeakPasswords, PasswordCharClasses: l.PasswordCharClasses, TwoStep: s.twoStepState()}
+	if m, ok := s.selfService(); ok && a.TOTPEnabled {
+		// Left out when it does not read: the view is not refused for it.
+		if n, err := m.RecoveryCodesLeft(ctx, a.Name); err == nil {
+			v.TwoStep.RecoveryCodesLeft = &n
+		}
+	}
+	return v
 }
 
 // readJSON reads a small JSON body into v, refusing unknown fields.
@@ -242,9 +292,20 @@ func (s *server) sessionRoutes(api http.Handler) http.Handler {
 				return
 			}
 			session.ServeHTTP(w, r)
-		case passwordPath:
+		case secondStepPath:
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				problem(w, r, http.StatusMethodNotAllowed, "")
+				return
+			}
+			s.secondStep(w, r)
+		case passwordPath, enrollmentPath, confirmPath, disableTOTPPath:
 			session.ServeHTTP(w, r)
 		default:
+			if isOwnSessionPath(r.URL.Path) {
+				session.ServeHTTP(w, r)
+				return
+			}
 			api.ServeHTTP(w, r)
 		}
 	})
@@ -293,7 +354,7 @@ func (s *server) noSession(w http.ResponseWriter, r *http.Request) bool {
 		}
 		// Counted like any id that is not a session.
 		s.sources.allow(source)
-		s.clearSession(w)
+		s.clearSession(w, r)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"account": nil})
 	return true
@@ -306,8 +367,9 @@ const loginTimeout = 10 * time.Second
 // loginAllowed applies the limits on sign-ins: per source, then all
 // together. It answers 429 itself and says whether to go on.
 func (s *server) loginAllowed(w http.ResponseWriter, r *http.Request, source string) bool {
+	n := s.syncLoginRate()
 	if !s.logins.allow(source) {
-		w.Header().Set("Retry-After", "6")
+		w.Header().Set("Retry-After", strconv.Itoa(loginRetryAfter(n)))
 		problem(w, r, http.StatusTooManyRequests, "")
 		return false
 	}
@@ -333,6 +395,9 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	source := loginSource(r)
 	if !sameOrigin(r) {
 		problem(w, r, http.StatusForbidden, "sign-in from another site is refused")
+		return
+	}
+	if !s.signInRulesKnown(w, r) {
 		return
 	}
 	if !s.loginAllowed(w, r, source) {
@@ -370,7 +435,15 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusUnauthorized, accounts.ErrBadCredentials.Error())
 		return
 	}
-	if s.busy(w, r, err) {
+	var second *accounts.SecondStepRequired
+	if errors.As(err, &second) {
+		// The password was right; the account is not signed in yet.
+		s.record(map[string]any{"event": "sign-in second step required", "request": requestID(r), "source": source, "account": body.Name})
+		writeJSON(w, http.StatusAccepted, secondStepView{SecondStep: secondStepToken{Token: second.Token, Expires: second.Expires,
+			Methods: []string{"totp", "recovery"}}})
+		return
+	}
+	if s.secondStepSuspended(w, r, err, body.Name, source) || s.twoStepUnavailable(w, r, err, body.Name, source) || s.busy(w, r, err) {
 		return
 	}
 	if err != nil {
@@ -378,9 +451,9 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusServiceUnavailable, "")
 		return
 	}
-	s.record(map[string]any{"event": "sign-in", "request": requestID(r), "source": source, "account": a.Name})
-	s.setSession(w, id)
-	writeJSON(w, http.StatusOK, sessionView{Account: a, CSRFToken: accounts.CSRFToken(id)})
+	s.record(map[string]any{"event": "sign-in", "request": requestID(r), "source": source, "account": a.Name, "method": "password"})
+	s.setSession(w, r, id)
+	writeJSON(w, http.StatusOK, s.sessionView(r.Context(), a, id))
 }
 
 // giveBack returns a counted try when the store turned it away before its
@@ -388,8 +461,9 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 func giveBack(release func(), err error) {
 	var refused *accounts.Refused
 	if release != nil && err != nil && !errors.As(err, &refused) &&
-		(errors.Is(err, accounts.ErrBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, accounts.ErrWeakPassword) ||
-			errors.Is(err, accounts.ErrReadOnly) || errors.Is(err, accounts.ErrNoSession) || errors.Is(err, accounts.ErrUnavailable)) {
+		(errors.Is(err, accounts.ErrBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, accounts.ErrWeakPassword) || errors.Is(err, accounts.ErrSamePassword) ||
+			errors.Is(err, accounts.ErrReadOnly) || errors.Is(err, accounts.ErrNoSession) || errors.Is(err, accounts.ErrUnavailable) ||
+			errors.Is(err, accounts.ErrTOTPUnavailable) || errors.Is(err, accounts.ErrTOTPRequiredUnavailable)) {
 		release()
 	}
 }
@@ -402,13 +476,33 @@ func (s *server) session(w http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusNotFound, "bearer requests have no session")
 		return
 	}
-	if r.URL.Path == passwordPath {
+	switch r.URL.Path {
+	case passwordPath:
 		if r.Method != http.MethodPut {
 			w.Header().Set("Allow", "PUT")
 			problem(w, r, http.StatusMethodNotAllowed, "")
 			return
 		}
 		s.changePassword(w, r, id)
+		return
+	case enrollmentPath, confirmPath, disableTOTPPath:
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			problem(w, r, http.StatusMethodNotAllowed, "")
+			return
+		}
+		switch r.URL.Path {
+		case enrollmentPath:
+			s.beginTOTP(w, r, id)
+		case confirmPath:
+			s.confirmTOTP(w, r, id)
+		default:
+			s.disableTOTP(w, r, id)
+		}
+		return
+	}
+	if isOwnSessionPath(r.URL.Path) {
+		s.ownSession(w, r, id)
 		return
 	}
 	switch r.Method {
@@ -418,7 +512,7 @@ func (s *server) session(w http.ResponseWriter, r *http.Request) {
 			problem(w, r, http.StatusUnauthorized, "")
 			return
 		}
-		writeJSON(w, http.StatusOK, sessionView{Account: a, CSRFToken: accounts.CSRFToken(id)})
+		writeJSON(w, http.StatusOK, s.sessionView(r.Context(), a, id))
 	case http.MethodDelete:
 		a, _ := s.cfg.Accounts.Session(r.Context(), id)
 		if err := s.cfg.Accounts.Logout(r.Context(), id); err != nil {
@@ -427,7 +521,7 @@ func (s *server) session(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.record(map[string]any{"event": "sign-out", "request": requestID(r), "source": sourceOf(r), "account": a.Name})
-		s.clearSession(w)
+		s.clearSession(w, r)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.Header().Set("Allow", "GET, POST, DELETE")
@@ -437,6 +531,9 @@ func (s *server) session(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) changePassword(w http.ResponseWriter, r *http.Request, id string) {
 	source := loginSource(r)
+	if !s.passwordRulesKnown(w, r) {
+		return
+	}
 	if !s.loginAllowed(w, r, source) {
 		return
 	}
@@ -469,10 +566,21 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request, id strin
 			f["locked"] = true
 		}
 		s.record(f)
-		problem(w, r, http.StatusForbidden, "the current password is wrong")
+		// The caller is the account's own session: which of the two it was
+		// tells it nothing a stranger would learn (walk 2026-12-21).
+		if refused.Reason == "locked" || refused.Locked {
+			writeProblem(w, r, http.StatusForbidden, problemLocked, "the account is locked for now after failed tries; wait, or ask an administrator to unlock it", nil)
+			return
+		}
+		writeProblem(w, r, http.StatusForbidden, problemWrongPassword, "the current password is wrong", nil)
+		return
+	case errors.Is(err, accounts.ErrSamePassword):
+		writeProblem(w, r, http.StatusBadRequest, problemSamePassword, err.Error(), nil)
 		return
 	case errors.Is(err, accounts.ErrWeakPassword):
-		problem(w, r, http.StatusBadRequest, err.Error()+"; it must also differ from the current one")
+		if !writeWeakPassword(w, r, err) {
+			problem(w, r, http.StatusBadRequest, err.Error())
+		}
 		return
 	case errors.Is(err, accounts.ErrReadOnly):
 		problem(w, r, http.StatusConflict, "this account's password is the API token file's")
@@ -489,9 +597,9 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request, id strin
 	}
 	f["outcome"] = "changed"
 	s.record(f)
-	s.setSession(w, newID)
+	s.setSession(w, r, newID)
 	a.MustChangePassword = false
-	writeJSON(w, http.StatusOK, sessionView{Account: a, CSRFToken: accounts.CSRFToken(newID)})
+	writeJSON(w, http.StatusOK, s.sessionView(r.Context(), a, newID))
 }
 
 // accountAuthz decides for accounts; callers with a Kubernetes identity go
@@ -574,4 +682,19 @@ func (s *server) forwarderFor(r *http.Request) (Forwarder, string, bool) {
 	}
 	token, _ := bearer(r)
 	return s.cfg.Forwarder, token, true
+}
+
+// writeWeakPassword answers a new password the rules refused, naming the
+// rule; true when err was one.
+func writeWeakPassword(w http.ResponseWriter, r *http.Request, err error) bool {
+	reason, min := accounts.WeakReason(err)
+	if reason == "" {
+		return false
+	}
+	extra := map[string]any{"reason": reason, "minLength": min}
+	if n := accounts.RefusedClasses(err); n > 0 {
+		extra["charClasses"] = n
+	}
+	writeProblem(w, r, http.StatusBadRequest, problemWeakPassword, err.Error(), extra)
+	return true
 }

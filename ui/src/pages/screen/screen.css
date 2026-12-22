@@ -63,6 +63,10 @@
 /* A caption pill at the foot of the map: the map itself stays visible. */
 .sl-map-cap { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: inline-flex; gap: 8px; align-items: center; max-width: calc(100% - 24px); padding: 7px 14px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-2); color: var(--text-2); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: scr-fade var(--t-slow) var(--ease) both; }
 .sl-map-cap svg.i { width: 15px; height: 15px; color: var(--brand); flex: none; }
+.sl-credit { position: absolute; right: 12px; bottom: 8px; font-size: 11px; color: var(--text-3); text-decoration: none; }
+.sl-credit:hover { color: var(--text-2); text-decoration: underline; }
+a.scr-na { color: var(--brand); text-decoration: none; }
+a.scr-na:hover { text-decoration: underline; }
 
 .sl-right { overflow: hidden; }
 .sl-list-h, .sl-list a { display: grid; grid-template-columns: 128px minmax(0, 1fr) 68px 72px; gap: 8px; align-items: center; }
@@ -166,3 +170,6 @@
   .sl-kpi:hover { transform: none; }
   .scr-ph, .scr-ph .disc i, .scr-note, .sl-map-cap, .sl-qps-idle i::after { animation: none; }
 }
+
+/* A figure the host edition does not have: small words in place of the number. */
+.scr-na { font-size: 14px; font-weight: 400; color: var(--text-3); }

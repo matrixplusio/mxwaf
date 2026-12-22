@@ -3,6 +3,7 @@ package render
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -36,6 +37,11 @@ type ADS struct {
 	// the control plane's certificate must carry.
 	Host string
 	Port uint32
+	// Address, when set, is the IP the xDS service is reached at, with Host
+	// kept for the server name and the certificate check. On a host the
+	// control plane listens on 127.0.0.1 alone, and "localhost" resolved by
+	// the proxy could be ::1 first.
+	Address netip.Addr
 	// Files inside the proxy's container. The certificate and key must be in
 	// one directory: they are reloaded together when it is replaced.
 	CertFile, KeyFile, CAFile string
@@ -58,7 +64,9 @@ type ADS struct {
 	AdminSocket string
 }
 
-const xdsClusterName = "mxwaf-xds"
+// xdsClusterName is envoycfg's: the access log service of a host is sent
+// through this cluster too.
+const xdsClusterName = envoycfg.XDSClusterName
 
 // The secret files beside the bootstrap. The client certificate and the
 // CA come through SDS from these files, not inline: Envoy reloads
@@ -109,6 +117,9 @@ func ADSBootstrap(a ADS) (*ADSFiles, error) {
 	}
 	if a.Port == 0 || a.Port > 65535 {
 		return nil, fmt.Errorf("%w: port %d", ErrADS, a.Port)
+	}
+	if a.Address.IsValid() && a.Address.Zone() != "" {
+		return nil, fmt.Errorf("%w: the address has a zone", ErrADS)
 	}
 	file := func(path string) *corev3.DataSource {
 		return &corev3.DataSource{Specifier: &corev3.DataSource_Filename{Filename: path}}
@@ -186,6 +197,10 @@ func ADSBootstrap(a ADS) (*ADSFiles, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrADS, err)
 	}
+	discovery, target := clusterv3.Cluster_STRICT_DNS, a.Host
+	if a.Address.IsValid() {
+		discovery, target = clusterv3.Cluster_STATIC, a.Address.String()
+	}
 	b := &bootstrapv3.Bootstrap{
 		OverloadManager: overload,
 		StatsConfig:     statsConfig(),
@@ -203,7 +218,7 @@ func ADSBootstrap(a ADS) (*ADSFiles, error) {
 		},
 		StaticResources: &bootstrapv3.Bootstrap_StaticResources{Clusters: []*clusterv3.Cluster{{
 			Name:                 xdsClusterName,
-			ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_STRICT_DNS},
+			ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: discovery},
 			ConnectTimeout:       durationpb.New(5e9),
 			TypedExtensionProtocolOptions: map[string]*anypb.Any{
 				"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": h2,
@@ -217,7 +232,7 @@ func ADSBootstrap(a ADS) (*ADSFiles, error) {
 				Endpoints: []*endpointv3.LocalityLbEndpoints{{LbEndpoints: []*endpointv3.LbEndpoint{{
 					HostIdentifier: &endpointv3.LbEndpoint_Endpoint{Endpoint: &endpointv3.Endpoint{
 						Address: &corev3.Address{Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
-							Address: a.Host, PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: a.Port},
+							Address: target, PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: a.Port},
 						}}},
 					}},
 				}}}},

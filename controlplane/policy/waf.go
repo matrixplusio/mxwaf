@@ -1003,24 +1003,24 @@ func SiteChoiceOf(sitePolicy *WAFSpec) SiteChoice {
 
 // semanticClassesOf names the semantic attack classes a rule belongs to:
 // the inventory's account when there is one. Without it this goes by the
-// Core Rule Set's numbering, one file per attack family, an approximation
-// for reporting that may name a class the engine would not, or miss one.
+// engine's category ranges (crates/engine/src/category.rs), which the
+// inventory is written from: by id, not by tag, so a Java or response rule
+// tagged for remote code execution releases nothing.
 func semanticClassesOf(id int64) []string {
 	if ruleInventory != nil {
 		return ruleInventory.Releases(id)
 	}
-	switch id / 1000 {
-	case 930:
+	in := func(first, last int64) bool { return id >= first && id <= last }
+	switch {
+	case in(930100, 930999), in(931100, 931999):
 		return []string{"path-traversal", "file-inclusion"}
-	case 931, 933:
-		return []string{"file-inclusion"}
-	case 932:
-		return []string{"command-injection", "template-injection"}
-	case 934, 944:
+	case in(932100, 932999):
+		return []string{"command-injection"}
+	case in(934100, 934101), in(934140, 934160), in(934180, 934180), in(934200, 934220), in(944150, 944152):
 		return []string{"template-injection"}
-	case 941:
+	case in(941100, 941999):
 		return []string{"xss"}
-	case 942:
+	case in(942100, 942999):
 		return []string{"sqli"}
 	}
 	return nil

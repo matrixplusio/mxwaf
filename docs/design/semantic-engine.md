@@ -1,8 +1,8 @@
 # 语义检测引擎（目标设计）/ The semantic detection engine (target design)
 
-每一节先中文、后英文，内容一致。这是目标设计，**还没有实现**；现在的语义层见 [semantic.md](semantic.md)。没有实际验证过的内容标为「未验证」。
+每一节先中文、后英文，内容一致。这是目标设计，**还没有实现**（第 6、7 节标「现状」的除外）；现在的语义层见 [semantic.md](semantic.md)。没有实际验证过的内容标为「未验证」。
 
-Each section is written in Chinese first, then English, with the same content. This is a target design and **is not built yet**; the semantic layer as it stands is described in [semantic.md](semantic.md). Anything not actually verified is marked "unverified".
+Each section is written in Chinese first, then English, with the same content. This is a target design and **is not built yet** (except what sections 6 and 7 mark as "today"); the semantic layer as it stands is described in [semantic.md](semantic.md). Anything not actually verified is marked "unverified".
 
 ---
 
@@ -145,6 +145,8 @@ These hold for every language, and review checks against them:
 - **中**给正常文字也会产生的结构：条件、比较、逻辑词、单独的标签、普通单词作命令。
 - 位置会改变先验：同一个中置信效果，出现在规则或画像标明只应是数字、编号、枚举的参数里，升为高（要上下文层的参数画像，第 7 节）。
 
+现状：表的格式已在引擎里（`crates/engine/src/threat.rs`，随引擎发布的表是 `threats.tsv`）。每行用制表符分成上面六个字段，落点与位置类可写 `*`；查表取最具体的一行，同一效果、落点、位置类写两次算错。读表时有问题的行逐条列出、不静默丢弃。表里还没有行：分析器还不报效果，行随分析器逐类加入。
+
 The threat model is a data table, not branches in the analyzers' code. Each row is:
 
 | Field | Meaning |
@@ -164,6 +166,8 @@ Rules for confidence:
 - **Medium** for structures ordinary text also has: conditions, comparisons, logical words, a lone tag, an ordinary word used as a command.
 - The location changes the prior: the same medium effect in a parameter that rules or a profile mark as holding only a number, an id or a fixed set of values is raised to high (this needs the context layer's parameter profile, section 7).
 
+Today: the format of the table is in the engine (`crates/engine/src/threat.rs`, with `threats.tsv` the table it ships with). Each row is the six fields above separated by tabs, with `*` allowed for the reading and the location class; a lookup takes the most specific row, and the same effect, reading and location class given twice is an error. Rows with a problem are each listed when the table is read, never dropped silently. The table has no rows yet: the analyzers do not report effects yet, and rows come with them, one category at a time.
+
 ---
 
 ## 7. 决策层 / The decision layer
@@ -175,12 +179,16 @@ Rules for confidence:
 - 例外、放行、「判断不了就放行并留痕」等既有约定不变：`exclude_semantic` 按类别和位置排除；预算用尽、解码未完成等按策略的 `truncated_body` 决定，并且都出信号。
 - 每个裁决附带发现列表：效果、落点、位置、威胁模型的行、解释。界面的事件详情与一键误报放行按这个列表工作。
 
+现状：判断来源已在引擎与模块文本里（`source <类别> rules|semantic`，见 [envoy-module.md](envoy-module.md)），全部默认 `rules`，与没有这个设置时完全一样；还没有分析器的类别不能切。切到 `semantic` 后，中置信发现暂时只记录（合并方式未定）。控制面还不下发这一项，类别与规则编号的对照见 [crs-coverage.md](crs-coverage.md)。
+
 - Each category has a **source**: `rules` (decided by the rule set, as today) or `semantic` (decided by the semantic engine, with that category's CRS rules not loaded). The install level sets the default. A route can switch one category back to `rules`, as the fallback when something goes wrong.
 - For a category whose source is `semantic`: a high-confidence finding blocks on its own in blocking mode, with the category and the threat-model row as the cause. A medium-confidence finding is scored. It blocks only when it reaches a threshold together with other signals in the same request: other medium findings of the same category, violations from the context layer, or the source score from the behaviour layer. How they combine, and the threshold, are settled during implementation and reported with the evaluation.
 - For a category whose source is `rules`: unchanged from today (`record`, `block`, `combine` in section 4 of [semantic.md](semantic.md)).
 - Once a category moves to `semantic` it has no rules, so `combine` no longer means anything for it. When every category has moved, `combine` is only useful for rules the user loads.
 - Existing conventions are unchanged: exclusions, allows, and "allow and record what cannot be judged". `exclude_semantic` excludes by category and location. An exhausted budget, decoding that did not finish and the like are decided by the policy's `truncated_body`, and all of them raise signals.
 - Every verdict carries its list of findings: effect, reading, location, threat-model row and explanation. The event details and one-click false-positive exclusion in the UI work from this list.
+
+Today: the source is in the engine and in the module's text (`source <category> rules|semantic`, see [envoy-module.md](envoy-module.md)); every source is `rules` by default, exactly as without the setting, and a category with no analyzer yet cannot be switched. Under `semantic`, medium findings are for now only recorded (how they combine is open). The control plane does not hand it down yet; the map from categories to rule ids is in [crs-coverage.md](crs-coverage.md).
 
 ---
 

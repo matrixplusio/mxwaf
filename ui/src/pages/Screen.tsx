@@ -80,8 +80,10 @@ export function Screen() {
   }, [app.backend]);
   // The wall counts every readable namespace by default, not the console's current one:
   // attacks elsewhere would otherwise read as "nothing blocked".
-  const [scope, setScope] = useState(ALL);
-  const listed = useLoad(() => backend.namespaces(), [backend]);
+  // A host has one, its configuration file's: counted as itself, not as a list that failed.
+  const [scope, setScope] = useState(app.info.hostConfig ? app.namespace : ALL);
+  // A host has no namespaces to list or pick from.
+  const listed = useLoad(() => (app.info.hostConfig ? Promise.resolve(undefined) : backend.namespaces()), [backend]);
   const state = useScreenData(backend, scope, app.namespace, app.info.eventStore, HOURS);
   const [theme, setTheme] = useState<WallTheme>(readTheme);
   useThemeWhileMounted(theme);
@@ -98,10 +100,10 @@ export function Screen() {
         <span>{t("标题", "Title")}</span>
         <Input value={draftTitle} maxLength={TITLE_MAX} placeholder={t("MXWAF 安全态势", "MXWAF security wall")} onChange={(v) => setDraftTitle(v)} allowClear />
       </label>
-      <label>
+      <div>
         <span>{t("主题", "Theme")}</span>
         <Radio.Group type="button" size="small" value={theme} onChange={(v: WallTheme) => pickTheme(v)} options={[{ value: "dark", label: t("深色", "Dark") }, { value: "light", label: t("浅色", "Light") }]} />
-      </label>
+      </div>
       <p className="faint">{t("设置只保存在这个浏览器里。", "Settings are kept in this browser only.")}</p>
       <Button
         type="primary"
@@ -119,7 +121,7 @@ export function Screen() {
 
   const tools = (
     <>
-      <ScopePicker value={scope} onChange={setScope} listed={listed.data} current={app.namespace} />
+      {!app.info.hostConfig && <ScopePicker value={scope} onChange={setScope} listed={listed.data} current={app.namespace} />}
       <Popover trigger="click" position="br" title={t("大屏设置", "Wall settings")} content={settings}>
         <button type="button"><I name="gear" />{t("设置", "Settings")}</button>
       </Popover>

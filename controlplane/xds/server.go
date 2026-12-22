@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	alsv3 "github.com/envoyproxy/go-control-plane/envoy/service/accesslog/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
@@ -803,8 +804,12 @@ func clientIdentity(ctx context.Context) (string, error) {
 }
 
 // GRPCServer returns a gRPC server that offers the aggregated discovery
-// service and nothing else, over mutual TLS.
-func (s *Server) GRPCServer(ctx context.Context, tlsConfig *tls.Config) *grpc.Server {
+// service, and what the options add, over mutual TLS.
+func (s *Server) GRPCServer(ctx context.Context, tlsConfig *tls.Config, opts ...Option) *grpc.Server {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
 	g := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsConfig)),
 		grpc.StreamInterceptor(endableStream),
@@ -816,6 +821,9 @@ func (s *Server) GRPCServer(ctx context.Context, tlsConfig *tls.Config) *grpc.Se
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)
 	discoveryv3.RegisterAggregatedDiscoveryServiceServer(g, serverv3.NewServer(ctx, s.cache, s.callbacks()))
+	if o.accessLog != nil {
+		alsv3.RegisterAccessLogServiceServer(g, &accessLogService{s: s, r: o.accessLog, slots: make(chan struct{}, maxAccessLogStreams)})
+	}
 	return g
 }
 

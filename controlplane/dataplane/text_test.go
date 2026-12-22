@@ -293,6 +293,7 @@ func TestDefaultRulesDigests(t *testing.T) {
 	// The image installs crs-setup.conf.example as crs-setup.conf.
 	local := map[string]string{
 		"/etc/mxwaf/crs/crs-setup.conf":      filepath.Join(crs, "crs-setup.conf.example"),
+		"/etc/mxwaf/crs/mxwaf-setup.conf":    filepath.Join("..", "..", "deploy", "crs", "mxwaf-setup.conf"),
 		"/etc/mxwaf/crs/rules":               filepath.Join(crs, "rules"),
 		"/etc/mxwaf/crs/mxwaf-defaults.conf": filepath.Join("..", "..", "deploy", "crs", "mxwaf-defaults.conf"),
 	}

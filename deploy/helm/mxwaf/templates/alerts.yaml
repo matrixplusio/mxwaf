@@ -61,6 +61,41 @@ spec:
           labels: { severity: critical }
           annotations:
             summary: "The web UI's account table was emptied after accounts were made; nobody can sign in and no administrator is made again"
+        # Ten wrong second-step codes in a row for one account, from any
+        # sources: only who knows its password, or holds one of its
+        # sessions (turning two-step off takes a code), gets that far.
+        - alert: MxwafSecondStepSuspended
+          expr: sum(increase(mxwaf_controlplane_second_step_suspensions_total[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "An account's two-step sign-in was suspended after too many wrong codes in a row; someone who knows its password, or holds one of its sessions, is guessing its codes (the audit log's \"two-step sign-in suspended\" says which account): change its password, which ends its sessions"
+        # A source got an account's password or codes wrong MaxFailures
+        # times and is locked out of that account for the lock length.
+        - alert: MxwafAccountLocked
+          expr: sum(increase(mxwaf_controlplane_account_locks_total[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "A source was locked out of an account after too many wrong passwords or codes; someone may be guessing (the audit log's records marked locked name the account and the source)"
+        # The recovery codes were renewed, or the authenticator rebound, on
+        # a recovery code's proof: whoever held one of the codes may have
+        # made the second factor theirs, and nothing else tells the owner.
+        - alert: MxwafRecoveryProofChange
+          expr: sum(increase(mxwaf_controlplane_recovery_proof_changes_total[15m])) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "An account's recovery codes or authenticator were changed on a recovery code's proof (the audit log's \"recovery codes renewed\" and \"two-step rebind\" records with factor recovery name the account); unless the owner did it, reset its two-step verification and password"
+        # The sign-in settings ConfigMap could not be read, is missing or is
+        # not valid. Until a replica has read it once, its sign-in and
+        # password setting answer 503 (the rest is served); after, the
+        # stricter of the built-in rules and the last ones read are in
+        # effect. Summed over every replica: the control plane's own alert
+        # notifications run on the leader and see its counts only.
+        - alert: MxwafLoginSecurityUnreadable
+          expr: sum(increase(mxwaf_controlplane_login_security_read_errors_total[15m])) > 0
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "The sign-in settings could not be read or are not valid (the control plane's log says why); a replica that never read them answers sign-in with 503"
         # The audit log's copy in the account database is bounded in rows:
         # past it the oldest are deleted. Standard output keeps them all.
         - alert: MxwafAuditLogTrimmed

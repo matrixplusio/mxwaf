@@ -8,7 +8,7 @@ import { EChart, tooltipBase, usePalette, type ChartOption } from "../../compone
 import type { ApiError } from "../../api/backend.ts";
 import type { AnyPolicy, BehaviorAction, BehaviorSpec, BehaviorThreshold, Page, SourceAction, WAFPolicy, WAFPolicySpec } from "../../api/types.ts";
 import { I, type IconName } from "../../components/icons.tsx";
-import { Async, Badge, Drawer, Empty, ErrorBox, Guide, NoApi, NotWired, PageHead, Panel, WiredEmpty, useDraft } from "../../components/ui.tsx";
+import { Async, Badge, Drawer, Empty, ErrorBox, Guide, NoApi, NotWired, PageHead, Panel, Tip, useDraft, WiredEmpty } from "../../components/ui.tsx";
 import { asApiError, readOnlyText, useApp, useLoad, type Loaded } from "../../lib/app.tsx";
 import { CopyButton, When } from "../attack/overview.tsx";
 import { Cells, useTick } from "../stats/common.tsx";
@@ -23,6 +23,7 @@ import { SAMPLE_SCALE, sampleHourly } from "./sample.ts";
 import { currentVersion } from "../../lib/write.ts";
 import { rateDelivery, type RateDelivery } from "./rate.ts";
 import { RateRules } from "./RateRules.tsx";
+import { dateTime } from "../../lib/time.ts";
 
 const ICON: Record<SignalKey, IconName> = { score: "shield", scan: "search", enumeration: "alert", login: "key" };
 
@@ -38,11 +39,11 @@ function ThresholdFields({ label, max, value, recordOnly = false, onChange }: { 
           <label className="cc-f"><span>{t("阈值", "Threshold")}</span>
             <InputNumber size="small" min={1} max={max} precision={0} value={value.threshold} onChange={(n) => onChange({ ...value, threshold: Number.isFinite(n) ? n : 0 })} />
           </label>
-          <label className="cc-f"><span>{t("达到后", "Then")}</span>
+          <div className="cc-f"><span>{t("达到后", "Then")}</span>
             <Radio.Group type="button" size="small" value={value.action}
               onChange={(a: BehaviorAction) => onChange(a === "Ban" ? { threshold: value.threshold, action: a, banSeconds: value.banSeconds ?? 600 } : { threshold: value.threshold, action: a })}
               options={[{ label: t("只记录", "Record"), value: "Record" as BehaviorAction }, { label: t("人机验证", "Challenge"), value: "Challenge" as BehaviorAction }, { label: t("封禁", "Ban"), value: "Ban" as BehaviorAction }].filter((o) => offered(o.value))} />
-          </label>
+          </div>
           {value.action === "Ban" && (
             <label className="cc-f"><span>{t("封禁时长（秒）", "Ban (seconds)")}</span>
               <InputNumber size="small" min={1} max={MAX_BAN_SECONDS} precision={0} value={value.banSeconds} suffix={value.banSeconds ? `= ${duration(value.banSeconds, t)}` : undefined} onChange={(n) => onChange({ ...value, banSeconds: Number.isFinite(n) ? n : undefined })} />
@@ -107,11 +108,10 @@ function BehaviorEditor({ policy, onClose, onSaved, onConflict }: { policy: WAFP
         </div>
       }
     >
-      <label className="cc-f"><span>{t("行为检测", "Behaviour detection")}</span>
+      <div className="cc-f"><span>{t("行为检测", "Behaviour detection")}<Tip>{t("策略处于观测模式时，动作只记录、不执行。每一项都要显式写阈值，没写的不计。", "While the policy observes, actions are only recorded. Each threshold is written out; one left out is not counted.")}</Tip></span>
         <Radio.Group type="button" size="small" value={b.mode ?? ""} onChange={(v: string) => set("mode", v === "On" || v === "Off" ? v : undefined)}
           options={[{ label: t("继承", "Inherit"), value: "" }, { label: t("关闭", "Off"), value: "Off" }, { label: t("开启", "On"), value: "On" }]} />
-        <span className="faint cc-help">{t("策略处于观测模式时，动作只记录、不执行。每一项都要显式写阈值，没写的不计。", "While the policy observes, actions are only recorded. Each threshold is written out; one left out is not counted.")}</span>
-      </label>
+      </div>
       {limited ? (
         <Alert type="info" className="cc-warn" content={t("这条策略作用在命名空间或应用上，阈值只能「只记录」（频率规则还可以限流）。封禁与人机验证按来源对整个网关的所有路由生效（包括别的命名空间），所以只有作用在网关上的策略能用；平台安装时可以放开，否则控制面会拒绝保存。", "This policy targets a namespace or an application, so its thresholds can only record (rate rules may also limit). Bans and challenges hold for a source on every route of the gateway, other namespaces' included, so only Gateway policies may use them; the platform can allow them at install time, otherwise the control plane refuses the save.")} />
       ) : usesActions(full) && (
@@ -136,9 +136,8 @@ function BehaviorEditor({ policy, onClose, onSaved, onConflict }: { policy: WAFP
           </div>
         )}
       </div>
-      <label className="cc-f"><span>{t("豁免地址", "Exempt addresses")}</span>
+      <label className="cc-f"><span>{t("豁免地址", "Exempt addresses")}<Tip>{t("每行一个地址或网段。豁免的来源不计数、不受动作约束，请求照常过规则与语义层。", "One address or prefix per line. Exempt sources are not counted or acted on; their requests still pass rules and the semantic layer.")}</Tip></span>
         <Input.TextArea rows={3} className="ta-grow" value={exempt} spellCheck={false} placeholder="198.51.100.0/24" onChange={setExempt} />
-        <span className="faint cc-help">{t("每行一个地址或网段。豁免的来源不计数、不受动作约束，请求照常过规则与语义层。", "One address or prefix per line. Exempt sources are not counted or acted on; their requests still pass rules and the semantic layer.")}</span>
       </label>
       {problems.length > 0 && <Alert type="error" content={<ul className="cc-list">{problems.map((p) => <li key={p}>{p}</li>)}</ul>} />}
       {error && <ErrorBox error={error} />}
@@ -339,12 +338,12 @@ export function RateLimit() {
           t("频率规则计所有请求（干净的也算）：同一来源在窗口内对某些路径超过次数，就限流（429）、验证或封禁，挡高频访问（CC）。", "Rate rules count every request, clean ones too: one source over a count on some paths within a window is limited (429), challenged or banned, against high-rate access (CC)."),
           t("处置：只记录、限流、要求人机验证、封禁一段时间；观测模式下一律只记录。", "Actions: record only, limit, ask for a human check, or ban for a while; while observing, everything is only recorded."),
           t("豁免地址不计数，适合办公出口与合作方回调。", "Exempt addresses are not counted, which suits office exits and partner callbacks."),
+          t("行为阈值的来源按 IPv4 /24、IPv6 /48 计，窗口是网关全局设置（默认 60 秒）；频率规则按单个地址（IPv6 /64）或网段计，窗口每条自带。", "Behaviour thresholds count an IPv4 /24 or IPv6 /48, within a gateway-wide window (60 seconds by default); rate rules count one address (an IPv6 /64) or a network, each in its own window."),
         ]}
         action={<Button type="primary" size="small" href={href.captcha}>{t("看人机验证", "See human checks")}</Button>}
         art={<RateArt />}
       />
       <RateKpis state={state} />
-      <p className="faint cc-note">{t("行为阈值的来源按 IPv4 /24、IPv6 /48 计，窗口是网关全局设置（默认 60 秒）；频率规则按单个地址（IPv6 /64）或网段计，窗口每条自带。", "Behaviour thresholds count an IPv4 /24 or IPv6 /48, within a gateway-wide window (60 seconds by default); rate rules count one address (an IPv6 /64) or a network, each in its own window.")}</p>
       <HeldBanner delivery={delivery.data} />
       <Async state={state}>
         {(d) => d.items.length === 0 ? (
@@ -433,7 +432,7 @@ function Countdown({ since, until }: { since: string; until: string }) {
   const s = Math.ceil(left / 1000);
   const text = s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   return (
-    <Tooltip content={t(`到 ${new Date(until).toLocaleString()} 解除`, `Ends at ${new Date(until).toLocaleString()}`)}>
+    <Tooltip content={t(`到 ${dateTime(until)} 解除`, `Ends at ${dateTime(until)}`)}>
       <span className="cc-cd">
         <span className="health"><span className="dot bad" /><span className="num">{left > 0 ? text : t("即将解除", "ending")}</span></span>
         <span className="cc-cd-bar"><span style={{ width: `${(left / total) * 100}%` }} /></span>

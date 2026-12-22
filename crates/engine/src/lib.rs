@@ -8,6 +8,7 @@
 //! [`RuleSet::evaluate`] is the rule layer on its own.
 
 pub mod behavior;
+mod category;
 pub mod context;
 mod json;
 mod multipart;
@@ -18,6 +19,7 @@ pub mod seclang;
 mod semantic;
 mod sqli;
 mod template;
+pub mod threat;
 mod transaction;
 mod transform;
 mod unicode_map;
@@ -26,6 +28,7 @@ mod waf;
 mod xml;
 mod xss;
 
+pub use category::{Category, Source};
 pub use request::{Request, Response};
 pub use ruleset::{
     DataFile, EngineMode, IgnoredDirective, LoadError, LoadReport, RuleInfo, RuleSet, SourceFile,

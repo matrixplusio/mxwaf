@@ -108,11 +108,19 @@ var eventReason = regexp.MustCompile(`^[a-z0-9][-a-z0-9_.]{0,63}$`)
 
 var eventParams = []string{"type", "reason", "route", "since", "until"}
 
+// listEventParams are those of a list: the summary and counts take no
+// requestId, as one request is no count worth asking for.
+var listEventParams = append(slices.Clone(eventParams), "requestId")
+
+// eventRequestID is what the gateway writes, a UUID, with room to spare;
+// anything else is no id it made.
+var eventRequestID = regexp.MustCompile(`^[0-9A-Za-z-]{1,64}$`)
+
 // eventQuery reads the filters; false means the problem was answered.
 func eventQuery(w http.ResponseWriter, r *http.Request) (eventstore.Query, bool) {
 	var q eventstore.Query
 	values := r.URL.Query()
-	for _, k := range eventParams {
+	for _, k := range listEventParams {
 		if len(values[k]) > 1 {
 			problem(w, r, http.StatusBadRequest, k+" is given more than once")
 			return q, false
@@ -152,6 +160,13 @@ func eventQuery(w http.ResponseWriter, r *http.Request) (eventstore.Query, bool)
 		}
 		q.Route = v
 	}
+	if v := values.Get("requestId"); v != "" {
+		if !eventRequestID.MatchString(v) {
+			problem(w, r, http.StatusBadRequest, "requestId is 1 to 64 letters, digits or hyphens")
+			return q, false
+		}
+		q.RequestID = v
+	}
 	q.Until = time.Now()
 	if v := values.Get("until"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)
@@ -180,7 +195,7 @@ func eventQuery(w http.ResponseWriter, r *http.Request) (eventstore.Query, bool)
 func canonicalEventQuery(scope string, r *http.Request) string {
 	values := r.URL.Query()
 	parts := []string{"events", scope}
-	for _, k := range eventParams {
+	for _, k := range listEventParams {
 		parts = append(parts, values.Get(k))
 	}
 	return strings.Join(parts, "\x00")
@@ -442,7 +457,7 @@ func (s *server) gatewaySummary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) writeEvents(w http.ResponseWriter, r *http.Request, q eventstore.Query, scope string, platform bool, incomplete []string) {
-	limit, after, query, ok := s.paging(w, r, canonicalEventQuery(scope, r), eventParams...)
+	limit, after, query, ok := s.paging(w, r, canonicalEventQuery(scope, r), listEventParams...)
 	if !ok {
 		return
 	}

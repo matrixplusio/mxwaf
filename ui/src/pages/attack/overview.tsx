@@ -8,6 +8,7 @@ import { I } from "../../components/icons.tsx";
 import type { WafEvent } from "../../api/types.ts";
 import { useLang } from "../../lib/i18n.tsx";
 import { eventCategory, time, useCategoryText } from "./events.tsx";
+import { dateTime } from "../../lib/time.ts";
 
 type T = (zh: string, en: string) => string;
 
@@ -46,7 +47,7 @@ export function bucketOf(b: Buckets, iso: string): number {
 
 export function bucketText(b: Buckets, start: number): string {
   const i = b.starts.indexOf(start);
-  const a = b.labels[i] ?? new Date(start).toLocaleString();
+  const a = b.labels[i] ?? dateTime(start);
   const end = new Date(start + b.size);
   const pad = (v: number) => String(v).padStart(2, "0");
   return `${a} – ${pad(end.getHours())}:${pad(end.getMinutes())}`;

@@ -83,7 +83,7 @@ func trimFor(b benchSwitches, g Gateway, rc *routev3.RouteConfiguration) chainTr
 	t.waf = b.waf && wafAllOff(g)
 	if b.requestID && (g.WAF == nil || t.waf) {
 		o := g.Operations
-		t.requestID = o == nil || !o.AccessLog && o.Tracing == nil
+		t.requestID = o == nil || !o.AccessLog && !o.AccessLogService && o.Tracing == nil
 	}
 	return t
 }

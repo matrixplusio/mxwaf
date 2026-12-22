@@ -1,12 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ApiError } from "./api/backend.ts";
 import { solveInWorker } from "./api/pow.ts";
-import { changePassword, currentSession, signIn, type Session } from "./api/session.ts";
+import { changePassword, currentSession, signIn, signInSecondStep, type SecondStep, type Session } from "./api/session.ts";
+import { TotpSetup } from "./components/TotpSetup.tsx";
+import { codeOf, isCode, pausedText, waitText } from "./lib/totp.ts";
 import { LogoLockup, LogoSymbol } from "./components/Logo.tsx";
 import { useLang } from "./lib/i18n.tsx";
 import "./login.css";
+import { timeOnly } from "./lib/time.ts";
+import { charClasses, classesRuleText, containsName, passwordProblem, passwordRulesOf } from "./lib/password.ts";
 
-const MIN_PASSWORD = 12;
 const MAX_PASSWORD = 1024;
 
 type Theme = "light" | "dark";
@@ -51,7 +54,7 @@ export function Login({ onDone }: { onDone: () => void }) {
     currentSession()
       .then((s) => {
         if (!live) return;
-        if (s && !s.account.mustChangePassword) onDone();
+        if (s && !s.account.mustChangePassword && !s.account.mustEnrollTOTP) onDone();
         else setSession(s);
       })
       .catch(() => {})
@@ -62,6 +65,7 @@ export function Login({ onDone }: { onDone: () => void }) {
   }, [onDone]);
 
   const changing = Boolean(session?.account.mustChangePassword);
+  const enrolling = !changing && Boolean(session?.account.mustEnrollTOTP);
 
   return (
     <div className="auth">
@@ -80,16 +84,18 @@ export function Login({ onDone }: { onDone: () => void }) {
             </div>
           ) : changing && session ? (
             <ChangePassword session={session} onDone={onDone} />
+          ) : enrolling && session ? (
+            <Enroll session={session} onDone={onDone} />
           ) : (
             <SignIn
               onSignedIn={(s) => {
-                if (s.account.mustChangePassword) setSession(s);
+                if (s.account.mustChangePassword || s.account.mustEnrollTOTP) setSession(s);
                 else onDone();
               }}
             />
           )}
         </div>
-        <p className="auth-foot">{t("登录与每一次修改都写入审计记录。忘记密码请联系管理员重置。", "Every sign-in and change is audited. Forgot the password? Ask an administrator to reset it.")}</p>
+        <p className="auth-foot">© 2026 MatrixPlus · MXWAF v0.1</p>
       </main>
     </div>
   );
@@ -99,17 +105,17 @@ export function Login({ onDone }: { onDone: () => void }) {
 function Brand() {
   const { t } = useLang();
   return (
-    <section className="auth-brand" aria-hidden="false">
+    <section className="auth-brand">
       <div className="auth-grid" />
       <div className="auth-glow" />
-      <Rings />
+      <Gate />
       <LogoLockup className="auth-logo" />
       <div className="auth-pitch">
-        <h1>{t("云原生入口网关", "Cloud-native gateway")}<br />{t("与 Web 应用防火墙", "and web application firewall")}</h1>
-        <p>{t("Envoy 数据面，五层检测加统一裁决，每次拦截与放行都能解释、能回看。", "Envoy data plane, five detection layers and one verdict: every block and every pass can be explained and looked back on.")}</p>
+        <h1>{t("云原生网关型 WAF", "Cloud-native gateway WAF")}</h1>
+        <p>{t("网关与 WAF 合一，检测引擎完全开源", "Gateway and WAF in one, with a fully open-source detection engine")}</p>
         <ul className="auth-facts">
-          <li><b>5</b><span>{t("检测层", "detection layers")}</span></li>
           <li><b>Envoy</b><span>{t("数据面", "data plane")}</span></li>
+          <li><b>K8s · {t("主机", "host")}</b><span>{t("两种部署", "two ways to deploy")}</span></li>
           <li><b>AGPL-3.0</b><span>{t("开源许可", "open source")}</span></li>
         </ul>
       </div>
@@ -117,19 +123,113 @@ function Brand() {
   );
 }
 
-// Concentric rings around the mark: drawn in SVG, coloured in login.css.
-function Rings() {
+// Requests run along four lanes into a pixel gate: two pass through to the servers, two are
+// stopped there with a 403. Drawn in SVG and moved by login.css, so it runs under the CSP.
+const COLS = 6;
+const ROWS = 35;
+const px = (c: number) => 358 + 8 * c;
+const py = (r: number) => 44 + 8 * r;
+// A lane runs through the middle of a pixel row.
+const LANES = [
+  { row: 5, ok: true, text: "GET /api/orders", w: 132 },
+  { row: 13, ok: false, text: "' OR 1=1--", w: 96 },
+  { row: 21, ok: true, text: "POST /login", w: 104 },
+  { row: 29, ok: false, text: "<script>", w: 82 },
+];
+const laneY = (row: number) => py(row) + 2;
+// Dim towards the ends of the column, so it fades in and out rather than stopping hard.
+const BASE = Array.from({ length: ROWS }, (_, r) => Math.max(0.03, 0.22 * Math.min(1, Math.min(r, ROWS - 1 - r) / 7)));
+
+function Gate() {
   return (
-    <svg className="auth-rings" viewBox="0 0 400 400" aria-hidden="true">
-      <circle className="r1" cx="200" cy="200" r="190" />
-      <circle className="r2" cx="200" cy="200" r="140" />
-      <circle className="r3" cx="200" cy="200" r="92" />
-      <g className="sweep"><path d="M200 200 L200 10 A190 190 0 0 1 334 66 Z" /></g>
-      <circle className="core" cx="200" cy="200" r="54" />
-      <svg x="160" y="160" width="80" height="80"><LogoSymbol /></svg>
-      <circle className="dot d1" cx="320" cy="140" r="4" />
-      <circle className="dot d2" cx="96" cy="280" r="3" />
-      <circle className="dot d3" cx="270" cy="320" r="3" />
+    <svg className="auth-gate" viewBox="0 0 760 340" aria-hidden="true">
+      <defs>
+        <linearGradient id="auth-lane-in" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="352" y2="0">
+          <stop offset="0" stopColor="#8caaff" stopOpacity="0" />
+          <stop offset="1" stopColor="#8caaff" stopOpacity="0.45" />
+        </linearGradient>
+        <linearGradient id="auth-lane-out" gradientUnits="userSpaceOnUse" x1="408" y1="0" x2="700" y2="0">
+          <stop offset="0" stopColor="#3c7eff" stopOpacity="0.7" />
+          <stop offset="1" stopColor="#3c7eff" stopOpacity="0.25" />
+        </linearGradient>
+        <linearGradient id="auth-column" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stopColor="#3c7eff" stopOpacity="0" />
+          <stop offset="0.5" stopColor="#3c7eff" stopOpacity="0.22" />
+          <stop offset="1" stopColor="#3c7eff" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id="auth-column-fade" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#fff" stopOpacity="0" />
+          <stop offset="0.2" stopColor="#fff" />
+          <stop offset="0.8" stopColor="#fff" />
+          <stop offset="1" stopColor="#fff" stopOpacity="0" />
+        </linearGradient>
+        <mask id="auth-column-mask"><rect x="320" y="20" width="120" height="320" fill="url(#auth-column-fade)" /></mask>
+        <radialGradient id="auth-hit">
+          <stop offset="0" stopColor="#ff5a5a" stopOpacity="0.8" />
+          <stop offset="0.4" stopColor="#eb4c4c" stopOpacity="0.25" />
+          <stop offset="1" stopColor="#eb4c4c" stopOpacity="0" />
+        </radialGradient>
+      </defs>
+
+      {LANES.map((l) => (
+        <g key={l.row} className="lane">
+          <line className="in" x1="0" y1={laneY(l.row)} x2="352" y2={laneY(l.row)} />
+          <line className={l.ok ? "out" : "out shut"} x1="408" y1={laneY(l.row)} x2="700" y2={laneY(l.row)} />
+        </g>
+      ))}
+
+      {/* Under the gate, so a request that passes slips behind it and comes out the other side. */}
+      {LANES.map((l, i) => (
+        <g key={l.row} transform={`translate(0 ${laneY(l.row)})`}>
+          <g className={`req ${l.ok ? "ok" : "bad"} l${i}`}>
+            <rect className="pill" x={-l.w} y="-13" width={l.w} height="26" rx="13" />
+            {!l.ok && <rect className={`alarm l${i}`} x={-l.w} y="-13" width={l.w} height="26" rx="13" />}
+            <text x={-l.w / 2} y="4" textAnchor="middle">{l.text}</text>
+          </g>
+        </g>
+      ))}
+
+      <rect className="column" x="320" y="20" width="120" height="320" mask="url(#auth-column-mask)" />
+      <rect className="panel" x="352" y="36" width="56" height="292" rx="10" />
+      {BASE.map((o, r) => Array.from({ length: COLS }, (_, c) => (
+        <rect key={`${r}-${c}`} className="px" x={px(c)} y={py(r)} width="4" height="4" rx="1" opacity={o} />
+      )))}
+      <g className="scan"><rect x="354" y="40" width="52" height="2" rx="1" /></g>
+
+      {LANES.map((l, i) => l.ok ? (
+        <g key={l.row} className={`pass l${i}`}>
+          {[-1, 0, 1].flatMap((d) => Array.from({ length: COLS }, (_, c) => (
+            <rect key={`${d}-${c}`} x={px(c) - 0.5} y={py(l.row + d) - 0.5} width="5" height="5" rx="1" opacity={d === 0 ? 0.9 : 0.55} />
+          )))}
+        </g>
+      ) : (
+        <g key={l.row} className={`hit l${i}`}>
+          <circle cx="358" cy={laneY(l.row)} r="30" fill="url(#auth-hit)" />
+          {[-4, -3, -2, -1, 0, 1, 2, 3, 4].flatMap((d) => [0, 1, 2, 3].map((c) => (
+            <rect key={`${d}-${c}`} x={px(c) - 0.5} y={py(l.row + d) - 0.5} width="5" height="5" rx="1"
+              opacity={(Math.pow(1 - Math.abs(d) / 5, 1.5) * (c === 1 || c === 2 ? 1 : 0.8)).toFixed(2)} />
+          )))}
+          <g className="deny" transform={`translate(326 ${laneY(l.row) - 28})`}>
+            <rect x="-22" y="-10" width="44" height="20" rx="10" />
+            <text y="4" textAnchor="middle">403</text>
+          </g>
+        </g>
+      ))}
+
+      <g className="tag" transform="translate(380 16)">
+        <rect x="-34" y="-12" width="68" height="24" rx="12" />
+        <circle cx="-20" cy="0" r="3" />
+        <text x="4" y="4" textAnchor="middle">WAF</text>
+      </g>
+
+      {/* The application behind: one rack unit per lane. */}
+      {LANES.map((l) => (
+        <g key={l.row} className="server" transform={`translate(726 ${laneY(l.row)})`}>
+          <rect x="-26" y="-22" width="52" height="44" rx="8" />
+          <circle cx="-12" cy="0" r="3" />
+          <line x1="-2" y1="0" x2="14" y2="0" />
+        </g>
+      ))}
     </svg>
   );
 }
@@ -150,9 +250,13 @@ function Glyph({ name }: { name: "sun" | "moon" | "eye" | "eyeOff" | "alert" | "
 function message(t: (zh: string, en: string) => string, e: unknown): string {
   if (e instanceof ApiError) {
     if (e.status === 401) return t("用户名或密码不对，或账号已锁定。连续失败会锁定一段时间。", "The name or password was not accepted, or the account is locked. Repeated failures lock it for a while.");
-    if (e.status === 429) return t("尝试太频繁，请稍后再试。", "Too many attempts; try again shortly.");
+    // A paused second step answers the right password with 429 as well; the two are not told
+    // apart on the wire, so the text names both.
+    if (e.status === 429) return t(`尝试太频繁，或两步验证错误次数过多已暂停，${waitText(e.retryAfter, t)}再试；两步验证暂停也可请管理员解锁。`, `Too many attempts, or two-step verification is paused after too many wrong codes; try again ${waitText(e.retryAfter, t)}. An administrator can also unlock a paused second step.`);
     if (e.status === 428) return t("安全验证没有通过，请稍后再试。", "The security check did not pass; try again shortly.");
-    if (e.status === 503) return t("登录暂时不可用：控制面连不上账号库。", "Signing in is unavailable: the control plane cannot reach its account store.");
+    // The detail says why (no sign-in rules read yet, no account store, no key); it is shown
+    // as sent, with a retry when the server says when.
+    if (e.status === 503) return t(`登录暂时不可用：${e.message}${e.retryAfter !== undefined ? `。${waitText(e.retryAfter, t)}再点登录重试。` : "。请稍后重试，仍不行请联系管理员。"}`, `Signing in is unavailable: ${e.message}${e.retryAfter !== undefined ? `. Try again ${waitText(e.retryAfter, t)}.` : ". Try again later; if it persists, ask an administrator."}`);
     if (e.status === 0) return t("连不上控制面。", "The control plane cannot be reached.");
   }
   return t("登录失败，请稍后再试。", "Signing in failed; try again later.");
@@ -199,7 +303,21 @@ function SignIn({ onSignedIn }: { onSignedIn: (s: Session) => void }) {
   const [busy, setBusy] = useState(false);
   // Set once the server asks for a challenge after failures; the worker solves it.
   const [checking, setChecking] = useState(false);
+  const [second, setSecond] = useState<SecondStep | null>(null);
   const ok = name.trim() !== "" && password !== "" && password.length <= MAX_PASSWORD && !busy;
+  if (second) {
+    return (
+      <SecondStepForm
+        step={second}
+        name={name.trim()}
+        onSignedIn={onSignedIn}
+        onRestart={(why) => {
+          setSecond(null);
+          setError(why);
+        }}
+      />
+    );
+  }
   return (
     <form
       className="auth-form"
@@ -209,7 +327,11 @@ function SignIn({ onSignedIn }: { onSignedIn: (s: Session) => void }) {
         setBusy(true);
         setError(null);
         signIn(name.trim(), password, { solve: solveInWorker, onChallenge: () => setChecking(true) })
-          .then(onSignedIn)
+          .then((r) => {
+            setPassword("");
+            if ("secondStep" in r) setSecond(r.secondStep);
+            else onSignedIn(r);
+          })
           .catch((err: unknown) => {
             setPassword("");
             setError(message(t, err));
@@ -242,8 +364,8 @@ function SignIn({ onSignedIn }: { onSignedIn: (s: Session) => void }) {
   );
 }
 
-function Rule({ met, children }: { met: boolean; children: ReactNode }) {
-  return <li className={met ? "met" : ""}><span className="auth-rule-mark">{met ? <Glyph name="check" /> : null}</span>{children}</li>;
+function Rule({ met, wide = false, children }: { met: boolean; wide?: boolean; children: ReactNode }) {
+  return <li className={[met ? "met" : "", wide ? "wide" : ""].filter(Boolean).join(" ")}><span className="auth-rule-mark">{met ? <Glyph name="check" /> : null}</span>{children}</li>;
 }
 
 function ChangePassword({ session, onDone }: { session: Session; onDone: () => void }) {
@@ -256,13 +378,18 @@ function ChangePassword({ session, onDone }: { session: Session; onDone: () => v
   const [checking, setChecking] = useState(false);
   // The server counts bytes, so the page does too.
   const bytes = new TextEncoder().encode(next).length;
-  const long = bytes >= MIN_PASSWORD && bytes <= MAX_PASSWORD;
+  const rules = passwordRulesOf(session);
+  const min = rules.min;
+  const long = bytes >= min && bytes <= MAX_PASSWORD;
   const differs = next !== "" && next !== current;
-  const notName = next !== "" && next !== session.account.name;
+  const notName = next !== "" && !containsName(next, session.account.name);
+  useEffect(() => setError(null), [next, again]);
   const matches = next !== "" && next === again;
-  const ok = current !== "" && long && matches && differs && notName && !busy;
+  const classes = next !== "" && charClasses(next) >= rules.classes;
+  const classesRule = classesRuleText(rules.classes, t);
+  const ok = current !== "" && long && matches && differs && notName && classes && !busy;
   // Length only: no strength library is shipped, and the hint says so.
-  const level = bytes === 0 ? 0 : bytes < MIN_PASSWORD ? 1 : bytes < 16 ? 2 : bytes < 24 ? 3 : 4;
+  const level = bytes === 0 ? 0 : bytes < min ? 1 : bytes < min + 4 ? 2 : bytes < min + 12 ? 3 : 4;
   return (
     <form
       className="auth-form"
@@ -272,11 +399,11 @@ function ChangePassword({ session, onDone }: { session: Session; onDone: () => v
         setBusy(true);
         setError(null);
         changePassword(session.csrfToken, current, next, { solve: solveInWorker, onChallenge: () => setChecking(true) })
-          .then(() => onDone())
+          .then((s) => (s.account.mustEnrollTOTP ? location.reload() : onDone()))
           .catch((err: unknown) => {
-            // 403 also covers an expired session or CSRF token, so it does not blame the password alone.
-            if (err instanceof ApiError && err.status === 403) setError(t("没有改成：当前密码不对，或登录已过期（请刷新后重试）。", "Not changed: the current password is wrong, or the session has expired (reload and try again)."));
-            else if (err instanceof ApiError && err.status === 400) setError(t("新密码不符合要求：不能含用户名或 mxwaf，不能是常见词、键盘或字母连续、重复的字符，加上数字符号也不行。", "The new password is not accepted: it must not contain the name or mxwaf, and must not be a common word, a keyboard or alphabet run, or a repeat, digits and symbols around it or not."));
+            // 403 names its cause in the problem type: the password, a lock or a stale page.
+            // 400 names the broken rule in its reason.
+            if (err instanceof ApiError && (err.status === 403 || err.status === 400)) setError(passwordProblem(err, t, session.account.name));
             else setError(message(t, err));
           })
           .finally(() => {
@@ -310,15 +437,106 @@ function ChangePassword({ session, onDone }: { session: Session; onDone: () => v
       />
       <Password label={t("再输一次", "Again")} autoComplete="new-password" value={again} onChange={setAgain} />
       <ul className="auth-rules">
-        <Rule met={long}>{t("至少 12 个字符", "At least 12 characters")}</Rule>
+        <Rule met={long}>{t(`至少 ${min} 个字符`, `At least ${min} characters`)}</Rule>
         <Rule met={differs}>{t("与当前密码不同", "Not the current password")}</Rule>
-        <Rule met={notName}>{t("不是用户名", "Not the name")}</Rule>
+        <Rule met={notName}>{t("不含用户名和 mxwaf", "Neither the name nor mxwaf")}</Rule>
         <Rule met={matches}>{t("两次输入一致", "Both entries match")}</Rule>
+        {classesRule && <Rule met={classes} wide>{classesRule}</Rule>}
       </ul>
+      {!rules.allowWeak && <p className="auth-small">{t("服务端还会拒绝常见词、键盘或字母连续、重复的字符。", "The server also refuses common words, keyboard or alphabet runs and repeats.")}</p>}
       <button type="submit" className="auth-submit" disabled={!ok}>
         {busy && <span className="auth-spin small" />}
         {busy ? (checking ? t("正在进行安全验证…", "Running a security check…") : t("正在保存…", "Saving…")) : t("修改密码并进入", "Change and continue")}
       </button>
     </form>
+  );
+}
+
+// The second step of a sign-in: the token from the password's 202 and one code. Any answer but
+// a session spends the token, so a failure goes back to the password.
+function SecondStepForm({ step, name, onSignedIn, onRestart }: { step: SecondStep; name: string; onSignedIn: (s: Session) => void; onRestart: (why: string) => void }) {
+  const { t } = useLang();
+  const [recovery, setRecovery] = useState(false);
+  const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const canRecover = step.methods.includes("recovery");
+  const ok = !busy && (recovery ? value.trim().length >= 8 && value.length <= 64 : isCode(value));
+  return (
+    <form
+      className="auth-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!ok) return;
+        setBusy(true);
+        signInSecondStep(step.token, recovery ? { recoveryCode: value.trim() } : { code: codeOf(value) })
+          .then(onSignedIn)
+          .catch((err: unknown) => {
+            setBusy(false);
+            if (err instanceof ApiError && err.status === 429) onRestart(pausedText(err.retryAfter, t));
+            else if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 400)) {
+              onRestart(recovery ? t("恢复码不对或已用过。请重新输入密码登录。", "The recovery code is wrong or used. Sign in with the password again.") : t("验证码不对或已过期。请重新输入密码登录；连续错误会锁定。", "The code is wrong or expired. Sign in with the password again; repeated failures lock the account."));
+            } else onRestart(message(t, err));
+          });
+      }}
+    >
+      <ol className="auth-steps" aria-label={t("步骤", "Steps")}>
+        <li className="done"><span>1</span>{t("密码", "Password")}</li>
+        <li className="now"><span>2</span>{t("两步验证", "Two-step")}</li>
+        <li><span>3</span>{t("进入控制台", "Console")}</li>
+      </ol>
+      <header className="auth-head">
+        <h2>{recovery ? t("输入恢复码", "Enter a recovery code") : t("输入验证码", "Enter the code")}</h2>
+        <p>{recovery
+          ? t(`账号 ${name} 开启时保存的 10 个恢复码之一；用过就作废。`, `One of the 10 recovery codes kept when ${name} turned it on; each works once.`)
+          : t(`打开手机上的验证器应用，输入账号 ${name} 当前的 6 位数字。`, `Open the authenticator app and enter the current 6 digits for ${name}.`)}</p>
+      </header>
+      <label className="auth-field">
+        <span className="auth-label">{recovery ? t("恢复码", "Recovery code") : t("6 位验证码", "6-digit code")}</span>
+        <span className="auth-input">
+          <Glyph name="lock" />
+          <input
+            key={recovery ? "r" : "c"}
+            className="auth-code"
+            autoFocus
+            spellCheck={false}
+            inputMode={recovery ? "text" : "numeric"}
+            autoComplete={recovery ? "off" : "one-time-code"}
+            maxLength={recovery ? 64 : 8}
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+          />
+        </span>
+      </label>
+      <button type="submit" className="auth-submit" disabled={!ok}>
+        {busy && <span className="auth-spin small" />}
+        {busy ? t("正在验证…", "Checking…") : t("验证并登录", "Verify and sign in")}
+      </button>
+      {canRecover && (
+        <button type="button" className="auth-alt" onClick={() => { setRecovery(!recovery); setValue(""); }}>
+          {recovery ? t("改用验证码", "Use a code instead") : t("手机不在身边？用恢复码", "No phone? Use a recovery code")}
+        </button>
+      )}
+      <p className="auth-small">{t(`请在 ${timeOnly(step.expires)} 之前完成，过期需重新登录。`, `Finish before ${timeOnly(step.expires)}; after that, sign in again.`)}</p>
+    </form>
+  );
+}
+
+// Two-step verification required for every account and this one has none: the session may
+// only set it up.
+function Enroll({ session, onDone }: { session: Session; onDone: () => void }) {
+  const { t } = useLang();
+  return (
+    <div className="auth-form">
+      <ol className="auth-steps" aria-label={t("步骤", "Steps")}>
+        <li className="done"><span>1</span>{t("登录", "Sign in")}</li>
+        <li className="now"><span>2</span>{t("开启两步验证", "Two-step")}</li>
+        <li><span>3</span>{t("进入控制台", "Console")}</li>
+      </ol>
+      <header className="auth-head">
+        <h2>{t("先开启两步验证", "Set up two-step verification first")}</h2>
+        <p>{t(`管理员要求所有账号开启两步验证。账号 ${session.account.name} 开好之后才能使用控制台。`, `An administrator requires two-step verification for every account. ${session.account.name} can use the console once it is set up.`)}</p>
+      </header>
+      <TotpSetup csrf={session.csrfToken} onFinished={onDone} compact />
+    </div>
   );
 }

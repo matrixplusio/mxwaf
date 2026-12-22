@@ -171,6 +171,15 @@ func (t *StaticToken) Authenticate(_ context.Context, token string) (User, error
 // whoever can read the token file can read the configuration file too.
 type fileAuthz struct{}
 
-func (fileAuthz) Allowed(_ context.Context, u User, _ Attributes) (bool, error) {
-	return u.Name == fileUser.Name && len(u.Groups) == 0, nil
+// Allowed lets the static token and, on a host, any account read the
+// file's objects; writes are not decided here (see the /host paths).
+func (fileAuthz) Allowed(_ context.Context, u User, a Attributes) (bool, error) {
+	if u.token != nil {
+		// Either kind is let read alone here, as a viewer account reads:
+		// what asks more (the audit log, alerting) is an administrator's
+		// (review M-1). A write token's one write, the configuration file,
+		// is decided by hostConfigWriter, never here (review L-5).
+		return readVerb(a.Verb), nil
+	}
+	return u.Name == fileUser.Name && len(u.Groups) == 0 || u.account != nil && !u.account.Disabled, nil
 }

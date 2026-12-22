@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/matrixplusio/mxwaf/controlplane/sitelocation"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/matrixplusio/mxwaf/controlplane/appearance"
@@ -40,6 +42,9 @@ type Input struct {
 	// TrustedProxiesFrom says where Gateway.TrustedProxies came from, for
 	// display: "gateway" (its annotation), "platform", or "" for none.
 	TrustedProxiesFrom string
+	// Location is where the gateway's sites are, for the dashboard; it
+	// changes nothing that is built.
+	Location *sitelocation.Location
 	// Access are the access policies, resolved over the same attachments.
 	Access []policy.Policy[policy.AccessSpec]
 	// Rules are the rule files the WAF module loads. Required: without them
@@ -227,11 +232,16 @@ type Snapshot struct {
 	// from (Input.TrustedProxiesFrom).
 	TrustedProxies     []netip.Prefix
 	TrustedProxiesFrom string
+	Location           *sitelocation.Location
 	WAFPolicies        map[policy.ObjectRef]policy.WAFSpec
 	AccessPolicies     map[policy.ObjectRef]policy.AccessSpec
 	// AccessEntries is what the access rules of the routes kept cost, as
 	// the gateway's budget counts them.
 	AccessEntries int
+	// AppearanceLeftOut says the block page look was given but left out,
+	// the gateway's WAF configuration not being valid with it: set by
+	// whoever built again without it, to show where the look is not used.
+	AppearanceLeftOut bool
 }
 
 // ErrInconsistent is returned when the input contradicts itself. That is a
@@ -277,11 +287,12 @@ func Build(in Input) (*Snapshot, error) {
 	}
 
 	snap := &Snapshot{Gateway: in.Gateway.Name, Routes: map[string]Route{}, PolicyDiagnostics: diags, AccessDiagnostics: accessDiags, ReleaseProblem: releaseProblem,
-		Attachments: slices.Clone(in.Attachments), TrustedProxies: slices.Clone(in.Gateway.TrustedProxies), TrustedProxiesFrom: in.TrustedProxiesFrom}
+		Attachments: slices.Clone(in.Attachments), TrustedProxies: slices.Clone(in.Gateway.TrustedProxies), TrustedProxiesFrom: in.TrustedProxiesFrom, Location: in.Location}
 	// The gateway is copied before routes are marked unavailable: the
 	// caller's model must not change under it.
 	gw := in.Gateway
 	gw.WAF = &envoycfg.WAFFilter{Config: global}
+	gw.Look = in.Appearance
 	gw.Listeners = slices.Clone(in.Gateway.Listeners)
 	texts := map[string]string{}
 	for li := range gw.Listeners {

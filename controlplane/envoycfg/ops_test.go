@@ -2,16 +2,20 @@ package envoycfg
 
 import (
 	"crypto/elliptic"
+	tlsinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
 	"net/netip"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	rbaccfgv3 "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	tracev3 "github.com/envoyproxy/go-control-plane/envoy/config/trace/v3"
+	grpcalsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	streamv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
 	compressorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/compressor/v3"
 	proxyprotocolv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/proxy_protocol/v3"
@@ -466,5 +470,80 @@ func TestProxyPeersChecked(t *testing.T) {
 	g.Operations = &Operations{ProxyProtocolFrom: lbRanges}
 	if _, err := Generate(g); err == nil {
 		t.Error("ranges without the PROXY protocol accepted")
+	}
+}
+
+// A host's proxies send their entries to the control plane over the xDS
+// cluster, next to the stdout log when both are on, and only when asked.
+func TestAccessLogService(t *testing.T) {
+	if n := len(hcmOf(t, sample()).AccessLog); n != 0 {
+		t.Fatalf("access logs without the option: %d", n)
+	}
+	g := sample()
+	g.Operations = &Operations{AccessLog: true, AccessLogService: true}
+	hcm := hcmOf(t, g)
+	if len(hcm.AccessLog) != 2 || hcm.AccessLog[0].Name != stdoutAccessLogName || hcm.AccessLog[1].Name != grpcAccessLogName {
+		t.Fatalf("access logs %v", hcm.AccessLog)
+	}
+	cfg := &grpcalsv3.HttpGrpcAccessLogConfig{}
+	if err := hcm.AccessLog[1].GetTypedConfig().UnmarshalTo(cfg); err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.GetCommonConfig()
+	if c.GetGrpcService().GetEnvoyGrpc().GetClusterName() != "mxwaf-xds" || XDSClusterName != "mxwaf-xds" || c.GetLogName() != AccessLogName ||
+		c.GetTransportApiVersion() != corev3.ApiVersion_V3 || c.GetBufferFlushInterval().AsDuration() != time.Second || c.GetBufferSizeBytes().GetValue() == 0 {
+		t.Errorf("common config %v", c)
+	}
+	// Nothing beyond what Envoy sends by default: no header, no state.
+	if len(cfg.GetAdditionalRequestHeadersToLog())+len(cfg.GetAdditionalResponseHeadersToLog())+len(cfg.GetAdditionalResponseTrailersToLog())+
+		len(c.GetFilterStateObjectsToLog())+len(c.GetCustomTags()) != 0 {
+		t.Errorf("more is logged: %v", cfg)
+	}
+	// Alone, without stdout.
+	g.Operations = &Operations{AccessLogService: true}
+	if l := hcmOf(t, g).AccessLog; len(l) != 1 || l[0].Name != grpcAccessLogName {
+		t.Errorf("alone: %v", l)
+	}
+	// The headers the host's settings list, and nothing else.
+	g.Operations = &Operations{AccessLogService: true, AccessLogHeaders: []string{"x-tenant", "authorization"}}
+	cfg = &grpcalsv3.HttpGrpcAccessLogConfig{}
+	if err := hcmOf(t, g).AccessLog[0].GetTypedConfig().UnmarshalTo(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if h := cfg.GetAdditionalRequestHeadersToLog(); len(h) != 2 || h[0] != "x-tenant" || h[1] != "authorization" ||
+		len(cfg.GetAdditionalResponseHeadersToLog()) != 0 {
+		t.Errorf("headers %v", cfg)
+	}
+}
+
+// JA3 is hashed on TLS listeners only with the host's access log service.
+func TestJA3WithTheAccessLogService(t *testing.T) {
+	g := tlsSample(t)
+	inspector := func(g Gateway) *tlsinspectorv3.TlsInspector {
+		t.Helper()
+		snap, err := Generate(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range snap.Listeners {
+			for _, f := range l.GetListenerFilters() {
+				if f.GetName() == tlsInspectorName {
+					var ti tlsinspectorv3.TlsInspector
+					if err := f.GetTypedConfig().UnmarshalTo(&ti); err != nil {
+						t.Fatal(err)
+					}
+					return &ti
+				}
+			}
+		}
+		t.Fatal("no TLS inspector")
+		return nil
+	}
+	if inspector(g).GetEnableJa3Fingerprinting().GetValue() {
+		t.Error("JA3 without the access log service")
+	}
+	g.Operations = &Operations{AccessLogService: true}
+	if !inspector(g).GetEnableJa3Fingerprinting().GetValue() {
+		t.Error("no JA3 with the access log service")
 	}
 }

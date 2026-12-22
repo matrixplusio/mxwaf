@@ -88,6 +88,15 @@ jobs:
       - run: ./scripts/fetch-crs.sh
       - run: docker build -f deploy/Dockerfile --build-arg VERSION="$(cat VERSION)" --build-context crs=third_party/coreruleset -t mxwaf-gateway:ci .
       - run: docker build --build-arg VERSION="$(cat VERSION)" --build-context repo=. -t mxwaf-controlplane:ci controlplane
+      # The host packages take Envoy and the module from this image, so they
+      # must start on the oldest supported system (Rocky 9, glibc 2.34).
+      - name: glibc 2.34 is enough for the gateway's binaries
+        run: |
+          id=$(docker create mxwaf-gateway:ci)
+          docker cp "$id":/usr/local/bin/envoy "$RUNNER_TEMP/envoy"
+          docker cp "$id":/usr/local/lib/mxwaf/libmxwaf.so "$RUNNER_TEMP/libmxwaf.so"
+          docker rm "$id"
+          scripts/check-glibc.sh 2.34 "$RUNNER_TEMP/envoy" "$RUNNER_TEMP/libmxwaf.so"
 
   # The local dictionary of real names is not in the repository, so that part
   # of the scan runs in the local hooks only.

@@ -638,6 +638,76 @@ subjects:
     name: {{ include "mxwaf.cp" . }}
     namespace: {{ .Release.Namespace }}
 ---
+# The sign-in rules (docs/design/ui-accounts.md, section 6c): session
+# lifetimes, sessions per account, the lock after failures, the limit per
+# source, the shortest password, two-step verification for every account,
+# which global administrator accounts change through the management API.
+# Made here empty, its data the control plane's, kept on upgrades, uninstall
+# and rollbacks like the defaults. Missing or not valid, the stricter of the
+# built-in rules and the last ones read are in effect.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mxwaf.cp" . }}-login-security
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "mxwaf.cp" . }}-login-security
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-login-security" (include "mxwaf.cp" .) | quote }}]
+    verbs: ["get", "list", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "mxwaf.cp" . }}-login-security
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "mxwaf.cp" . }}-login-security
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mxwaf.cp" . }}
+    namespace: {{ .Release.Namespace }}
+---
+{{- /* The key two-step verification secrets are sealed with: generated
+once, kept across upgrades and uninstalls, never in values. Lost or
+replaced, every account using two-step verification cannot sign in until
+its two-step verification is reset. */}}
+{{- $totpSecret := $api.ui.totpKeySecret | default (printf "%s-totp-key" (include "mxwaf.cp" .)) }}
+{{- if not $api.ui.totpKeySecret }}
+{{- if not (lookup "v1" "Namespace" "" "kube-system") }}
+{{- fail "controlplane.api.ui.totpKeySecret is required when rendering without a cluster: a generated key would change each time and be in the output" }}
+{{- end }}
+{{- $oldKey := lookup "v1" "Secret" .Release.Namespace $totpSecret }}
+{{- $totpKey := randBytes 32 }}
+{{- if and $oldKey $oldKey.data (hasKey $oldKey.data "key") }}{{- $totpKey = index $oldKey.data "key" | b64dec }}{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $totpSecret }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "mxwaf.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false
+type: Opaque
+stringData:
+  key: {{ $totpKey | quote }}
+---
+{{- end }}
 {{- /* The first administrator's password: generated once, kept across
 upgrades and uninstalls, never in values. Used only while there is no
 account, and changed at the first sign-in. */}}
@@ -819,6 +889,8 @@ spec:
             - --ui-account-dsn-file=/etc/mxwaf/ui-db/ui-dsn
             - --ui-admin-password-file=/etc/mxwaf/ui-admin/password
             - --ui-state-configmap={{ include "mxwaf.cp" . }}-ui-state
+            - --login-security-configmap={{ include "mxwaf.cp" . }}-login-security
+            - --totp-key-file=/etc/mxwaf/totp/key
             - --audit-retention={{ $api.ui.auditRetention | default "4320h" }}
             - --audit-max-rows={{ int64 ($api.ui.auditMaxRows | default 1000000) }}
             - --audit-max-refused-rows={{ int64 ($api.ui.auditMaxRefusedRows | default 100000) }}
@@ -894,6 +966,7 @@ spec:
             {{- if $api.ui.enabled }}
             - { name: ui-db, mountPath: /etc/mxwaf/ui-db, readOnly: true }
             - { name: ui-admin, mountPath: /etc/mxwaf/ui-admin, readOnly: true }
+            - { name: totp-key, mountPath: /etc/mxwaf/totp, readOnly: true }
             {{- end }}
             {{- end }}
             {{- with .Values.controlplane.extraVolumeMounts }}{{ toYaml . | nindent 12 }}{{ end }}
@@ -935,6 +1008,14 @@ spec:
             secretName: {{ $api.ui.adminSecret | default (printf "%s-ui-admin" (include "mxwaf.cp" .)) | quote }}
             defaultMode: 288
             items: [{ key: password, path: password }]
+        # Optional: without it two-step verification is unavailable, and
+        # accounts without it still sign in.
+        - name: totp-key
+          secret:
+            secretName: {{ $api.ui.totpKeySecret | default (printf "%s-totp-key" (include "mxwaf.cp" .)) | quote }}
+            defaultMode: 288
+            optional: true
+            items: [{ key: key, path: key }]
         {{- end }}
         {{- end }}
         {{- with .Values.controlplane.extraVolumes }}{{ toYaml . | nindent 8 }}{{ end }}

@@ -875,7 +875,7 @@ func (s *server) trafficRegions(w http.ResponseWriter, r *http.Request, q *traff
 	if kind == "blocked" {
 		reg = &h.Regions.Blocked
 	}
-	items, unknown, unresolved := traffic.ScopeRegions(reg, country)
+	items, unknown, unresolved, internal := traffic.ScopeRegions(reg, country)
 	if !q.state.Regions {
 		// No mmdb: nothing could be placed, whatever the rows say.
 		items = []traffic.RegionItem{}
@@ -883,7 +883,7 @@ func (s *server) trafficRegions(w http.ResponseWriter, r *http.Request, q *traff
 	s.markRange(q, sf, st)
 	writeJSON(w, http.StatusOK, map[string]any{"kind": kind, "scope": scope, "available": q.state.Regions, "sketchFrom": q.fmt(sf), "sketchTo": q.fmt(st),
 		"estimate": true, "items": items[:min(len(items), traffic.MaxRegionCodes)], "unknown": unknown, "unresolved": unresolved,
-		"coverage": q.coverageBody(cov, partsMissing), "incomplete": q.incompleteList()})
+		"internal": internal, "coverage": q.coverageBody(cov, partsMissing), "incomplete": q.incompleteList()})
 }
 
 func (s *server) trafficRate(w http.ResponseWriter, r *http.Request, q *trafficReq) {

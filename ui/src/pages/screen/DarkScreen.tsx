@@ -11,8 +11,9 @@ import { useTick } from "../stats/common.tsx";
 import { bucketize, categoryOf, distinct, rank } from "../stats/data.ts";
 import { go, RankList, RingLegend, Trend } from "../stats/widgets.tsx";
 import "../stats/stats.css";
-import { Freshness, PartialEmpty, PartialMark, Placeholder, ScopeNote, useWallBlocked, useWallTraffic, type ScreenState } from "./parts.tsx";
+import { Freshness, PartialEmpty, PartialMark, Placeholder, ScopeNote, useTrafficOff, useWallBlocked, useWallTraffic, type ScreenState } from "./parts.tsx";
 import "./screen.css";
+import { dateTime } from "../../lib/time.ts";
 
 // The dark wall: big totals across the top, sources and gateways on the left, the hourly
 // trend and attack types in the middle, the live stream on the right.
@@ -30,7 +31,7 @@ export function DarkScreen({ title, tools, state }: { title: string; tools: Reac
   }, [now]);
   // Requests since midnight and the rate from traffic statistics; "—" where they are off.
   const traffic = useWallTraffic(data?.namespaces, midnight, 24);
-  const off = t("流量统计没有开启（controlplane.traffic.enabled）", "Traffic statistics are off (controlplane.traffic.enabled)");
+  const { off, na } = useTrafficOff();
 
   const ev = useMemo(() => data?.events ?? [], [data]);
   const capped = data?.capped ?? false;
@@ -87,7 +88,7 @@ export function DarkScreen({ title, tools, state }: { title: string; tools: Reac
       <section className="big">
         <div className="panel">
           <span className="l" title={traffic.on ? undefined : off}><I name="pulse" />{t("今日请求", "Requests today")}</span>
-          <b>{traffic.summary ? <>{traffic.summary.partial && "≥"}<CountUp value={traffic.summary.requests} format={whole} /></> : dash}</b>
+          <b>{traffic.summary ? <>{traffic.summary.partial && "≥"}<CountUp value={traffic.summary.requests} format={whole} /></> : na}</b>
         </div>
         <div className="panel bad" title={capped ? t("只统计了已加载的事件", "Counted over the loaded events only") : undefined}>
           <span className="l"><I name="shield" />{t("今日拦截", "Blocked today")}{partial && <PartialMark />}</span>
@@ -99,7 +100,7 @@ export function DarkScreen({ title, tools, state }: { title: string; tools: Reac
         </div>
         <div className="panel">
           <span className="l" title={traffic.on ? t("约晚 5–10 秒", "About 5–10 s behind") : off}><I name="gauge" />{t("实时 QPS", "Live QPS")}</span>
-          <b>{traffic.rate?.current != null ? <CountUp value={traffic.rate.current} format={whole} /> : dash}</b>
+          <b>{traffic.rate?.current != null ? <CountUp value={traffic.rate.current} format={whole} /> : na}</b>
         </div>
         <div className="panel">
           <span className="l"><I name="server" />{t("防护应用 · 网关", "Applications · Gateways")}{data?.routesPartial && <PartialMark />}</span>
@@ -198,7 +199,7 @@ export function DarkScreen({ title, tools, state }: { title: string; tools: Reac
                   ) : (
                     <div className="stream">
                       {stream.map((e) => (
-                        <a key={`${e.request_id}-${e.time}`} href={log} className={fresh.has(e.request_id) ? "new" : undefined} title={new Date(e.time).toLocaleString()}>
+                        <a key={`${e.request_id}-${e.time}`} href={log} className={fresh.has(e.request_id) ? "new" : undefined} title={dateTime(e.time)}>
                           <span className="mono faint">{new Date(e.time).toLocaleTimeString(lang === "zh" ? "zh-CN" : "en-GB", { hour12: false })}</span>
                           <Badge tone="bad">{label(categoryOf(e))}</Badge>
                           <span className="who">

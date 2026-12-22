@@ -44,6 +44,7 @@ COPY crates crates
 # The rule set at the paths the gateway has it, so that the inventory names
 # those paths and their digests.
 COPY --from=crs crs-setup.conf.example /etc/mxwaf/crs/crs-setup.conf
+COPY deploy/crs/mxwaf-setup.conf /etc/mxwaf/crs/mxwaf-setup.conf
 COPY --from=crs rules /etc/mxwaf/crs/rules
 COPY deploy/crs/mxwaf-defaults.conf /etc/mxwaf/crs/mxwaf-defaults.conf
 # The target directory is a cache shared by every build, and cargo decides
@@ -58,7 +59,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo build --release --locked -p mxwaf-envoy-module -p mxwaf-rules -p mxwaf-probe \
     && cp target/release/libmxwaf_envoy_module.so /libmxwaf.so \
     && cp target/release/mxwaf-probe /mxwaf-probe \
-    && target/release/mxwaf-rules inventory /etc/mxwaf/crs/crs-setup.conf /etc/mxwaf/crs/rules /etc/mxwaf/crs/mxwaf-defaults.conf > /inventory.json \
+    && target/release/mxwaf-rules inventory /etc/mxwaf/crs/crs-setup.conf /etc/mxwaf/crs/mxwaf-setup.conf /etc/mxwaf/crs/rules /etc/mxwaf/crs/mxwaf-defaults.conf > /inventory.json \
     && target/release/mxwaf-rules inventory /etc/mxwaf/crs/crs-setup.conf /etc/mxwaf/crs/rules > /inventory-crs-only.json
 
 FROM ${ENVOY_IMAGE} AS gateway
@@ -69,11 +70,13 @@ COPY --from=build /libmxwaf.so /usr/local/lib/mxwaf/libmxwaf.so
 COPY --from=build /mxwaf-probe /usr/local/bin/mxwaf-probe
 # Only what a configuration loads, and the licence it comes under.
 COPY --from=crs crs-setup.conf.example /etc/mxwaf/crs/crs-setup.conf
+COPY deploy/crs/mxwaf-setup.conf /etc/mxwaf/crs/mxwaf-setup.conf
 COPY --from=crs rules /etc/mxwaf/crs/rules
 COPY --from=crs LICENSE /etc/mxwaf/crs/LICENSE
 # What those rules are, for whoever writes policies (docs/design/rule-inventory.md).
 # Two inventories, one per layout a configuration loads: the default, with
-# the cookie exclusions after the rule set, and the rule set alone. A
+# mxwaf's setup before the rule set and the cookie exclusions after it,
+# and the rule set alone. A
 # consumer takes the one whose sources match its `rules` lines exactly.
 COPY --from=build /inventory.json /etc/mxwaf/crs/inventory.json
 COPY --from=build /inventory-crs-only.json /etc/mxwaf/crs/inventory-crs-only.json

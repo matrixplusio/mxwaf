@@ -100,17 +100,18 @@ func TestDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inv.Rules) < 600 || len(inv.Sources) != 3 {
+	if len(inv.Rules) < 600 || len(inv.Sources) != 4 {
 		t.Fatalf("%d rules, %d sources", len(inv.Rules), len(inv.Sources))
 	}
 	for id, want := range map[int64]bool{
-		942100: true,  // libinjection SQL injection
-		951100: true,  // a response detection rule
-		949110: false, // turns the score into a block
-		901001: false, // checks that the set-up file was loaded
-		920539: false, // steers processing
-		921180: false, // keeps the rule set's state
-		901350: false, // reads unparsed bodies as forms
+		942100:  true,  // libinjection SQL injection
+		951100:  true,  // a response detection rule
+		949110:  false, // turns the score into a block
+		901001:  false, // checks that the set-up file was loaded
+		920539:  false, // steers processing
+		921180:  false, // keeps the rule set's state
+		901350:  false, // reads unparsed bodies as forms
+		4200000: false, // mxwaf-setup.conf: the methods 911100 accepts
 	} {
 		if ok, why := inv.Excludable(id); ok != want {
 			t.Errorf("%d: %v %s", id, ok, why)

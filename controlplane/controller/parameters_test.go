@@ -380,13 +380,23 @@ func TestClassHTTPReachesTheSnapshot(t *testing.T) {
 	good.Data["errorPage.503.html"] = "<p>later</p>"
 	r, _ := withParameters(t, ref("", "ConfigMap", "mxwaf-system", "listed"), good)
 	hcm := listenerHCM(t, r)
-	if !hcm.HttpProtocolOptions.AcceptHttp_10 || hcm.LocalReplyConfig == nil || len(hcm.LocalReplyConfig.Mappers) != 1 {
+	// The class's page is there; the access refusal, default site and
+	// default error pages around it are not counted here.
+	classPage := func(hcm *hcmv3.HttpConnectionManager) bool {
+		for _, m := range hcm.GetLocalReplyConfig().GetMappers() {
+			if m.GetBody().GetInlineString() == "<p>later</p>" {
+				return true
+			}
+		}
+		return false
+	}
+	if !hcm.HttpProtocolOptions.AcceptHttp_10 || !classPage(hcm) {
 		t.Errorf("class HTTP not applied: %v %v", hcm.HttpProtocolOptions, hcm.LocalReplyConfig)
 	}
 
 	bad := paramsMap("listed", `{"http":{"extraMethods":["TRACE"],"http10":true}}`)
 	r, _ = withParameters(t, ref("", "ConfigMap", "mxwaf-system", "listed"), bad)
-	if hcm := listenerHCM(t, r); hcm.HttpProtocolOptions.AcceptHttp_10 || hcm.LocalReplyConfig != nil {
+	if hcm := listenerHCM(t, r); hcm.HttpProtocolOptions.AcceptHttp_10 || classPage(hcm) {
 		t.Errorf("unusable parameters widened the gateway: %v", hcm.HttpProtocolOptions)
 	}
 }

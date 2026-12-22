@@ -2,7 +2,7 @@ import { Button, Input, Select, Table, Tooltip } from "@arco-design/web-react";
 import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { Sparkline } from "../../components/charts.tsx";
 import { I } from "../../components/icons.tsx";
-import { Async, Empty, Guide, NotEnabled, PageTabs, Panel } from "../../components/ui.tsx";
+import { Async, Empty, Guide, NotEnabled, PageTabs, Panel, Tip } from "../../components/ui.tsx";
 import type { Loaded } from "../../lib/app.tsx";
 import type { Page, ReasonCount, WafEvent } from "../../api/types.ts";
 import { compact, eventsToCsv, splitByConfig } from "../../lib/events.ts";
@@ -42,6 +42,7 @@ import {
   type Chip,
 } from "./overview.tsx";
 import { Passes, PassesGuide } from "./Passes.tsx";
+import { RequestIdBox, RequestLookup } from "./RequestLookup.tsx";
 import { AttackArt } from "../../components/art/AttackArt.tsx";
 import "./attack.css";
 
@@ -49,10 +50,16 @@ type AttackTab = "events" | "log" | "passes";
 
 // The shell remounts the page on every hash change, so a filter handed from the
 // aggregation to the log tab travels here rather than in component state or the URL.
-let handoff: { client?: string; route?: string } | null = null;
+let handoff: { client?: string; route?: string; rid?: string } | null = null;
 
 function openLog(client?: string, route?: string) {
   handoff = { client, route };
+  location.hash = href.attack("log");
+}
+
+// The access log's link to the events of one request: the log tab, looked up by its ID.
+export function openRequestEvents(rid: string) {
+  handoff = { rid };
   location.hash = href.attack("log");
 }
 
@@ -279,8 +286,8 @@ function Aggregation({ since }: { since: string }) {
             <Incomplete reasons={more.incomplete} />
             <FilterChips chips={pick.chips} onClearAll={pick.clear} />
             <div className="atk-note">
-              <I name="info" />
-              <span>{t(`按已加载的 ${items.length} 条拦截与本来会拦的事件聚合；加载更多后次数和时间会变。趋势线是这段时间内每${pick.buckets.size === 300_000 ? " 5 分钟" : pick.buckets.size === 3_600_000 ? "小时" : " 6 小时"}的次数。`, `Grouped over the ${items.length} blocked and would-block events loaded; loading more changes counts and times. The trend line counts per ${pick.buckets.size === 300_000 ? "5 minutes" : pick.buckets.size === 3_600_000 ? "hour" : "6 hours"} over the period.`)}</span>
+              <span>{t(`按已加载的 ${items.length} 条聚合`, `Grouped over the ${items.length} loaded`)}</span>
+              <Tip>{t(`按已加载的 ${items.length} 条拦截与本来会拦的事件聚合；加载更多后次数和时间会变。趋势线是这段时间内每${pick.buckets.size === 300_000 ? " 5 分钟" : pick.buckets.size === 3_600_000 ? "小时" : " 6 小时"}的次数。`, `Grouped over the ${items.length} blocked and would-block events loaded; loading more changes counts and times. The trend line counts per ${pick.buckets.size === 300_000 ? "5 minutes" : pick.buckets.size === 3_600_000 ? "hour" : "6 hours"} over the period.`)}</Tip>
             </div>
             {rows.length === 0 ? (
               <Empty kind={pick.chips.length ? "filter" : more.next ? "records" : "quiet"}>{pick.chips.length ? t("筛选后没有攻击。", "Nothing matches the filters.") : more.next ? t("已加载的部分里没有攻击，后面还有没加载的。", "Nothing in what is loaded, and more is not loaded yet.") : t("这段时间没有攻击。", "No attacks in this period.")}</Empty>
@@ -368,6 +375,8 @@ function AttackLog({ since }: { since: string }) {
   const [route, setRoute] = useState(init.route ?? "");
   const [every, setEvery] = useState<number>(0);
   const [open, setOpen] = useState<WafEvent | null>(null);
+  // A request ID looked up on the server, set on Enter; while set, it replaces the list.
+  const [rid, setRid] = useState(init.rid ?? "");
   // Decisions that blocked or flagged only: passes without a judgement, and
   // requests the module refused (size, lists), are listed under passes.
   // The application filter goes to the server: filtering loaded events by route would hide
@@ -401,8 +410,10 @@ function AttackLog({ since }: { since: string }) {
 
   return (
     <>
-      <Async state={state} rows={6}>{() => <Charts pick={pick} more={more} />}</Async>
+      {!rid && <Async state={state} rows={6}>{() => <Charts pick={pick} more={more} />}</Async>}
       <div className="panel">
+        <RequestIdBox rid={rid} onFind={setRid} back={t("返回攻击日志", "Back to the log")} />
+        {rid ? <RequestLookup key={rid} rid={rid} /> : <>
         <div className="atk-filters">
           <Input size="small" allowClear style={{ width: 180 }} prefix={<I name="search" />} placeholder={t("源 IP", "Source IP")} value={client} onChange={(v) => setClient(v.trim())} />
           <Select size="small" style={{ width: 160 }} value={route} onChange={(v: string) => setRoute(v ?? "")} showSearch
@@ -470,6 +481,7 @@ function AttackLog({ since }: { since: string }) {
           )}
         </Async>
         {open && <EventDrawer event={open} related={items} onPick={setOpen} onClose={() => setOpen(null)} onClient={(ip) => { setClient(ip); setOpen(null); }} />}
+        </>}
       </div>
     </>
   );

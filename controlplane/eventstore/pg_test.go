@@ -151,6 +151,21 @@ func TestWriteAndQuery(t *testing.T) {
 	if seen != 9 {
 		t.Errorf("paged %d", seen)
 	}
+	// A request id narrows within the scope: "r" is also on the forged
+	// gateway's, another namespace's and the unattributed events.
+	q = base
+	q.RequestID = "r"
+	if byID, err := r.ListEvents(ctx, q); err != nil || len(byID) != 6 {
+		t.Errorf("request id r: %d %v", len(byID), err)
+	}
+	q.RequestID = "r1"
+	if byID, err := r.ListEvents(ctx, q); err != nil || len(byID) != 1 || byID[0].RequestID != "r1" {
+		t.Errorf("request id r1: %+v %v", byID, err)
+	}
+	q.Namespace = "other"
+	if byID, err := r.ListEvents(ctx, q); err != nil || len(byID) != 0 {
+		t.Errorf("request id r1 in other: %+v %v", byID, err)
+	}
 	// Blocked leaves out the decisions that let a request through.
 	q = base
 	q.Kind = KindBlocked
@@ -366,7 +381,7 @@ func TestQueryValuesAreNotSQL(t *testing.T) {
 	runUntilWritten(t, s, m, []*Row{row})
 	base := Query{Gateways: []string{"infra.edge"}, Since: now.Add(-time.Minute), Until: now.Add(time.Minute), Limit: 10}
 	for _, inj := range []string{"' OR '1'='1", "shop'; DROP TABLE events;--", `x") OR ("1"="1`} {
-		for name, q := range map[string]Query{"namespace": {Namespace: inj}, "route": {Route: inj}, "reason": {Reason: inj}} {
+		for name, q := range map[string]Query{"namespace": {Namespace: inj}, "route": {Route: inj}, "reason": {Reason: inj}, "request id": {RequestID: inj}} {
 			q.Gateways, q.Since, q.Until, q.Limit = base.Gateways, base.Since, base.Until, base.Limit
 			if got, err := r.ListEvents(ctx, q); err != nil || len(got) != 0 {
 				t.Errorf("%s %q: %d %v", name, inj, len(got), err)
@@ -466,6 +481,32 @@ func TestMaintain(t *testing.T) {
 	}
 	if s.Full() || !s.passesStopped.Load() || s.noRoomReason(false) == "" || s.noRoomReason(true) != "" {
 		t.Errorf("full %v passes stopped %v", s.Full(), s.passesStopped.Load())
+	}
+	// A host's retention setting: one that cannot be read drops nothing,
+	// one set replaces the flag at the next round.
+	s.opts.MaxBytes, s.opts.PassesStopAt = 1<<40, 0
+	mk(old)
+	var heard []time.Duration
+	s.opts.OnRetention = func(d time.Duration) { heard = append(heard, d) }
+	s.opts.RetentionNow = func() (time.Duration, bool) { return -1, false }
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(old) || !exists(recent) {
+		t.Error("an unreadable setting dropped a partition")
+	}
+	if len(heard) != 0 {
+		t.Errorf("an unreadable setting was passed on: %v", heard)
+	}
+	s.opts.RetentionNow = func() (time.Duration, bool) { return 2 * time.Hour, true }
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if exists(old) || exists(recent) || !exists(now) {
+		t.Errorf("set to 2h: old %v recent %v now %v", exists(old), exists(recent), exists(now))
+	}
+	if len(heard) != 1 || heard[0] != 2*time.Hour {
+		t.Errorf("the retention in effect was not passed on: %v", heard)
 	}
 }
 
@@ -604,5 +645,46 @@ func TestSizeLimitStopsShortOfAFullDisk(t *testing.T) {
 	row.Time = time.Now().UTC()
 	if err := s.copyRows(ctx, batch[:1]); err != nil {
 		t.Errorf("not writing after retention: %v", err)
+	}
+}
+
+// The access log's join: blocked or flagged decisions of the ids named, of
+// the gateways given and within the range alone.
+func TestRequestDecisions(t *testing.T) {
+	s, r, _ := testStores(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	var rows []*Row
+	for _, x := range []struct{ id, gw, outcome string }{{"a1", "edge", "blocked"}, {"a2", "edge", "allowed"}, {"a3", "other", "blocked"}, {"a4", "edge", "flagged"}} {
+		raw := fmt.Appendf(nil, `{"version":1,"type":"decision","time":%q,"request_id":%q,"client":"192.0.2.1","method":"GET","host":"h","path":"/","namespace":"","route":"web","outcome":%q,"verdict_status":403,"signals":[{"id":"942100","layer":"rules","category":"sqli","data":"secret"}]}`,
+			now.Format(time.RFC3339Nano), x.id, x.outcome)
+		row, err := Parse(raw, x.gw, now, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, row)
+	}
+	if err := s.copyRows(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.RequestDecisions(ctx, []string{"edge"}, []string{"a1", "a2", "a3", "a4", "zz"}, now.Add(-time.Minute), now.Add(time.Minute), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]string{}
+	for _, e := range got {
+		ids[e.RequestID] = e.Outcome
+		if len(e.Signals) != 1 || e.Signals[0].ID != "942100" || e.Signals[0].Category != "sqli" {
+			t.Errorf("signals %+v", e.Signals)
+		}
+	}
+	if len(ids) != 2 || ids["a1"] != "blocked" || ids["a4"] != "flagged" {
+		t.Errorf("%v", ids)
+	}
+	if got, err := r.RequestDecisions(ctx, []string{"edge"}, []string{"a1"}, now.Add(time.Minute), now.Add(2*time.Minute), 100); err != nil || len(got) != 0 {
+		t.Errorf("outside the range: %v %v", got, err)
+	}
+	if got, err := r.RequestDecisions(ctx, nil, []string{"a1"}, now.Add(-time.Minute), now.Add(time.Minute), 100); err != nil || len(got) != 0 {
+		t.Errorf("no gateway: %v %v", got, err)
 	}
 }

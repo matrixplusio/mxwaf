@@ -6,10 +6,12 @@ export const TABS = {
   app: ["basic", "paths", "events", "advanced"],
   attack: ["events", "log", "passes"],
   acl: ["rules", "lists", "groups"],
-  settings: ["accounts", "protection", "defaults", "quota", "pages", "alerting", "audit", "retention", "certificates", "system", "api"],
+  // The host edition's configuration file: sites, uploaded certificates, kept versions.
+  host: ["sites", "files", "history"],
+  settings: ["accounts", "protection", "defaults", "quota", "pages", "alerting", "audit", "retention", "certificates", "system", "api", "traffic"],
 } as const;
 
-type Tab<K extends keyof typeof TABS> = (typeof TABS)[K][number];
+export type Tab<K extends keyof typeof TABS> = (typeof TABS)[K][number];
 
 export type View =
   | { page: "stats"; tab: Tab<"stats"> }
@@ -25,8 +27,10 @@ export type View =
   | { page: "captcha" }
   | { page: "auth" }
   | { page: "gateways" }
+  | { page: "access-log" }
   | { page: "gateway"; namespace: string; name: string }
   | { page: "settings"; tab: Tab<"settings"> }
+  | { page: "host"; tab: Tab<"host"> }
   | { page: "policy"; kind: "waf" | "access"; namespace: string; name: string }
   | { page: "policy-new"; kind: "waf" | "access"; namespace: string };
 
@@ -44,7 +48,7 @@ function tab<K extends keyof typeof TABS>(k: K, v: string | undefined): Tab<K> {
 }
 
 const HOME: View = { page: "stats", tab: "traffic" };
-const SIMPLE = ["screen", "apps", "semantic", "rules", "rate", "room", "captcha", "auth", "gateways"] as const;
+const SIMPLE = ["screen", "apps", "semantic", "rules", "rate", "room", "captcha", "auth", "gateways", "access-log"] as const;
 
 // Unknown or malformed hashes land on the statistics rather than throwing while rendering.
 export function parseHash(hash: string): View {
@@ -57,6 +61,7 @@ export function parseHash(hash: string): View {
   if (a === "attack" && n <= 2) return { page: "attack", tab: tab("attack", b) };
   if (a === "acl" && n <= 2) return { page: "acl", tab: tab("acl", b) };
   if (a === "settings" && n <= 2) return { page: "settings", tab: tab("settings", b) };
+  if (a === "host" && n <= 2) return { page: "host", tab: tab("host", b) };
   // A namespace segment that is not a namespace's name goes nowhere: it would be a path in API
   // calls, and the namespace remembered.
   if ((a === "apps" || a === "routes" || a === "gateways" || a === "policies") && [b, c].some((s, i) => (a === "policies" ? i === 1 : i === 0) && s !== undefined && !isNamespace(s))) return HOME;
@@ -90,7 +95,9 @@ export const href = {
   captcha: "#/captcha",
   auth: "#/auth",
   gateways: "#/gateways",
+  accessLog: "#/access-log",
   gateway: (ns: string, name: string) => `#/gateways/${seg(ns)}/${seg(name)}`,
+  host: (t: Tab<"host"> = "sites") => (t === "sites" ? "#/host" : `#/host/${t}`),
   settings: (t: Tab<"settings"> = "accounts") => (t === "accounts" ? "#/settings" : `#/settings/${t}`),
   policy: (kind: string, ns: string, name: string) => `#/policies/${kind}/${seg(ns)}/${seg(name)}`,
   policyNew: (kind: string, ns: string) => `#/policies/${kind}/${seg(ns)}`,

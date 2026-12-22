@@ -73,15 +73,19 @@ fn the_core_rule_set_inventory() {
         sqli.contains("\"releases\":[\"sqli\"],\"agrees\":[\"sqli\"]"),
         "{sqli}"
     );
-    // Log4Shell is filed under remote code execution: excluding it releases
-    // command findings, and its match agrees with template findings too.
+    // Log4Shell is tagged for remote code execution, but its id is in the
+    // template category: excluding it releases template findings, by id,
+    // and its match agrees with both kinds, by tag.
     let log4shell = rule_line(&inventory, 944_150);
     assert!(
         log4shell.contains(
-            "\"releases\":[\"command-injection\"],\"agrees\":[\"command-injection\",\"template-injection\"]"
+            "\"releases\":[\"template-injection\"],\"agrees\":[\"command-injection\",\"template-injection\"]"
         ),
         "{log4shell}"
     );
+    // Tagged for remote code execution too, a Java rule: releases nothing.
+    let java = rule_line(&inventory, 944_110);
+    assert!(java.contains("\"releases\":[]"), "{java}");
     // The rule that adds up the score and blocks.
     let evaluation = rule_line(&inventory, 949_110);
     assert!(evaluation.contains("\"blocks\":true"), "{evaluation}");
@@ -99,24 +103,29 @@ fn a_rule_the_files_remove_does_nothing() {
     let file = dir.join("one.conf");
     std::fs::write(
         &file,
-        "SecRule ARGS \"@rx x\" \"id:1,phase:2,deny,tag:'attack-sqli'\"\n\
-         SecRule ARGS \"@rx x\" \"id:2,phase:2,pass,nolog,tag:'attack-sqli'\"\n\
-         SecRuleRemoveById 1\n",
+        "SecRule ARGS \"@rx x\" \"id:942901,phase:2,deny,tag:'attack-sqli'\"\n\
+         SecRule ARGS \"@rx x\" \"id:942902,phase:2,pass,nolog,tag:'attack-sqli'\"\n\
+         SecRule ARGS \"@rx x\" \"id:3,phase:2,pass,nolog,tag:'attack-sqli'\"\n\
+         SecRuleRemoveById 942901\n",
     )
     .expect("written");
     let inventory = mxwaf_rules::inventory(&[file.as_path()]).expect("loads");
     std::fs::remove_dir_all(&dir).expect("removed");
-    let removed = rule_line(&inventory, 1);
+    let removed = rule_line(&inventory, 942_901);
     assert!(
         removed.contains("\"blocks\":false,\"control\":false,\"steers\":false,\"removed\":true,\"releases\":[],\"agrees\":[]"),
         "{removed}"
     );
     // Not logged: excluding it releases, but its match agrees with nothing.
-    let quiet = rule_line(&inventory, 2);
+    let quiet = rule_line(&inventory, 942_902);
     assert!(
         quiet.contains("\"releases\":[\"sqli\"],\"agrees\":[]"),
         "{quiet}"
     );
+    // Its tag says SQL injection, but its id is in no category: it releases
+    // nothing.
+    let custom = rule_line(&inventory, 3);
+    assert!(custom.contains("\"releases\":[]"), "{custom}");
 }
 
 #[test]

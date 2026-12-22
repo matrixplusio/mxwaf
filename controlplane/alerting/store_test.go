@@ -193,6 +193,48 @@ func TestGatewaySource(t *testing.T) {
 	}
 }
 
+// The control plane's own counters, with no gateway label, are platform
+// alerts: what a host is told an unreadable sign-in rules file and a
+// suspended second step by (review H-A, L-B).
+func TestGatewaySourcePlatformCounters(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	unread := prometheus.NewCounter(prometheus.CounterOpts{Name: "mxwaf_controlplane_login_security_read_errors_total"})
+	held := prometheus.NewCounter(prometheus.CounterOpts{Name: "mxwaf_controlplane_second_step_suspensions_total"})
+	locked := prometheus.NewCounter(prometheus.CounterOpts{Name: "mxwaf_controlplane_account_locks_total"})
+	byRecovery := prometheus.NewCounter(prometheus.CounterOpts{Name: "mxwaf_controlplane_recovery_proof_changes_total"})
+	reg.MustRegister(unread, held, locked, byRecovery)
+	s := &GatewaySource{Gatherer: reg, Expected: func() []string { return nil }}
+	t0 := time.Now()
+	if got, err := s.Check(context.Background(), t0, Rules{}); err != nil || len(got) != 0 {
+		t.Fatalf("first look: %+v %v", got, err)
+	}
+	unread.Add(3)
+	held.Inc()
+	locked.Add(2)
+	byRecovery.Inc()
+	got, _ := s.Check(context.Background(), t0.Add(15*time.Second), Rules{})
+	scopes := map[string]Condition{}
+	for _, c := range got {
+		scopes[c.Scope] = c
+	}
+	if c, ok := scopes["control plane (login_security_read_errors)"]; !ok || !c.Platform || c.Severity != SeverityCritical || !strings.Contains(c.Summary, "3 次") {
+		t.Errorf("sign-in settings: %+v", got)
+	}
+	if c, ok := scopes["control plane (second_step_suspensions)"]; !ok || !c.Platform || c.Severity != SeverityWarning || !strings.Contains(c.Summary, "1 次") {
+		t.Errorf("suspensions: %+v", got)
+	}
+	if c, ok := scopes["control plane (account_locks)"]; !ok || !c.Platform || c.Severity != SeverityWarning || !strings.Contains(c.Summary, "2 次") {
+		t.Errorf("locks: %+v", got)
+	}
+	if c, ok := scopes["control plane (recovery_proof_changes)"]; !ok || !c.Platform || c.Severity != SeverityWarning || !strings.Contains(c.Summary, "1 次") ||
+		!strings.Contains(c.Summary, `"two-step rebind"`) {
+		t.Errorf("recovery proof changes: %+v", got)
+	}
+	if got, _ := s.Check(context.Background(), t0.Add(10*time.Minute), Rules{}); len(got) != 0 {
+		t.Errorf("past the window: %+v", got)
+	}
+}
+
 func certPEM(t *testing.T, notAfter time.Time) []byte {
 	t.Helper()
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

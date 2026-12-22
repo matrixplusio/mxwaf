@@ -20,3 +20,10 @@
 @keyframes sk-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
 @keyframes st-in { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .sk i, .state, .page-loading { animation: none; } }
+
+/* Tip: the "?" that holds a field's explanation (ui.tsx). */
+.tip { display: inline-flex; vertical-align: -2px; margin-left: 4px; color: var(--text-3); cursor: help; border-radius: 50%; }
+.tip .i { width: 14px; height: 14px; }
+.tip:hover, .tip:focus-visible { color: var(--brand); outline: none; }
+.tip:focus-visible { box-shadow: 0 0 0 2px var(--brand-soft); }
+.tip-c { display: block; max-width: 320px; white-space: pre-line; line-height: 1.6; font-weight: 400; }

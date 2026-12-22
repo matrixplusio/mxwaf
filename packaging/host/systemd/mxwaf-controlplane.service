@@ -1,0 +1,92 @@
+# MXWAF control plane, host edition: reads /etc/mxwaf/mxwaf.json, serves the
+# gateway over xDS and the console on 127.0.0.1:9443.
+[Unit]
+Description=MXWAF control plane
+Documentation=file:///opt/mxwaf/current/packaging/host/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mxwaf
+Group=mxwaf
+EnvironmentFile=/etc/sysconfig/mxwaf
+# MXWAF_RULES is written by install.sh: the rule files with their digests,
+# where the gateway finds them under /opt/mxwaf/current. Flags taking a
+# value that may be empty are written -flag=${VAR}, so an empty value stays
+# an argument of its own.
+ExecStart=/opt/mxwaf/current/bin/mxwaf-controlplane-file \
+  -config /etc/mxwaf/mxwaf.json \
+  $MXWAF_RULES \
+  -rule-inventory /opt/mxwaf/current/share/crs/inventory.json \
+  -openapi-preflight /opt/mxwaf/current/bin/mxwaf-rules \
+  -openapi-preflight-dir /var/lib/mxwaf/preflight \
+  -xds-address 127.0.0.1:18000 \
+  -xds-cert /etc/mxwaf-pki/xds/tls.crt \
+  -xds-key /etc/mxwaf-pki/xds/tls.key \
+  -xds-client-ca /etc/mxwaf-pki/xds/ca.crt \
+  -event-log unix:/run/mxwaf-events/events/events.sock \
+  -config-history-dir /var/lib/mxwaf/history \
+  -upload-dir /etc/mxwaf/certs \
+  -api-bind-address ${MXWAF_CONSOLE_ADDRESS} \
+  -api-allowed-hosts=${MXWAF_CONSOLE_HOSTS} \
+  -api-trusted-proxies=${MXWAF_CONSOLE_PROXIES} \
+  -api-token-file /etc/mxwaf/api-token \
+  -api-cert /etc/mxwaf-pki/console/tls.crt \
+  -api-key /etc/mxwaf-pki/console/tls.key \
+  -ui-dir /opt/mxwaf/current/share/ui \
+  -ui-account-dsn-file /etc/mxwaf/db/ui.dsn \
+  -ui-admin-password-file /etc/mxwaf/admin-password \
+  -ui-state-file /var/lib/mxwaf/ui-state \
+  -login-security-file /etc/mxwaf/login-security.json \
+  -totp-key-file /etc/mxwaf/totp.key \
+  -event-store-dsn-file /etc/mxwaf/db/reader.dsn \
+  -alerting=${MXWAF_ALERTING} \
+  -alerting-file /etc/mxwaf/alerting.json \
+  -alerting-allowed-hosts=${MXWAF_ALERTING_HOSTS} \
+  -alerting-allowed-cidrs=${MXWAF_ALERTING_CIDRS} \
+  -appearance-file /etc/mxwaf/appearance.json \
+  -retention-file /etc/mxwaf/retention.json \
+  -traffic-file /etc/mxwaf/traffic.json \
+  -traffic-key-file /etc/mxwaf/traffic.key \
+  -geoip-dir /var/lib/mxwaf/geoip \
+  -access-log-dir /var/lib/mxwaf/access-log \
+  -access-log-file /etc/mxwaf/access-log.json \
+  $MXWAF_CONTROLPLANE_EXTRA
+Restart=on-failure
+RestartSec=5s
+
+# The control plane writes the configuration back (/etc/mxwaf) and keeps
+# history and state (/var/lib/mxwaf); everything else is read-only to it.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/mxwaf /var/lib/mxwaf
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+# System calls, other processes and IPC beyond what a network service needs
+# are refused, so a compromised service has less to work with.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

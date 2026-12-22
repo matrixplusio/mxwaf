@@ -34,9 +34,12 @@ type Query struct {
 	Route  string
 	Kind   Kind
 	Reason string
-	Since  time.Time
-	Until  time.Time
-	Limit  int
+	// RequestID, when set, is the one request's id exactly: it only narrows
+	// what the scope above already allows. Lists only.
+	RequestID string
+	Since     time.Time
+	Until     time.Time
+	Limit     int
 	// After is the position in the list: from the last event of a page.
 	AfterTime time.Time
 	AfterID   int64
@@ -125,7 +128,8 @@ const filter = `time >= $1 AND time < $2 AND gateway = ANY($3)
 
 const listSQL = `SELECT id, time, gateway, namespace, route, type, phase, outcome, verdict_status, status, cause, reason,
 	request_id, config_version, client, method, host, path, signals, signals_left_out, shortened, pass_reasons, rate, release, region
-	FROM events WHERE ` + filter + ` AND (time, id) < ($8, $9) ORDER BY time DESC, id DESC LIMIT $10`
+	FROM events WHERE ` + filter + ` AND ($11 = '' OR request_id = $11)
+	AND (time, id) < ($8, $9) ORDER BY time DESC, id DESC LIMIT $10`
 
 const summarySQL = `SELECT r, count(*) FILTER (WHERE type = 'decision' OR status IS NULL),
 	count(*) FILTER (WHERE type = 'uninspected' AND status IS NOT NULL)
@@ -147,7 +151,7 @@ func (rd *Reader) ListEvents(ctx context.Context, q Query) ([]Event, error) {
 	if afterTime.IsZero() {
 		afterTime, afterID = q.Until, 0
 	}
-	rows, err := rd.pool.Query(ctx, listSQL, q.Since, q.Until, q.Gateways, q.Namespace, q.Route, string(q.Kind), q.Reason, afterTime, afterID, q.Limit)
+	rows, err := rd.pool.Query(ctx, listSQL, q.Since, q.Until, q.Gateways, q.Namespace, q.Route, string(q.Kind), q.Reason, afterTime, afterID, q.Limit, q.RequestID)
 	if err != nil {
 		return nil, SafeError(err)
 	}
@@ -174,6 +178,44 @@ func (rd *Reader) ListEvents(ctx context.Context, q Query) ([]Event, error) {
 			if err := json.Unmarshal(rate, &e.Rate); err != nil {
 				return e, err
 			}
+		}
+		return e, json.Unmarshal(signals, &e.Signals)
+	})
+	return items, SafeError(err)
+}
+
+// MaxRequestIDs is the most request ids one RequestDecisions looks up.
+const MaxRequestIDs = 1000
+
+// requestDecisionsSQL finds the decisions that blocked or flagged a set of
+// requests. No index on request_id (review M-1 of the request-id filter):
+// the time range bounds the partitions read, the caller keeps it narrow.
+const requestDecisionsSQL = `SELECT time, gateway, route, outcome, verdict_status, request_id, signals
+	FROM events WHERE time >= $1 AND time < $2 AND gateway = ANY($3) AND request_id = ANY($4)
+	AND type = 'decision' AND outcome IN ('blocked', 'flagged')
+	ORDER BY time DESC LIMIT $5`
+
+// RequestDecisions gives the decisions that blocked or flagged the requests
+// named, within the range and of the gateways given, at most limit, newest
+// first. No gateway or no id, none.
+func (rd *Reader) RequestDecisions(ctx context.Context, gateways, ids []string, since, until time.Time, limit int) ([]Event, error) {
+	if len(gateways) == 0 || len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) > MaxRequestIDs {
+		return nil, errors.New("too many request ids")
+	}
+	ctx, cancel := context.WithTimeout(ctx, readerTimeout)
+	defer cancel()
+	rows, err := rd.pool.Query(ctx, requestDecisionsSQL, since, until, gateways, ids, limit)
+	if err != nil {
+		return nil, SafeError(err)
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Event, error) {
+		e := Event{Type: "decision"}
+		var signals []byte
+		if err := row.Scan(&e.Time, &e.Gateway, &e.Route, &e.Outcome, &e.VerdictStatus, &e.RequestID, &signals); err != nil {
+			return e, err
 		}
 		return e, json.Unmarshal(signals, &e.Signals)
 	})

@@ -22,9 +22,12 @@ const (
 	// challenge is asked for.
 	challengeAfter = 3
 	// The leading zero bits asked for: challengeBits at challengeAfter, one
-	// more per failure past it, up to maxChallengeBits.
+	// more per failure past it, up to maxChallengeBits. The cap is about
+	// seven seconds in a browser (user 2026-12-21): native code solves it in
+	// well under a second, so more bits cost the owner far more than a
+	// guesser, whom the lock, the limit per source and two-step stop.
 	challengeBits    = 16
-	maxChallengeBits = 22
+	maxChallengeBits = 20
 	challengeTTL     = 2 * time.Minute
 	// challengeRequired is the type of the 428 that asks for one.
 	challengeRequired = "challenge-required"
@@ -172,5 +175,16 @@ func (s *server) recordChallenge(r *http.Request, purpose, name, source, outcome
 	if !accounts.ValidName(name) {
 		name = "-"
 	}
-	s.record(map[string]any{"event": "sign-in challenge", "request": requestID(r), "source": source, "account": name, "purpose": purpose, "outcome": outcome})
+	f := map[string]any{"event": "sign-in challenge", "request": requestID(r), "source": source, "account": name, "purpose": purpose, "outcome": outcome}
+	// Being handed a challenge and solving it are steps of every sign-in
+	// after a failure, not refusals: in the database's copy they buried
+	// the records worth reading. Standard output keeps them; a wrong or
+	// replayed answer is still copied.
+	if outcome == "required" || outcome == "passed" {
+		if o, ok := s.cfg.Audit.(interface{ RecordOutputOnly(map[string]any) }); ok {
+			o.RecordOutputOnly(f)
+			return
+		}
+	}
+	s.record(f)
 }

@@ -38,10 +38,12 @@ kubectl exec -n <ns> <release>-eventstore-pg-0 -c postgres -- \
 kubectl get secret -n <ns> <release>-eventstore-db -o yaml > eventstore-db-secret.yaml
 # 首个管理员口令 Secret 名见 values 的 eventStore/ui 配置（--ui-admin-password-file 指向的那个）
 # the first-admin password Secret is the one --ui-admin-password-file points at (see values)
+# 两步验证钥匙：丢了它，开过两步验证的账号都要重置 / the two-step verification key: lost, every account using it needs a reset
+kubectl get secret -n <ns> <release>-controlplane-totp-key -o yaml > mxwaf-totp-key-secret.yaml
 
 # 控制面的设置：全局默认、页面外观、告警设置；告警渠道密钥另存为敏感文件
 # the control plane's settings: defaults, page look, alerting; the alerting secrets apart, as sensitive
-kubectl get -n <ns> configmap <release>-controlplane-defaults <release>-controlplane-appearance <release>-controlplane-alerting -o yaml > mxwaf-settings.yaml
+kubectl get -n <ns> configmap <release>-controlplane-defaults <release>-controlplane-appearance <release>-controlplane-alerting <release>-controlplane-login-security -o yaml > mxwaf-settings.yaml
 kubectl get -n <ns> secret <release>-controlplane-alerting -o yaml > mxwaf-alerting-secret.yaml
 
 # 策略与路由：以你们的 GitOps 仓库或 Velero 为准，这条只是兜底

@@ -1,14 +1,14 @@
 import { useMemo, useState } from "react";
 import { CountUp } from "../../components/CountUp.tsx";
 import { Alert } from "@arco-design/web-react";
-import { Async, Badge, NotEnabled, NotWired, Panel, WiredEmpty } from "../../components/ui.tsx";
+import { Async, Badge, Empty, NotEnabled, NotWired, Panel, WiredEmpty } from "../../components/ui.tsx";
 import { compact } from "../../lib/events.ts";
 import { useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { CATEGORIES } from "../../lib/reasons.ts";
 import { href } from "../../lib/route.ts";
 import type { Ranked, TrafficTop } from "../../api/types.ts";
-import { loadTrafficPage, perSecond, rangeFor, regionLabel, trafficOn } from "../../lib/traffic.ts";
+import { loadTrafficPage, perSecond, rangeFor, regionLabel, trafficOn, unplacedLines } from "../../lib/traffic.ts";
 import { Cells, Incomplete, StatsTabs, TrafficOff, useTick } from "./common.tsx";
 import { ago, bucketize, categoryOf, distinct, loadBlocked, loadPasses, perStep, sinceHours } from "./data.ts";
 import { LiveBars, RankList, RingLegend, Trend, type LegendRow } from "./widgets.tsx";
@@ -157,12 +157,16 @@ export function Traffic() {
               {() => {
                 const g = regions.data;
                 const rows = (g?.items ?? []).map((x) => ({ key: x.code, label: regionLabel(x.code, lang), title: x.code, count: x.count }));
+                const internal = g?.internal ?? 0;
                 const rest = (g?.unknown ?? 0) + (g?.unresolved ?? 0);
                 const placed = rows.reduce((a, r) => a + r.count, 0);
+                const lines = unplacedLines(placed, internal, rest, t);
                 return (
                   <>
-                    <RankList rows={rows} total={placed + rest} initial={8} empty={t("这段时间没有能定位的来源。", "Nothing in this period could be placed.")} />
-                    {rest > 0 && <p className="faint small">{t(`另有 ${whole(rest)} 个请求的来源地区未知`, `${whole(rest)} more requests from unknown regions`)}</p>}
+                    {placed > 0 || lines.length === 0
+                      ? <RankList rows={rows} total={placed + internal + rest} initial={8} empty={t("这段时间没有能定位的来源。", "Nothing in this period could be placed.")} />
+                      : <Empty kind="quiet">{lines[0]}</Empty>}
+                    {(placed > 0 ? lines : lines.slice(1)).map((l) => <p key={l} className="faint small">{l}</p>)}
                   </>
                 );
               }}

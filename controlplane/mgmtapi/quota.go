@@ -8,6 +8,8 @@ import (
 
 	"github.com/matrixplusio/mxwaf/controlplane/api/v1alpha1"
 	"github.com/matrixplusio/mxwaf/controlplane/controller"
+	"github.com/matrixplusio/mxwaf/controlplane/envoycfg"
+	"github.com/matrixplusio/mxwaf/controlplane/fileconfig"
 	"github.com/matrixplusio/mxwaf/controlplane/kube"
 )
 
@@ -27,6 +29,9 @@ type quotaUse struct {
 	Used  int    `json:"used"`
 	Limit int    `json:"limit"`
 	Over  int    `json:"over"`
+	// Unknown: Used is a floor, a gateway's part not known (a host gateway
+	// not built yet).
+	Unknown bool `json:"unknown,omitempty"`
 }
 
 type namespaceQuota struct {
@@ -149,4 +154,57 @@ func quotaKinds(q *QuotaSource) []quotaUse {
 		out = append(out, quotaUse{Kind: "ipgroups", Limit: kube.MaxGroupsPerNamespace})
 	}
 	return append(out, quotaUse{Kind: "gateways", Limit: max(q.Settings.MaxGatewaysPerNamespace, 0)})
+}
+
+// fileQuota is GET /quota on a host: no quotas are set there, so it shows
+// how near the file's gateways come to the limits the configuration is
+// refused past. Each per-gateway kind is the largest gateway's use, as the
+// limit holds for each gateway on its own.
+func (s *server) fileQuota(w http.ResponseWriter, r *http.Request) {
+	if !s.platformAdmin(w, r) || !noQuery(w, r) {
+		return
+	}
+	gws := s.cfg.File().Gateways
+	view := quotaView{Namespaces: []namespaceQuota{{Namespace: fileconfig.Namespace, Quotas: fileQuotaUses(gws)}}}
+	view.Total = []quotaUse{{Kind: "gateways_total", Used: len(gws), Limit: fileconfig.MaxGateways}}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func fileQuotaUses(gws []FileGateway) []quotaUse {
+	var most envoycfg.Usage
+	closed := 0
+	// A gateway with no snapshot has its access entries counted nowhere: 0
+	// would read as far from the limit (review L-D).
+	entriesUnknown := false
+	for _, g := range gws {
+		if g.Snapshot == nil {
+			entriesUnknown = true
+		}
+		u := g.Gateway.Model.Usage()
+		most.Listeners = max(most.Listeners, u.Listeners)
+		most.Routes = max(most.Routes, u.Routes)
+		most.Hostnames = max(most.Hostnames, u.Hostnames)
+		most.Backends = max(most.Backends, u.Backends)
+		most.Endpoints = max(most.Endpoints, u.Endpoints)
+		// The parsed model holds no access rules: they are resolved into
+		// the snapshot, which counts what its kept routes cost.
+		if g.Snapshot != nil {
+			most.AccessEntries = max(most.AccessEntries, g.Snapshot.AccessEntries)
+			n := 0
+			for _, rt := range g.Snapshot.Routes {
+				if rt.OverBudget {
+					n++
+				}
+			}
+			closed = max(closed, n)
+		}
+	}
+	return []quotaUse{
+		{Kind: "listeners", Used: most.Listeners, Limit: envoycfg.MaxListeners},
+		{Kind: "routes", Used: most.Routes, Limit: envoycfg.MaxRoutes},
+		{Kind: "hostnames", Used: most.Hostnames, Limit: envoycfg.MaxTotalHostnames},
+		{Kind: "backends", Used: most.Backends, Limit: envoycfg.MaxTotalClusters},
+		{Kind: "endpoints", Used: most.Endpoints, Limit: envoycfg.MaxTotalEndpoints},
+		{Kind: "access_entries", Used: most.AccessEntries, Limit: envoycfg.MaxGatewayAccessEntries, Over: closed, Unknown: entriesUnknown},
+	}
 }

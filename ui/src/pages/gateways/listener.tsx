@@ -3,6 +3,7 @@ import type { Listener, ListenerCertificate } from "../../api/types.ts";
 import { Badge } from "../../components/ui.tsx";
 import { certStateLabel, dateOf, daysText } from "../../lib/certs.ts";
 import { useLang } from "../../lib/i18n.tsx";
+import { dateTime } from "../../lib/time.ts";
 
 // Listener cells shared by the Gateway page and an application's Gateway facts.
 
@@ -31,7 +32,7 @@ export function CertExpiry({ e }: { e?: ListenerCertificate }) {
   const l = certStateLabel(e.state, t);
   const when = e.notAfter ? dateOf(e.notAfter) : "";
   const left = daysText(e.daysLeft, e.state, t);
-  const tip = [e.notAfter && t(`到期 ${new Date(e.notAfter).toLocaleString()}`, `Expires ${new Date(e.notAfter).toLocaleString()}`), left !== "—" && t(`剩余 ${left}`, `Left: ${left}`)].filter(Boolean).join(" · ");
+  const tip = [e.notAfter && t(`到期 ${dateTime(e.notAfter)}`, `Expires ${dateTime(e.notAfter)}`), left !== "—" && t(`剩余 ${left}`, `Left: ${left}`)].filter(Boolean).join(" · ");
   return (
     <Tooltip content={tip || l.text}>
       <span className="gw-cert-exp">

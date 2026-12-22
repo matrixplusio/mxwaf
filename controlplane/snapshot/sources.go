@@ -9,7 +9,7 @@ import (
 
 // FromFile turns a gateway read from a configuration file into build input.
 func FromFile(g fileconfig.Gateway, rules []dataplane.RuleFile) Input {
-	return Input{Gateway: g.Model, Attachments: g.Attachments, RouteOwner: g.RouteOwner, Policies: g.Policies, Access: g.Access, Rules: rules, Definitions: g.Definitions}
+	return Input{Gateway: g.Model, Attachments: g.Attachments, RouteOwner: g.RouteOwner, Policies: g.Policies, Access: g.Access, Rules: rules, Definitions: g.Definitions, Location: g.Location}
 }
 
 // FromKube turns a converted Kubernetes Gateway and the WAF policies of the

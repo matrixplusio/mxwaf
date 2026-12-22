@@ -178,6 +178,10 @@ func MatchKey(r Route) string {
 // longest prefix; then a method; then more header matches; then more query
 // matches; then the older route, the owner alphabetically, and the match's
 // place in its route. The name only makes the order total.
+// Precedence orders two routes of a listener as the gateway tries them:
+// negative when a is tried first.
+func Precedence(a, b Route) int { return precedence(a, b) }
+
 func precedence(a, b Route) int {
 	if ae, be := a.PathExact != "", b.PathExact != ""; ae != be {
 		if ae {

@@ -3,8 +3,11 @@ package kube
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/matrixplusio/mxwaf/controlplane/sitelocation"
 
 	"github.com/matrixplusio/mxwaf/controlplane/api/v1alpha1"
 	"github.com/matrixplusio/mxwaf/controlplane/envoycfg"
@@ -40,6 +43,13 @@ type gatewayListener struct {
 	policy         policy.ObjectRef
 	settings       policy.GatewaySettings
 	maxConnections int64
+	location       *sitelocation.Location
+}
+
+// Location is where the policy in effect on a Gateway says its sites are,
+// or nil.
+func (g GatewayPolicies) Location(gateway policy.ObjectRef) *sitelocation.Location {
+	return g.byGateway[gateway].location
 }
 
 // For gives the listener parameters the policy in effect on a Gateway sets,
@@ -96,6 +106,9 @@ func ResolveGatewayPolicies(items []v1alpha1.GatewayPolicy, gateways map[policy.
 				maxConns = *m
 			}
 		}
+		// The location is only shown: a bad one is said in the status, and
+		// leaves the policy's limits, which are not, in force.
+		loc, locProblems := siteLocation(p.Spec.Location)
 		if len(problems) > 0 {
 			out.Status[ref] = GatewayPolicyStatus{Reason: GatewayPolicyInvalid, Message: strings.Join(problems, "; ")}
 			continue
@@ -109,14 +122,43 @@ func ResolveGatewayPolicies(items []v1alpha1.GatewayPolicy, gateways map[policy.
 			out.Status[ref] = GatewayPolicyStatus{Reason: GatewayPolicyConflicted, Message: "policy " + safe(prev.policy.Name) + " is older and already applies to Gateway " + target.Name + "; this policy has no effect"}
 			continue
 		}
-		out.byGateway[target] = gatewayListener{policy: ref, settings: settings, maxConnections: maxConns}
+		out.byGateway[target] = gatewayListener{policy: ref, settings: settings, maxConnections: maxConns, location: loc}
 		st := GatewayPolicyStatus{Reason: GatewayPolicyAccepted}
+		var notes []string
 		if connectionCap > 0 && maxConns > connectionCap {
-			st.Message = fmt.Sprintf("maxConnections %d is above the %d the installation gives this Gateway's proxies; theirs applies: this setting can only lower it", maxConns, connectionCap)
+			notes = append(notes, fmt.Sprintf("maxConnections %d is above the %d the installation gives this Gateway's proxies; theirs applies: this setting can only lower it", maxConns, connectionCap))
 		}
+		if len(locProblems) > 0 {
+			notes = append(notes, "the location is not shown: "+strings.Join(locProblems, "; "))
+		}
+		st.Message = strings.Join(notes, "; ")
 		out.Status[ref] = st
 	}
 	return out
+}
+
+// siteLocation converts and checks a policy's location, whose degrees are
+// text in the object.
+func siteLocation(l *v1alpha1.SiteLocation) (*sitelocation.Location, []string) {
+	if l == nil {
+		return nil, nil
+	}
+	out := &sitelocation.Location{Name: l.Name, Country: l.Country}
+	var why []string
+	var err error
+	if out.Lat, err = strconv.ParseFloat(l.Lat, 64); err != nil {
+		why = append(why, "location.lat is not a number")
+	}
+	if out.Lon, err = strconv.ParseFloat(l.Lon, 64); err != nil {
+		why = append(why, "location.lon is not a number")
+	}
+	if len(why) == 0 {
+		why = out.Problems()
+	}
+	if len(why) > 0 {
+		return nil, why
+	}
+	return out, nil
 }
 
 // gatewayTargetProblems checks a reference again: it must name a Gateway by

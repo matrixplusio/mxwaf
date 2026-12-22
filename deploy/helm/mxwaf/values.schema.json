@@ -72,6 +72,9 @@
                 "adminSecret": {
                   "type": "string"
                 },
+                "totpKeySecret": {
+                  "type": "string"
+                },
                 "auditRetention": {
                   "type": "string",
                   "pattern": "^[0-9]+h$"

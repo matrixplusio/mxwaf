@@ -228,7 +228,7 @@ func Generate(g Gateway) (*Resources, error) {
 			lis.FilterChains = chains
 			// The server name is read by this filter; written out rather
 			// than left to Envoy inserting it on its own.
-			inspector, err := packed(&tlsinspectorv3.TlsInspector{})
+			inspector, err := packed(httpInspector(g))
 			if err != nil {
 				return nil, err
 			}
@@ -380,6 +380,15 @@ func proxyMatch(g Gateway) []*corev3.CidrRange {
 		ranges = append(ranges, cidr(p))
 	}
 	return ranges
+}
+
+// httpInspector reads the server name; on a host keeping an access log it
+// also hashes the client hello into the JA3 fingerprint the entries carry.
+func httpInspector(g Gateway) *tlsinspectorv3.TlsInspector {
+	if g.Operations != nil && g.Operations.AccessLogService {
+		return &tlsinspectorv3.TlsInspector{EnableJa3Fingerprinting: wrapperspb.Bool(true)}
+	}
+	return &tlsinspectorv3.TlsInspector{}
 }
 
 func hcmFilter(typed *anypb.Any) []*listenerv3.Filter {
@@ -548,7 +557,6 @@ func connectionManager(g Gateway, l Listener, s policy.GatewaySettings, viaProxy
 		// a request without Host is refused rather than given a guessed
 		// virtual host.
 		HttpProtocolOptions: &corev3.Http1ProtocolOptions{AllowAbsoluteUrl: wrapperspb.Bool(false), AcceptHttp_10: g.HTTP.HTTP10},
-		LocalReplyConfig:    localReplyConfig(g.HTTP),
 		Http2ProtocolOptions: &corev3.Http2ProtocolOptions{
 			MaxConcurrentStreams: wrapperspb.UInt32(u32Or(s.MaxConcurrentStreams, maxConcurrentStreams)),
 			// Envoy's defaults are 256 MiB each, which lets one peer make
@@ -594,6 +602,10 @@ func connectionManager(g Gateway, l Listener, s policy.GatewaySettings, viaProxy
 		hcm.SetCurrentClientCertDetails = &hcmv3.HttpConnectionManager_SetCurrentClientCertDetails{
 			Subject: wrapperspb.Bool(true), Uri: true, Dns: true,
 		}
+	}
+
+	if hcm.LocalReplyConfig, err = localReplyConfig(g); err != nil {
+		return nil, err
 	}
 
 	// The client address comes from the connection, or, on a connection
@@ -1102,7 +1114,35 @@ func routeConfig(g Gateway, l Listener, challenge bool, access map[string]packed
 		}
 		rc.VirtualHosts = append(rc.VirtualHosts, vh)
 	}
+	if name, status, ok := catchAllRoute(g, l); ok {
+		rc.VirtualHosts = append(rc.VirtualHosts, catchAll(g, name, status, guardOff))
+	}
 	return rc, nil
+}
+
+// catchAll answers a host no route serves: the welcome page on a listener
+// with no route yet, where the gateway runs with nothing set up (it shows
+// the install works), and the missing-site page otherwise. Envoy would
+// answer both with a bare 404. Its status is the same 404 a client got
+// before, except the welcome on a gateway that asks for it (Welcome). The
+// WAF is off on it, as on the guards: there is nothing behind it to
+// protect, and it answers by itself.
+func catchAll(g Gateway, name string, status uint32, wafOff *anypb.Any) *routev3.VirtualHost {
+	r := &routev3.Route{
+		Name:   name,
+		Match:  &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}},
+		Action: &routev3.Route_DirectResponse{DirectResponse: &routev3.DirectResponseAction{Status: status}},
+	}
+	if wafOff != nil {
+		r.TypedPerFilterConfig = map[string]*anypb.Any{wafFilterName: wafOff}
+	}
+	return &routev3.VirtualHost{
+		Name:    name,
+		Domains: []string{"*"},
+		// No guards: whatever the request, the answer is this page, and
+		// nothing behind it reads the authority or the method.
+		Routes: []*routev3.Route{r},
+	}
 }
 
 // pathMatch matches whole segments. Envoy's plain prefix match would let
@@ -1353,4 +1393,17 @@ func challengeRoute(g Gateway) (*routev3.Route, error) {
 		r.RequestBodyBufferLimit = wrapperspb.UInt64(wafBufferBytes(g.Challenge.WAFConfig))
 	}
 	return r, nil
+}
+
+// ListenerDefaults are the listener parameters a gateway runs with when
+// none is set, every one filled in: what a setting is compared with.
+func ListenerDefaults() policy.GatewaySettings {
+	d := func(v time.Duration) *time.Duration { return &v }
+	u := func(v uint32) *uint32 { return &v }
+	return policy.GatewaySettings{
+		ConnectTimeout: d(connectTimeout), IdleConnectionTimeout: d(idleConnectionTimeout),
+		RequestHeadersTimeout: d(requestHeadersTimeout), StreamIdleTimeout: d(streamIdleTimeout),
+		ConnectionWindowBytes: u(http2ConnectionWindow), MaxConcurrentStreams: u(maxConcurrentStreams),
+		MaxRequestHeaders: u(maxRequestHeaders),
+	}
 }

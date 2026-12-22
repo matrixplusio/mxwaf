@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -12,6 +14,7 @@ import (
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	rbaccfgv3 "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	tracev3 "github.com/envoyproxy/go-control-plane/envoy/config/trace/v3"
+	grpcalsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/grpc/v3"
 	streamv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
 	gzipv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/compression/gzip/compressor/v3"
 	compressorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/compressor/v3"
@@ -23,6 +26,7 @@ import (
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -34,6 +38,18 @@ type Operations struct {
 	// AccessLog writes one JSON line per request to the proxy's stdout,
 	// with the fixed fields of accessLogFields.
 	AccessLog bool
+	// AccessLogService, on a host only, also sends every request's entry to
+	// the control plane's access log service over the proxy's xDS
+	// connection (XDSClusterName): the gateway runs as another user than the
+	// control plane, so it writes no file the control plane would read. The
+	// control plane keeps chosen fields alone (package accesslog); what Envoy
+	// sends beyond them is dropped on receipt. With it the TLS listeners
+	// also take each client's JA3 fingerprint, which the entries carry.
+	AccessLogService bool
+	// AccessLogHeaders are request headers, lower case, the service is also
+	// sent (the host's access log settings); the control plane keeps the
+	// values of those not sensitive.
+	AccessLogHeaders []string
 	// Tracing, when set, sends spans to an OpenTelemetry collector.
 	Tracing *Tracing
 	// Compression, when set, gzips responses (see compressorFilter).
@@ -83,8 +99,19 @@ const (
 	networkRBACName      = "envoy.filters.network.rbac"
 	// proxyPeersStatPrefix: refusals count in
 	// mxwaf_proxy_protocol.rbac.denied, across the proxy's listeners.
-	proxyPeersStatPrefix  = "mxwaf_proxy_protocol"
-	stdoutAccessLogName   = "envoy.access_loggers.stdout"
+	proxyPeersStatPrefix = "mxwaf_proxy_protocol"
+	stdoutAccessLogName  = "envoy.access_loggers.stdout"
+	grpcAccessLogName    = "envoy.access_loggers.http_grpc"
+	// AccessLogName is the log name the proxies' entries are sent under.
+	AccessLogName = "mxwaf"
+	// XDSClusterName is the bootstrap's cluster to the control plane (see
+	// render.ADSBootstrap): the access log service is reached through it,
+	// over the same mutual TLS as xDS.
+	XDSClusterName = "mxwaf-xds"
+	// accessLogFlush and accessLogBuffer bound what a proxy holds before
+	// sending: about a second's entries, or this many bytes.
+	accessLogFlush        = time.Second
+	accessLogBuffer       = 32 << 10
 	reqWithoutQueryName   = "envoy.formatter.req_without_query"
 	openTelemetryName     = "envoy.tracers.opentelemetry"
 	tracingBackendName    = ".mxwaf-otlp"
@@ -228,7 +255,14 @@ func applyOperations(g Gateway, hcm *hcmv3.HttpConnectionManager) error {
 		if err != nil {
 			return err
 		}
-		hcm.AccessLog = []*accesslogv3.AccessLog{log}
+		hcm.AccessLog = append(hcm.AccessLog, log)
+	}
+	if o.AccessLogService {
+		log, err := accessLogService(o.AccessLogHeaders)
+		if err != nil {
+			return err
+		}
+		hcm.AccessLog = append(hcm.AccessLog, log)
 	}
 	if t := o.Tracing; t != nil {
 		otel, err := packed(&tracev3.OpenTelemetryConfig{
@@ -279,6 +313,28 @@ func accessLog() (*accesslogv3.AccessLog, error) {
 		return nil, err
 	}
 	return &accesslogv3.AccessLog{Name: stdoutAccessLogName, ConfigType: &accesslogv3.AccessLog_TypedConfig{TypedConfig: stdout}}, nil
+}
+
+// accessLogService sends the entries to the control plane, with the
+// headers the settings list; the receiver keeps fewer fields still.
+func accessLogService(headers []string) (*accesslogv3.AccessLog, error) {
+	cfg := &grpcalsv3.HttpGrpcAccessLogConfig{CommonConfig: &grpcalsv3.CommonGrpcAccessLogConfig{
+		LogName: AccessLogName,
+		GrpcService: &corev3.GrpcService{TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{
+			ClusterName: XDSClusterName,
+		}}},
+		TransportApiVersion: corev3.ApiVersion_V3,
+		BufferFlushInterval: durationpb.New(accessLogFlush),
+		BufferSizeBytes:     wrapperspb.UInt32(accessLogBuffer),
+	}, AdditionalRequestHeadersToLog: slices.Clone(headers)}
+	if err := cfg.ValidateAll(); err != nil {
+		return nil, fmt.Errorf("generated access log service is not valid: %w", err)
+	}
+	typed, err := packed(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &accesslogv3.AccessLog{Name: grpcAccessLogName, ConfigType: &accesslogv3.AccessLog_TypedConfig{TypedConfig: typed}}, nil
 }
 
 func tracingClusterName(g Gateway) string { return clusterName(g, Backend{Name: tracingBackendName}) }

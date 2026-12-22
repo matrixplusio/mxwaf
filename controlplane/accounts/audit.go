@@ -48,10 +48,12 @@ type AuditRow struct {
 type AuditQuery struct {
 	Since, Until                    time.Time
 	Actor, Event, Operation, Result string
-	Relaxes                         *bool
-	Limit                           int
-	AfterTime                       time.Time
-	AfterID                         int64
+	// Resource is one resource exactly, such as settings/login-security.
+	Resource  string
+	Relaxes   *bool
+	Limit     int
+	AfterTime time.Time
+	AfterID   int64
 }
 
 // AuditDayCount is how many records of one result fell on one day.
@@ -77,7 +79,7 @@ func (p *PG) AppendAudit(ctx context.Context, rows []AuditRow) error {
 const auditListSQL = `SELECT id, time, event, actor, target, source, operation, resource, namespace, name, result, class, status, relaxes, request, record
 	FROM audit_log WHERE time >= $1 AND time < $2
 	AND ($3 = '' OR actor = $3) AND ($4 = '' OR event = $4) AND ($5 = '' OR operation = $5) AND ($6 = '' OR result = $6)
-	AND ($7::boolean IS NULL OR relaxes = $7)
+	AND ($7::boolean IS NULL OR relaxes = $7) AND ($11 = '' OR resource = $11)
 	AND (time, id) < ($8, $9) ORDER BY time DESC, id DESC LIMIT $10`
 
 // ListAudit returns one page, newest first.
@@ -86,7 +88,7 @@ func (p *PG) ListAudit(ctx context.Context, q AuditQuery) ([]AuditRow, error) {
 	if afterTime.IsZero() {
 		afterTime, afterID = q.Until, 0
 	}
-	rows, err := p.audit.Query(ctx, auditListSQL, q.Since, q.Until, q.Actor, q.Event, q.Operation, q.Result, q.Relaxes, afterTime, afterID, q.Limit)
+	rows, err := p.audit.Query(ctx, auditListSQL, q.Since, q.Until, q.Actor, q.Event, q.Operation, q.Result, q.Relaxes, afterTime, afterID, q.Limit, q.Resource)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +143,7 @@ func (p *PG) PurgeAudit(ctx context.Context, before time.Time) (int64, error) {
 }
 
 // AuditClasses are the classes records are trimmed within.
-var AuditClasses = []string{"normal", "refused", "signin"}
+var AuditClasses = []string{"normal", "refused", "signin", "read"}
 
 func class(c string) string {
 	if c == "" {

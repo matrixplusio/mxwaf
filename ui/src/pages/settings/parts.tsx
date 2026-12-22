@@ -4,6 +4,7 @@ import { CountUp } from "../../components/CountUp.tsx";
 import { I, type IconName } from "../../components/icons.tsx";
 import { KpiIcon, NotWired } from "../../components/ui.tsx";
 import { useLang } from "../../lib/i18n.tsx";
+import { dateTime } from "../../lib/time.ts";
 
 // Presentational pieces of the settings pages. The same ideas live in the application and
 // attack pages; they are copied here so this lazily loaded chunk does not pull those pages in.
@@ -39,8 +40,7 @@ export function KpiRow({ items, sample }: { items: KpiItem[]; sample?: boolean }
 }
 
 export function exact(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+  return dateTime(iso);
 }
 
 export function ago(iso: string, t: T, now = Date.now()): string {

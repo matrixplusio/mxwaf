@@ -24,6 +24,7 @@ import { Kpi, ModuleRow, RankRows, ago } from "./detailParts.tsx";
 import { authKindsText, bytesText, eventCategory, features, firstWaf, ownPolicies, routeAuth, routeState } from "./model.ts";
 import { ModeBadge, ModeSwitch, ProtectionModal, StateBadge, writeBlock } from "./parts.tsx";
 import "./apps.css";
+import { dateTime } from "../../lib/time.ts";
 
 type Tab = (typeof TABS)["app"][number];
 type T = (zh: string, en: string) => string;
@@ -791,7 +792,7 @@ function Advanced({ route, onChanged }: { route: Route; onChanged: () => void })
           <div className="kvr"><span className="k">{t("对象", "Object")}</span><span className="v mono">HTTPRoute {m.namespace}/{m.name}</span><span /></div>
           <div className="kvr"><span className="k">UID</span><span className="v mono">{m.uid ?? "—"}</span><span /></div>
           <div className="kvr"><span className="k">{t("资源版本", "Resource version")}</span><span className="v mono">{m.resourceVersion ?? "—"}</span><span /></div>
-          <div className="kvr"><span className="k">{t("创建时间", "Created")}</span><span className="v">{m.creationTimestamp ? new Date(m.creationTimestamp).toLocaleString() : "—"}</span><span /></div>
+          <div className="kvr"><span className="k">{t("创建时间", "Created")}</span><span className="v">{m.creationTimestamp ? dateTime(m.creationTimestamp) : "—"}</span><span /></div>
           <div className="kvr"><span className="k">{t("代理是否接受", "Accepted by proxies")}</span>
             <span className="v">{route.notAcceptedByProxies === "refused" ? <Badge tone="bad">{t("被拒绝", "Refused")}</Badge> : route.notAcceptedByProxies === "no" ? <Badge tone="good">{t("已接受", "Accepted")}</Badge> : <Badge tone="muted">{t("未确认", "Unconfirmed")}</Badge>}
               {route.notAcceptedByProxiesSeenFrom && <span className="faint"> · {t("观察自", "seen from")} {route.notAcceptedByProxiesSeenFrom}</span>}</span><span /></div>

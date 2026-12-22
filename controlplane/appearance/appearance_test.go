@@ -70,3 +70,49 @@ func TestParse(t *testing.T) {
 		t.Fatal(back, err)
 	}
 }
+
+func TestPages(t *testing.T) {
+	var s Settings
+	if s.PageText(PageNoSite) != *DefaultPages.NoSite || !s.IsZero() {
+		t.Fatal("unset pages are not the defaults")
+	}
+	s.Pages = &Pages{NotFound: &PageText{Title: "没有这个页面"}}
+	if got := s.PageText(PageNotFound); got.Title != "没有这个页面" || got.Message != DefaultPages.NotFound.Message {
+		t.Errorf("one field set: %+v", got)
+	}
+	if s.IsZero() {
+		t.Error("a page set is not zero")
+	}
+	// Empty texts are as unset.
+	if (Settings{Pages: &Pages{Timeout: &PageText{}}}).IsZero() != true {
+		t.Error("empty page text counts as set")
+	}
+	for _, bad := range []PageText{
+		{Title: strings.Repeat("x", MaxTitle+1)},
+		{Title: "a\nb"},
+		{Message: strings.Repeat("x", MaxPageMessage+1)},
+		{Message: "x‮y"},
+		{Message: " lead"},
+	} {
+		if len((Settings{Pages: &Pages{Welcome: &bad}}).Problems()) == 0 {
+			t.Errorf("%q passed", bad)
+		}
+	}
+	if p := (Settings{Pages: &Pages{Welcome: &PageText{Message: strings.Repeat("页", MaxPageMessage)}}}).Problems(); len(p) != 0 {
+		t.Errorf("at the bound: %v", p)
+	}
+	// Every page round-trips through what is stored.
+	all := Pages{}
+	for _, k := range AllPages {
+		all.Set(k, &PageText{Title: string(k), Message: strings.Repeat("长", MaxPageMessage)})
+	}
+	got, err := Parse(Encode(Settings{Pages: &all}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range AllPages {
+		if got.PageText(k).Title != string(k) {
+			t.Errorf("%s lost", k)
+		}
+	}
+}

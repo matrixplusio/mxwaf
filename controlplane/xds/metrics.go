@@ -19,6 +19,10 @@ var (
 		Name: "mxwaf_xds_rejected_total",
 		Help: "Configuration a proxy refused (NACK), by gateway and resource type. The proxy keeps its previous configuration.",
 	}, []string{"gateway", "type"})
+	accessLogStreams = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "mxwaf_xds_access_log_streams_total",
+		Help: "Access log streams from proxies, by outcome: opened, refused (the certificate is of no gateway served here), busy (too many open: the entries a refused stream carried are lost, and not counted in mxwaf_access_log_dropped_total).",
+	}, []string{"outcome"})
 	refusedStreams = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "mxwaf_xds_refused_requests_total",
 		Help: "Streams and requests refused because the proxy's certificate is of no gateway, or not of the one it claims.",
@@ -69,7 +73,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(connectedProxies, rejected, refusedStreams, publishes, removedGateways, proxiesWithoutSnapshot, contextSkipped, uninspectedRoutes, degradedRoutes, quotaEvicted, totalEvicted, rejectedRoutes, eventsEnabled)
+	metrics.Registry.MustRegister(connectedProxies, rejected, refusedStreams, accessLogStreams, publishes, removedGateways, proxiesWithoutSnapshot, contextSkipped, uninspectedRoutes, degradedRoutes, quotaEvicted, totalEvicted, rejectedRoutes, eventsEnabled)
 }
 
 // SetEventsEnabled says whether decision events are written.

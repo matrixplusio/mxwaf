@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/matrixplusio/mxwaf/controlplane/api/v1alpha1"
+	"github.com/matrixplusio/mxwaf/controlplane/filemode"
 	"github.com/matrixplusio/mxwaf/controlplane/kube"
 	"github.com/matrixplusio/mxwaf/controlplane/policy"
 )
@@ -615,6 +616,13 @@ func (s *server) audit(r *http.Request, rec auditRecord, status int, outcome str
 	}
 	if rec.after != nil {
 		auditSpec(f, "after", rec.after)
+	}
+	// Where the spec changed, for the audit page to say what a write did
+	// without reading the two specs side by side (walk 2026-12-21).
+	if rec.before != nil && rec.after != nil {
+		if c := filemode.Changes(rec.before, rec.after); len(c) > 0 {
+			f["changes"] = c
+		}
 	}
 	// Named as the caller's: nothing checks them.
 	if rec.note.Reason != "" {

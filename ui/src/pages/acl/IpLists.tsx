@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import type { ApiError } from "../../api/backend.ts";
 import type { AccessPolicy, AccessPolicySpec, AnyPolicy, DecisionEvent, IpGroupRef, Page } from "../../api/types.ts";
 import { I } from "../../components/icons.tsx";
-import { Async, ConditionBadge, Empty, ErrorBox, Panel } from "../../components/ui.tsx";
+import { Async, ConditionBadge, Empty, ErrorBox, Panel, Tip } from "../../components/ui.tsx";
 import { asApiError, readOnlyText, useApp, useLoad, type Loaded } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { accessWeakenings, withField, type Weakening } from "../../lib/policy.ts";
@@ -266,7 +266,7 @@ export function IpLists({ state, hits, onSaved }: { state: Loaded<Page<AnyPolicy
       <AclHits hits={hits} policies={items} />
       <div className="panel toolbar acl-bar">
         <Input allowClear size="small" style={{ width: 260 }} prefix={<I name="search" />} placeholder={t("查找地址或策略名", "Find an address or policy")} value={query} onChange={setQuery} />
-        <span className="faint acl-hint">{t("在检测之前生效：先看拒绝名单，再看放行名单。要拒绝所有人，请在拒绝名单加 0.0.0.0/0 和 ::/0。", "Applied before detection: the deny list first, then the allow list. To refuse everyone, deny 0.0.0.0/0 and ::/0.")}</span>
+        <Tip>{t("在检测之前生效：先看拒绝名单，再看放行名单。要拒绝所有人，请在拒绝名单加 0.0.0.0/0 和 ::/0。", "Applied before detection: the deny list first, then the allow list. To refuse everyone, deny 0.0.0.0/0 and ::/0.")}</Tip>
         {info.writable ? (
           <Button className="acl-new" size="small" type="primary" href={href.policyNew("access", namespace)} icon={<I name="plus" />}>{t("新建访问策略", "New access policy")}</Button>
         ) : (

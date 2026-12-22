@@ -2,7 +2,7 @@ import { Alert, Button, Form, Input, InputNumber, Message, Popconfirm, Radio, Se
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { ApiError } from "../api/backend.ts";
 import { I, type IconName } from "../components/icons.tsx";
-import { Async, Badge, ConditionBadge, ErrorBox, PageHead } from "../components/ui.tsx";
+import { Async, Badge, ConditionBadge, ErrorBox, PageHead, Tip } from "../components/ui.tsx";
 import type { AccessPolicySpec, AnyPolicy, BehaviorSpec, BehaviorThreshold, Condition, ContextSpec, InventoryRule, PolicyKind, TargetRef, WAFPolicySpec } from "../api/types.ts";
 import { asApiError, readOnlyText, useApp, useLoad } from "../lib/app.tsx";
 import { useLang } from "../lib/i18n.tsx";
@@ -30,7 +30,7 @@ const MAX_INVENTORIES = 10;
 
 function Field({ label, help, error, children }: { label: string; help?: ReactNode; error?: ReactNode; children: ReactNode }) {
   return (
-    <Form.Item label={label} extra={help} help={error} validateStatus={error ? "error" : undefined}>
+    <Form.Item label={help ? <>{label}<Tip>{help}</Tip></> : label} help={error} validateStatus={error ? "error" : undefined}>
       {children}
     </Form.Item>
   );
@@ -43,8 +43,7 @@ function Section({ icon, title, help, children, tone }: { icon: IconName; title:
       <header className="pe-sec-h">
         <span className="pe-sec-ic"><I name={icon} /></span>
         <div>
-          <h3>{title}</h3>
-          {help && <p>{help}</p>}
+          <h3>{title}{help && <Tip>{help}</Tip>}</h3>
         </div>
       </header>
       <div className="pe-sec-b">{children}</div>

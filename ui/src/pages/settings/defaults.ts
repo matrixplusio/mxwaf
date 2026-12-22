@@ -149,6 +149,33 @@ export function proxyProblem(raw: string, t: T): string | null {
   return null;
 }
 
+// The host file's rule (controlplane/fileconfig proxyRanges): any address or range. On a
+// host the balancer may run on the same machine, so loopback and the like are allowed
+// there (proxyLocal warns); only what can never name a proxy is refused, and /0.
+export function hostProxyProblem(raw: string, t: T): string | null {
+  const p = cidrProblem(raw);
+  if (p) return problemText(p, t);
+  const e = parseEntry(raw);
+  if (!e) return problemText("syntax", t);
+  if (e.bits === 0) return t("不能是 /0：那等于信任所有地址", "/0 is refused: it trusts every address");
+  if (e.bytes.every((x) => x === 0)) return t("不能是未指定地址", "Unspecified addresses are refused");
+  return null;
+}
+
+// A loopback range: every program on the host can then name its own client address.
+export function proxyLocal(raw: string): boolean {
+  const e = parseEntry(raw);
+  if (!e) return false;
+  const b = e.bytes;
+  if (b.length === 4) return b[0] === 127;
+  return b.slice(0, 15).every((x) => x === 0) && b[15] === 1;
+}
+
+export function localWarning(list: string[], t: T): string {
+  return t(`${list.join("、")} 是本机回环地址：这台主机上的任何程序都能借它冒充客户端地址。只在负载均衡就跑在这台主机上时这样填。`,
+    `${list.join(", ")} is loopback: any program on this host could then name its own client address. Only for a balancer running on this host.`);
+}
+
 // One spelling for one range, so "192.0.2.1" and "192.0.2.1/32" are one entry.
 export function proxyKey(raw: string): string {
   const e = parseEntry(raw);

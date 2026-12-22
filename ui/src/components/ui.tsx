@@ -38,6 +38,25 @@ export function ConditionBadge({ c }: { c?: Condition }) {
 // Marks where the API has nothing yet. Sample numbers exist only with the sample
 // backend (draft); a real control plane shows a dash or an empty state beside this
 // mark, so the wording must not claim a sample is on screen there.
+// The "?" beside a field or title: explanations stay out of the page until asked for, so
+// forms read clean. A span, not a button: a <label> hands clicks to its first button.
+export function Tip({ children }: { children: ReactNode }) {
+  const { t } = useLang();
+  const [open, setOpen] = useState(false);
+  // Opens on focus only when it comes from the keyboard: a dialog moving focus to its
+  // first control on open would otherwise pop the first field's tip unasked.
+  return (
+    <Tooltip position="top" trigger={["hover", "click"]} popupVisible={open} onVisibleChange={setOpen} content={<span className="tip-c">{children}</span>}>
+      <span className="tip" tabIndex={0} role="img" aria-label={t("说明", "About this")}
+        onFocus={(e) => { if (e.currentTarget.matches(":focus-visible")) setOpen(true); }}
+        onBlur={() => setOpen(false)}
+        onClick={(e) => e.preventDefault()}>
+        <I name="help" />
+      </span>
+    </Tooltip>
+  );
+}
+
 export function NotWired({ hint }: { hint?: string }) {
   const { t } = useLang();
   const draft = useDraft();
@@ -142,24 +161,37 @@ export function Async<T>({ state, children, rows, page }: { state: Loaded<T>; ch
   return <>{children(state.data)}</>;
 }
 
+// A sentence of explanation under a title is clutter: past a short status ("Read only",
+// "3 of 50") it goes behind the title's "?" instead.
+function textWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) w += ch.codePointAt(0)! > 0x2e80 ? 2 : 1;
+  return w;
+}
+export function splitSub(sub: ReactNode): { shown?: ReactNode; tip?: string } {
+  return typeof sub === "string" && textWidth(sub) > 24 ? { tip: sub } : { shown: sub };
+}
+
 export function PageHead({ title, sub, actions }: { title: ReactNode; sub?: ReactNode; actions?: ReactNode }) {
+  const { shown, tip } = splitSub(sub);
   return (
     <header className="page-head">
       <div>
-        <h1>{title}</h1>
-        {sub && <p>{sub}</p>}
+        <h1>{title}{tip && <Tip>{tip}</Tip>}</h1>
+        {shown && <p>{shown}</p>}
       </div>
       {actions && <div className="actions">{actions}</div>}
     </header>
   );
 }
 
-export function Panel({ title, sub, actions, children, className, flush, foot }: { title?: ReactNode; sub?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string; flush?: boolean; foot?: ReactNode }) {
+export function Panel({ title, sub: given, actions, children, className, flush, foot }: { title?: ReactNode; sub?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string; flush?: boolean; foot?: ReactNode }) {
+  const { shown: sub, tip } = title ? splitSub(given) : { shown: given, tip: undefined };
   return (
     <section className={`panel${className ? ` ${className}` : ""}`}>
       {(title || actions) && (
         <header className="panel-h">
-          {title && <h3>{title}</h3>}
+          {title && <h3>{title}{tip && <Tip>{tip}</Tip>}</h3>}
           {sub && <span className="sub">{sub}</span>}
           {actions && <div className="right">{actions}</div>}
         </header>

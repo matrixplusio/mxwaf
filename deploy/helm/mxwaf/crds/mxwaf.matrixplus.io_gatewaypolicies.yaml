@@ -91,6 +91,29 @@ spec:
                   1h30m.
                 pattern: ^([0-9]{1,5}(h|m|s|ms)){1,4}$
                 type: string
+              location:
+                description: |-
+                  Location is where the Gateway's sites are, for the dashboard's map;
+                  it changes nothing the Gateway does.
+                properties:
+                  country:
+                    pattern: ^[A-Z]{2}$
+                    type: string
+                  lat:
+                    pattern: ^-?[0-9]{1,2}(\.[0-9]{1,6})?$
+                    type: string
+                  lon:
+                    pattern: ^-?[0-9]{1,3}(\.[0-9]{1,6})?$
+                    type: string
+                  name:
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                required:
+                - lat
+                - lon
+                - name
+                type: object
               maxConnections:
                 description: |-
                   MaxConnections lowers the client connections each of the Gateway's

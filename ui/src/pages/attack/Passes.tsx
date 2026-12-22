@@ -5,7 +5,7 @@ import { areaLines } from "../../components/chartOptions.ts";
 import { CountUp } from "../../components/CountUp.tsx";
 import { EChart, usePalette, type ChartOption } from "../../components/EChart.tsx";
 import { I } from "../../components/icons.tsx";
-import { Async, Empty, Guide, Panel } from "../../components/ui.tsx";
+import { Async, Empty, Guide, Panel, Tip } from "../../components/ui.tsx";
 import type { Page, ReasonCount, WafEvent } from "../../api/types.ts";
 import type { Loaded } from "../../lib/app.tsx";
 import { useApp, useLoad } from "../../lib/app.tsx";
@@ -229,7 +229,7 @@ export function Passes({ since, summary }: { since: string; summary: Loaded<Page
                 <ReasonRank tone="mute" rows={byConfig} picked={reason} onPick={pick} empty={t("没有。路由关闭 WAF、协议升级或响应体不检查时会记在这里。", "None. Routes with WAF off, upgraded connections and uninspected responses are recorded here.")} />
               </Panel>
             </div>
-            <p className="ps-note"><I name="info" />{t("按原因计数：一个请求可有多个原因，合计可能多于请求数。事件可能在输出时丢弃（见指标 mxwaf_events_dropped），这里的数字是下限。", "Counted per reason: one request can have several, so the total can exceed the requests. Events can be dropped on output (see mxwaf_events_dropped), so these counts are lower bounds.")}</p>
+            <p className="ps-note">{t("按原因计数，数字是下限", "Counted per reason; lower bounds")}<Tip>{t("一个请求可有多个原因，合计可能多于请求数。事件可能在输出时丢弃（见指标 mxwaf_events_dropped），这里的数字是下限。", "One request can have several reasons, so the total can exceed the requests. Events can be dropped on output (see mxwaf_events_dropped), so these counts are lower bounds.")}</Tip></p>
             <div className="panel">
               <div className="atk-filters">
                 <b className="ps-tt">{reason ? text(reason) : t("明细", "Events")}</b>

@@ -162,15 +162,15 @@ func TestFromSummary(t *testing.T) {
 	if found != 2 || h.Regions.All.Codes["CN-BJ"] != 700 || h.Regions.All.Codes["US"] != 20 || h.Regions.Blocked.Unknown != 14 {
 		t.Errorf("%d %+v", found, h.Regions)
 	}
-	items, unknown, unresolved := ScopeRegions(&h.Regions.All, "")
+	items, unknown, unresolved, _ := ScopeRegions(&h.Regions.All, "")
 	if len(items) != 2 || items[0] != (RegionItem{"CN", 700}) || unknown != 0 || unresolved != 480 {
 		t.Errorf("%v %d %d", items, unknown, unresolved)
 	}
-	items, unknown, _ = ScopeRegions(&h.Regions.All, "US")
+	items, unknown, _, _ = ScopeRegions(&h.Regions.All, "US")
 	if len(items) != 0 || unknown != 20 {
 		t.Errorf("country level only: %v %d", items, unknown)
 	}
-	items, _, _ = ScopeRegions(&h.Regions.All, "CN")
+	items, _, _, _ = ScopeRegions(&h.Regions.All, "CN")
 	if len(items) != 1 || items[0].Code != "CN-BJ" {
 		t.Errorf("%v", items)
 	}
@@ -309,5 +309,34 @@ func TestRateBuffer(t *testing.T) {
 	a := BuildRate(rows, Scope{Pairs: []Pair{{Gateway: "g", Namespace: "shop"}}}, slot.Add(5*time.Second), 3)
 	if a.Requests[2] != 25 || a.Instances[2] != 2 || a.ExpectedInstances != 2 || a.Requests[0] != 0 {
 		t.Errorf("%+v", a)
+	}
+}
+
+func TestInternalNotUnknown(t *testing.T) {
+	var r Region
+	nets := []Network{
+		{Prefix: netip.MustParsePrefix("10.0.0.0/24"), Count: 300},
+		{Prefix: netip.MustParsePrefix("192.168.1.0/24"), Count: 2},
+		{Prefix: netip.MustParsePrefix("127.0.0.0/24"), Count: 24},
+		{Prefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64, 3}), 24), Count: 4}, // shared (RFC 6598)
+		{Prefix: netip.MustParsePrefix("fd00:1:2::/48"), Count: 5},
+		{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Count: 7},
+	}
+	found, notFound := placeNetworks(NoResolver{}, nets, 9, &r)
+	if found != 0 || notFound != 1 || r.Internal != 335 || r.Unknown != 7 || r.Unresolved != 9 {
+		t.Fatalf("%d %d %+v", found, notFound, r)
+	}
+	var sum Region
+	sum.Add(&r)
+	sum.Add(&r)
+	if sum.Internal != 670 {
+		t.Errorf("Add: %+v", sum)
+	}
+	_, unknown, _, internal := ScopeRegions(&sum, "")
+	if unknown != 14 || internal != 670 {
+		t.Errorf("world: %d %d", unknown, internal)
+	}
+	if _, _, _, internal := ScopeRegions(&sum, "CN"); internal != 0 {
+		t.Errorf("country: %d", internal)
 	}
 }

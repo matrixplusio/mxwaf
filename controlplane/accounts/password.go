@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
@@ -33,10 +34,15 @@ const (
 	maxArgonThreads = 4
 )
 
-// MinPassword and MaxPassword bound a password, in bytes.
+// MinPassword and MaxPassword bound a password, in bytes. MinPassword is
+// the built-in shortest, and what the command line and the first
+// administrator's password hold to; the sign-in rules (section 6c of
+// docs/design/ui-accounts.md) may set it down to PasswordFloor, which an
+// administrator does as a loosening, with a reason.
 const (
-	MinPassword = 12
-	MaxPassword = 1024
+	MinPassword   = 12
+	PasswordFloor = 10
+	MaxPassword   = 1024
 )
 
 // hashesAtOnce bounds the hashes under way, and with them the memory that
@@ -59,12 +65,140 @@ var ErrBusy = errors.New("too many sign-ins under way")
 var ErrWeakPassword = errors.New("the password must be 12 to 1024 bytes of valid UTF-8, must not contain the account's or the product's name, " +
 	"and must not be a common word, a keyboard or alphabet run, or a repeat dressed up with digits and symbols")
 
-// CheckPassword applies the policy to a new password.
-func CheckPassword(name, password string) error {
-	if len(password) < MinPassword || len(password) > MaxPassword || !utf8.ValidString(password) || weak(name, password) {
-		return ErrWeakPassword
+// The rule a refused password broke, so that its owner is told which
+// (walk 2026-12-21: one sentence listing every rule left them guessing).
+// It is their own new password: naming the rule tells no one else anything.
+const (
+	WeakLength        = "length"
+	WeakEncoding      = "encoding"
+	WeakAccountName   = "account-name"
+	WeakProductName   = "product-name"
+	WeakCharClasses   = "char-classes"
+	WeakFewCharacters = "few-characters"
+	WeakCommonWord    = "common-word"
+	WeakRun           = "run"
+	WeakRepeat        = "repeat"
+	WeakKeyboard      = "keyboard"
+)
+
+// weakPassword is ErrWeakPassword with the rule it broke and the shortest
+// length in force, which its text gives.
+type weakPassword struct {
+	min     int
+	reason  string
+	classes int
+}
+
+func (w weakPassword) Error() string {
+	return strings.Replace(ErrWeakPassword.Error(), "12 to", strconv.Itoa(w.min)+" to", 1) + " (" + w.reason + ")"
+}
+
+func (w weakPassword) Is(target error) bool { return target == ErrWeakPassword }
+
+// WeakReason is the rule a refused password broke and the shortest length
+// in force, or "" when err is not a refused password.
+func WeakReason(err error) (reason string, min int) {
+	var w weakPassword
+	if errors.As(err, &w) {
+		return w.reason, w.min
+	}
+	return "", 0
+}
+
+// RefusedClasses is the kinds of character asked for when err is a password
+// refused for having too few of them, else 0.
+func RefusedClasses(err error) int {
+	var w weakPassword
+	if errors.As(err, &w) && w.reason == WeakCharClasses {
+		return w.classes
+	}
+	return 0
+}
+
+// PasswordRules are what a new password is held to (section 6c of
+// docs/design/ui-accounts.md). The zero value of AllowWeak and Classes is
+// the strict built-in rule, so a rule not set loosens nothing.
+type PasswordRules struct {
+	// Min is the shortest, in bytes; below PasswordFloor counts as that.
+	Min int
+	// AllowWeak turns off the pattern rules (common words, runs, repeats,
+	// keyboard walks, few different characters). The length, the account's
+	// and the product's name, and the current password still count.
+	AllowWeak bool
+	// Classes is how many kinds of character are asked for, of lower-case,
+	// upper-case, digits and anything else; 0 asks for none, past 4 is 4.
+	Classes int
+}
+
+// CheckPassword applies the policy to a new password, at the built-in
+// shortest length.
+func CheckPassword(name, password string) error { return CheckPasswordMin(name, password, MinPassword) }
+
+// CheckPasswordMin applies the built-in policy with min bytes the shortest.
+func CheckPasswordMin(name, password string, min int) error {
+	return CheckPasswordRules(name, password, PasswordRules{Min: min})
+}
+
+// CheckPasswordRules applies r to a new password; the error names the first
+// rule broken (WeakReason).
+func CheckPasswordRules(name, password string, r PasswordRules) error {
+	shortest := max(r.Min, PasswordFloor)
+	// Past the range is all four, as Limits keeps it: never fewer.
+	classes := r.Classes
+	if classes < 0 || classes > 4 {
+		classes = 4
+	}
+	reason := ""
+	switch {
+	case len(password) < shortest || len(password) > MaxPassword:
+		reason = WeakLength
+	case !utf8.ValidString(password):
+		reason = WeakEncoding
+	default:
+		reason = weakName(name, password)
+		if reason == "" && charClasses(password) < classes {
+			reason = WeakCharClasses
+		}
+		if reason == "" && !r.AllowWeak {
+			reason = weakShape(password)
+		}
+	}
+	if reason != "" {
+		return weakPassword{min: shortest, reason: reason, classes: classes}
 	}
 	return nil
+}
+
+// charClasses counts the kinds of character in s: lower-case a-z,
+// upper-case A-Z, digits, and anything else that shows (symbols, the space,
+// other scripts), which is how the setting describes them. Characters that
+// do not show, control and format characters and spaces other than the
+// plain one, count as none (review L-2): a zero-width space must not make
+// up a kind the administrator who asked for symbols cannot see.
+func charClasses(s string) int {
+	var lower, upper, digit, other bool
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z':
+			lower = true
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= '0' && r <= '9':
+			digit = true
+		case r == ' ':
+			other = true
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) || r == utf8.RuneError:
+		default:
+			other = true
+		}
+	}
+	n := 0
+	for _, b := range []bool{lower, upper, digit, other} {
+		if b {
+			n++
+		}
+	}
+	return n
 }
 
 // ErrFirstPassword is a first administrator's password that cannot be one
@@ -106,18 +240,33 @@ var leet = strings.NewReplacer("0", "o", "1", "i", "3", "e", "4", "a", "5", "s",
 // weak applies the pattern rules of docs/design/ui-accounts.md: the
 // account's or the product's name anywhere; a word of commonWords, a run
 // or a repeat as all the letters there are; or very few distinct
-// characters. Letters are compared in lower case and with stand-ins read
-// back.
-func weak(name, password string) bool {
+// characters. It returns the rule broken, or "". Letters are compared in
+// lower case and with stand-ins read back.
+func weak(name, password string) string {
+	if r := weakName(name, password); r != "" {
+		return r
+	}
+	return weakShape(password)
+}
+
+// weakName is the name a password contains, read as typed and with
+// stand-ins: the rule that stays when the pattern rules are off.
+func weakName(name, password string) string {
 	lower := strings.ToLower(password)
 	read := leet.Replace(lower)
-	for _, n := range []string{strings.ToLower(name), "mxwaf"} {
-		if len(n) >= 3 && (strings.Contains(lower, n) || strings.Contains(read, n)) {
-			return true
+	for _, n := range []struct{ name, reason string }{{strings.ToLower(name), WeakAccountName}, {"mxwaf", WeakProductName}} {
+		if len(n.name) >= 3 && (strings.Contains(lower, n.name) || strings.Contains(read, n.name)) {
+			return n.reason
 		}
 	}
+	return ""
+}
+
+// weakShape is the pattern rule a password breaks, "" for none.
+func weakShape(password string) string {
+	lower := strings.ToLower(password)
 	if distinct(lower) < 5 {
-		return true
+		return WeakFewCharacters
 	}
 	letters := func(s string) string {
 		return strings.Map(func(r rune) rune {
@@ -140,16 +289,36 @@ func weak(name, password string) bool {
 			}
 			return -1
 		}, lower)
-		return run(digits) || repeats(digits)
+		switch {
+		case run(digits):
+			return WeakRun
+		case repeats(digits):
+			return WeakRepeat
+		}
+		return ""
 	}
 	// Read with stand-ins and as typed: "1qaz2wsx3edc" is a keyboard walk
 	// whose 3 is a digit, not an e.
-	for _, core := range []string{letters(leet.Replace(trimmed)), letters(trimmed)} {
-		if commonWords[core] || commonWords[repeatUnit(core)] || (len(core) >= 3 && run(core)) || repeats(core) {
-			return true
+	// The shape is named before the word list: "abc" and "qazwsxedc" sit on
+	// the list too, yet "ABCabc-123@" reads as a repeat and "1qaz2wsx3edc"
+	// as a keyboard walk to the person choosing the password.
+	cores := []string{letters(leet.Replace(trimmed)), letters(trimmed)}
+	for _, core := range cores {
+		switch {
+		case len(core) >= 3 && run(core):
+			return WeakRun
+		case repeats(core):
+			return WeakRepeat
+		case keyboardWalk(core):
+			return WeakKeyboard
 		}
 	}
-	return false
+	for _, core := range cores {
+		if commonWords[core] || commonWords[repeatUnit(core)] {
+			return WeakCommonWord
+		}
+	}
+	return ""
 }
 
 func distinct(s string) int {
@@ -188,6 +357,45 @@ func run(s string) bool {
 		}
 	}
 	return true
+}
+
+// keyLines are the QWERTY rows and columns a finger walks along.
+var keyLines = func() []string {
+	lines := []string{"qwertyuiop", "asdfghjkl", "zxcvbnm", "qaz", "wsx", "edc", "rfv", "tgb", "yhn", "ujm", "ik", "ol"}
+	for _, l := range lines[:len(lines):len(lines)] {
+		b := []byte(l)
+		for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
+			b[i], b[j] = b[j], b[i]
+		}
+		lines = append(lines, string(b))
+	}
+	return lines
+}()
+
+// keyboardWalk says whether s is made only of keyboard runs of three keys
+// or more, rows or columns, either way: "qwertyuiopasdfgh", "qazwsxedc",
+// "poiuytrewq". A list of known walks misses their joins. Linear: a run is
+// at most a row long.
+func keyboardWalk(s string) bool {
+	if len(s) < 6 {
+		return false
+	}
+	ok := make([]bool, len(s)+1)
+	ok[0] = true
+	for i := 3; i <= len(s); i++ {
+		for j := max(0, i-10); j <= i-3 && !ok[i]; j++ {
+			if !ok[j] {
+				continue
+			}
+			for _, l := range keyLines {
+				if strings.Contains(l, s[j:i]) {
+					ok[i] = true
+					break
+				}
+			}
+		}
+	}
+	return ok[len(s)]
 }
 
 // repeatUnit is the shortest unit s is made of, or s.

@@ -110,9 +110,20 @@ func CheckDSN(dsn string) (*pgxpool.Config, error) {
 		// pgx's message can quote the connection string, password included.
 		return nil, errors.New("the database connection string does not parse")
 	}
+	// A unix socket reaches only a server on this host, through a
+	// directory the file system guards: there is nothing for TLS to
+	// protect. Every host must be one, fallbacks included, or a name could
+	// send the connection over the network in clear.
+	local := strings.HasPrefix(cfg.ConnConfig.Host, "/")
+	for _, f := range cfg.ConnConfig.Fallbacks {
+		local = local && strings.HasPrefix(f.Host, "/")
+	}
+	if local {
+		return cfg, nil
+	}
 	t := cfg.ConnConfig.TLSConfig
 	if t == nil || t.InsecureSkipVerify || t.ServerName == "" || len(cfg.ConnConfig.Fallbacks) > 0 {
-		return nil, errors.New("the database connection string must have sslmode=verify-full")
+		return nil, errors.New("the database connection string must have sslmode=verify-full, or reach a unix socket on this host")
 	}
 	return cfg, nil
 }
@@ -204,6 +215,15 @@ type Options struct {
 	FlushEvery  time.Duration
 	Writers     int
 	Retention   time.Duration
+	// RetentionNow, if set, is read at each round of deletion and in the
+	// status: a duration replacing Retention, none (false, d zero) to keep
+	// Retention, or false with d negative when the setting cannot be read,
+	// and then no partition is dropped that round.
+	RetentionNow func() (d time.Duration, set bool)
+	// OnRetention, if set, hears the retention in effect at each round, on
+	// every replica, when it can be read: what depends on it, such as the
+	// default write rate, follows a changed setting without a restart.
+	OnRetention func(time.Duration)
 	MaxBytes    int64
 	// PassesStopAt is the part of MaxBytes after which only blocked events are
 	// written, so that a flood of passes leaves room for what was stopped. 0
@@ -244,6 +264,22 @@ type Store struct {
 	measureFails  atomic.Int32
 	traffic       *trafficState
 	started       time.Time
+}
+
+// retention is how long events are kept now, and false when the setting
+// cannot be read.
+func (s *Store) retention() (time.Duration, bool) {
+	if s.opts.RetentionNow == nil {
+		return s.opts.Retention, true
+	}
+	d, set := s.opts.RetentionNow()
+	switch {
+	case set:
+		return d, true
+	case d < 0:
+		return s.opts.Retention, false
+	}
+	return s.opts.Retention, true
 }
 
 // Open connects and readies the schema. The database's address and
@@ -711,6 +747,9 @@ func partitionTime(name string) (time.Time, bool) {
 // partition: a flood of events would otherwise erase the record of what came
 // before it. See Store.Full for what the size limit does.
 func (s *Store) Maintain(ctx context.Context) error {
+	if keep, ok := s.retention(); ok && s.opts.OnRetention != nil {
+		s.opts.OnRetention(keep)
+	}
 	got, err := s.withLock(ctx, false, func(c *pgxpool.Conn) error {
 		now := s.now().UTC().Truncate(time.Hour)
 		for h := -1; h <= 2; h++ {
@@ -750,7 +789,13 @@ func (s *Store) Maintain(ctx context.Context) error {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		cutoff := s.now().Add(-s.opts.Retention)
+		keep, ok := s.retention()
+		if !ok {
+			// A setting that cannot be read deletes nothing: the flag may be
+			// shorter than what it was keeping. The size bound still holds.
+			parts = nil
+		}
+		cutoff := s.now().Add(-keep)
 		for _, p := range parts {
 			if !p.at.Add(time.Hour).Before(cutoff) {
 				continue
@@ -761,6 +806,13 @@ func (s *Store) Maintain(ctx context.Context) error {
 			s.log.Info("dropped an event partition", "partition", p.name, "bytes", p.size)
 		}
 		if s.traffic != nil {
+			if ok {
+				// The API bounds queries by it: it follows the setting too.
+				if _, err := c.Exec(ctx, `INSERT INTO traffic_state (key, value) VALUES ('event_retention_seconds', $1)
+					ON CONFLICT (key) DO UPDATE SET value = excluded.value`, fmt.Sprint(int64(keep/time.Second))); err != nil {
+					return err
+				}
+			}
 			return s.maintainTraffic(ctx, c)
 		}
 		return nil

@@ -25,6 +25,14 @@ const EnvoyVersion = "1.39.4"
 type Gateway struct {
 	Name     string
 	Settings policy.GatewaySettings
+	// Look is the installation's block page look, already checked. The
+	// page shown to a browser an access list refuses wears it too.
+	Look appearance.Settings
+	// Welcome answers a listener with no route with the welcome page and
+	// 200, so that a fresh install shows it works. Off, it is a 404 with
+	// the missing-site page, as Gateway API expects of a host nothing
+	// serves.
+	Welcome bool
 	// TrustedProxies are the addresses of the proxies in front of the
 	// gateway, such as a cloud load balancer. X-Forwarded-For is believed
 	// only as far as it was written by them: Envoy walks it from the right,
@@ -350,6 +358,8 @@ const (
 	// weighted by their matchers (see matchWeight), as each method, header or
 	// query matcher is repeated with the entry.
 	MaxRouteEntries = 200000
+	// MaxListeners bounds a gateway's listeners.
+	MaxListeners = 64
 	// MaxTrustedProxies bounds Gateway.TrustedProxies.
 	MaxTrustedProxies = 64
 )
@@ -357,7 +367,7 @@ const (
 const (
 	maxNameLen        = 253
 	maxPathLen        = 1024
-	maxListeners      = 64
+	maxListeners      = MaxListeners
 	maxRoutes         = MaxRoutes
 	maxHostnames      = MaxHostnamesPerRoute
 	maxEndpoints      = 1024
@@ -502,7 +512,7 @@ func quote(s string) string {
 
 // routeFieldProblems checks one route on its own: everything except the
 // rules that involve other routes.
-func routeFieldProblems(r Route, allowLoopback bool) []string {
+func routeFieldProblems(r Route, allowLoopback bool, cas *caMemo) []string {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
@@ -591,7 +601,7 @@ func routeFieldProblems(r Route, allowLoopback bool) []string {
 			add("backend %s has no endpoints", b.Name)
 		}
 		if b.TLS != nil {
-			for _, p := range upstreamTLSProblems(b.TLS) {
+			for _, p := range upstreamTLSProblems(b.TLS, cas) {
 				add("backend %s: %s", b.Name, p)
 			}
 		}
@@ -630,13 +640,35 @@ func ValidateRoute(r Route, allowLoopback bool) []string {
 	if strings.HasPrefix(r.Name, guardPrefix) {
 		problems = append(problems, "route names starting with "+guardPrefix+" are reserved")
 	}
-	return append(problems, routeFieldProblems(r, allowLoopback)...)
+	return append(problems, routeFieldProblems(r, allowLoopback, nil)...)
 }
 
 // Validate returns one message per problem, or nil. Generate refuses a
 // gateway that has any.
-func (g Gateway) Validate() []string {
+func (g Gateway) Validate() []string { return g.validate(nil) }
+
+// Usage is what a gateway holds of the limits Validate enforces, counted
+// the way Validate counts them. A count stops where Validate gave up: it is
+// then already past its limit.
+type Usage struct {
+	Listeners, Routes, Hostnames, Backends, Endpoints, AccessEntries int
+}
+
+// Usage counts g against the limits of Validate (MaxListeners, MaxRoutes,
+// MaxTotalHostnames, MaxTotalClusters, MaxTotalEndpoints) and its
+// access-list entries (GatewayAccessEntries).
+func (g Gateway) Usage() Usage {
+	var u Usage
+	g.validate(&u)
+	u.Listeners = len(g.Listeners)
+	u.AccessEntries = GatewayAccessEntries(g)
+	return u
+}
+
+func (g Gateway) validate(u *Usage) []string {
 	var problems []string
+	// Backends sharing one CA are checked once (review6 H-3).
+	cas := &caMemo{}
 	add := func(format string, args ...any) {
 		switch {
 		case len(problems) < maxProblems:
@@ -726,6 +758,11 @@ func (g Gateway) Validate() []string {
 	routes, hostnames, endpoints := 0, 0, 0
 	clusterNames := map[string]bool{}
 	endpointsCounted := map[string]bool{}
+	if u != nil {
+		defer func() {
+			u.Routes, u.Hostnames, u.Backends, u.Endpoints = routes, hostnames, len(clusterNames), endpoints
+		}()
+	}
 	for _, l := range g.Listeners {
 		if !validName(l.Name) {
 			add("listener name is not a valid name: %s", quote(l.Name))
@@ -820,7 +857,7 @@ func (g Gateway) Validate() []string {
 				add("%s is defined twice", where)
 			}
 			routeNames[r.Name] = true
-			for _, msg := range routeFieldProblems(r, g.AllowLoopbackBackends) {
+			for _, msg := range routeFieldProblems(r, g.AllowLoopbackBackends, cas) {
 				add("%s: %s", where, msg)
 			}
 			switch {
@@ -906,7 +943,7 @@ func (g Gateway) Validate() []string {
 				if b.Discovered {
 					sig += "\x00discovered"
 				}
-				sig += b.TLS.signature() + b.Policy.signature()
+				sig += b.TLS.signatureWith(cas) + b.Policy.signature()
 				// A mirror's cluster is a copy of its backend's: one
 				// backend still has one definition.
 				name := strings.TrimSuffix(b.Name, mirrorSuffix)

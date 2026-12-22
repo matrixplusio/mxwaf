@@ -15,6 +15,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/matrixplusio/mxwaf/controlplane/appearance"
+	"github.com/matrixplusio/mxwaf/controlplane/envoycfg"
 	"github.com/matrixplusio/mxwaf/controlplane/eventstore"
 	"github.com/matrixplusio/mxwaf/controlplane/provision"
 )
@@ -143,13 +144,43 @@ type appearanceView struct {
 	ResourceVersion string `json:"resourceVersion"`
 	ConfigMap       string `json:"configMap"`
 	// Problem says why the settings shown are not what is stored: missing
-	// (the ConfigMap is gone) or unreadable (written past the API).
-	Problem string `json:"problem,omitempty"`
+	// (the ConfigMap is gone) or unreadable (written past the API); or, on
+	// a host, left-out: stored, but not on the gateways in LeftOutOn, whose
+	// WAF configuration is not valid with it.
+	Problem   string   `json:"problem,omitempty"`
+	LeftOutOn []string `json:"leftOutOn,omitempty"`
+	// ErrorPages are the pages a gateway answers a browser with for 404,
+	// 502, 503 and 504 when none of its own is set, built from the
+	// settings shown, as plain bodies an error page may be saved as: what
+	// the console shows and starts an edit from.
+	ErrorPages []errorPageView `json:"errorPages"`
+}
+
+// errorPageView has the shape of an error page in a host configuration.
+type errorPageView struct {
+	Status      uint32 `json:"status"`
+	ContentType string `json:"contentType"`
+	Body        string `json:"body"`
+}
+
+func errorPageDefaults(look appearance.Settings) []errorPageView {
+	var out []errorPageView
+	for _, status := range envoycfg.ErrorPageStatuses {
+		if page, ok := envoycfg.ErrorPageDefault(look, status); ok {
+			out = append(out, errorPageView{Status: status, ContentType: "text/html", Body: page})
+		}
+	}
+	return out
 }
 
 func appearanceDefaults() appearance.Settings {
 	on := true
-	return appearance.Settings{Title: appearance.DefaultTitle, Description: appearance.DefaultDescription, BrandColor: appearance.DefaultBrandColor, PoweredBy: &on}
+	pages := appearance.Pages{}
+	for _, k := range appearance.AllPages {
+		t := appearance.Settings{}.PageText(k)
+		pages.Set(k, &t)
+	}
+	return appearance.Settings{Title: appearance.DefaultTitle, Description: appearance.DefaultDescription, BrandColor: appearance.DefaultBrandColor, PoweredBy: &on, Pages: &pages}
 }
 
 // missingSettings is the detail of a ConfigMap that is gone.
@@ -182,6 +213,12 @@ func (s *server) getAppearance(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Log.Error(err, "reading the page settings", "request", requestID(r))
 		problem(w, r, http.StatusServiceUnavailable, "")
 		return
+	}
+	v.ErrorPages = errorPageDefaults(v.Settings)
+	if v.Problem == "" && s.cfg.AppearanceLeftOut != nil {
+		if v.LeftOutOn = s.cfg.AppearanceLeftOut(); len(v.LeftOutOn) > 0 {
+			v.Problem = "left-out"
+		}
 	}
 	writeJSON(w, http.StatusOK, v)
 }

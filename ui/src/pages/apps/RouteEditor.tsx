@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import type { ApiError } from "../../api/backend.ts";
 import type { Route } from "../../api/types.ts";
 import { I } from "../../components/icons.tsx";
-import { ErrorBox } from "../../components/ui.tsx";
+import { ErrorBox, Tip } from "../../components/ui.tsx";
 import { asApiError, useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { editChanges, formFromSpec, hostnameCovered, listenerChoices, routeSpec, servicesOf, splitHostnames, wizardProblems, type EditChange, type WizardForm } from "../../lib/wizard.ts";
@@ -43,7 +43,8 @@ export function RouteEditor({ route, onClose, onSaved }: { route: Route; onClose
     );
   }
 
-  const choices = gateways.data ? listenerChoices(gateways.data, ns) : [];
+  // A redirect goes on HTTP listeners only: on one with TLS it would send HTTPS on to itself.
+  const choices = (gateways.data ? listenerChoices(gateways.data, ns) : []).filter((c) => !start.redirect || c.protocol === "HTTP");
   const current = form.gateway;
   const startGw = start.gateway;
   // The route's own parent stays offered even where the list cannot show it (no right to
@@ -107,16 +108,19 @@ export function RouteEditor({ route, onClose, onSaved }: { route: Route; onClose
         </div>
 
         <label className="atk-field">
-          <span className="lbl">{t("域名", "Hostnames")}</span>
+          <span className="lbl">{t("域名", "Hostnames")}<Tip>{t("逗号或空格分隔，最多 16 个；不填则接收监听器上的所有域名。", "Comma or space separated, at most 16; empty takes every hostname of the listener.")}</Tip></span>
           <Input value={form.hostnames} onChange={(v) => setForm({ ...form, hostnames: v })} status={problems.includes("hostnames") ? "error" : undefined} />
-          <span className="help">{t("逗号或空格分隔，最多 16 个；不填则接收监听器上的所有域名。", "Comma or space separated, at most 16; empty takes every hostname of the listener.")}</span>
         </label>
         {uncovered.length > 0 && <div className="atk-callout warn"><I name="alert" /><div>{t(`监听器只接收 ${picked?.hostname}，这些域名不会生效：${uncovered.join(", ")}`, `The listener takes only ${picked?.hostname}; these will not apply: ${uncovered.join(", ")}`)}</div></div>}
 
-        <div className="atk-field">
-          <span className="lbl">{t("规则", "Rules")}</span>
-          <RulesEditor rules={form.rules} onChange={(rules) => setForm({ ...form, rules })} bad={(f) => problems.includes(f)} fixedBackends namespace={ns} />
-        </div>
+        {form.redirect ? (
+          <div className="atk-callout"><I name="info" /><div>{t("这条路由只做 HTTP 跳 HTTPS（301，主机和路径不变），不转发到后端。", "This route only sends HTTP on to HTTPS (301, host and path kept); it forwards to no backend.")}</div></div>
+        ) : (
+          <div className="atk-field">
+            <span className="lbl">{t("规则", "Rules")}</span>
+            <RulesEditor rules={form.rules} onChange={(rules) => setForm({ ...form, rules })} bad={(f) => problems.includes(f)} fixedBackends namespace={ns} />
+          </div>
+        )}
 
         {changes.length > 0 && (
           <div className="atk-callout warn">

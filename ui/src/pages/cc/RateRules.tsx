@@ -4,7 +4,7 @@ import { useState, type ReactElement } from "react";
 import type { ApiError } from "../../api/backend.ts";
 import type { BehaviorRate, BehaviorSpec, RateAction, WAFPolicy, WAFPolicySpec } from "../../api/types.ts";
 import { I } from "../../components/icons.tsx";
-import { Badge, Drawer, Empty, ErrorBox, type Tone } from "../../components/ui.tsx";
+import { Badge, Drawer, Empty, ErrorBox, Tip, type Tone } from "../../components/ui.tsx";
 import { asApiError, readOnlyText, useApp } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { wafWeakenings, withField, type Weakening } from "../../lib/policy.ts";
@@ -232,24 +232,21 @@ function RateRuleDrawer({ policy, rule, onClose, onSaved, onConflict }: { policy
       )}
       {policy.spec.mode === "Observe" && <Alert type="info" content={t("策略处于观测模式：超过阈值只记录，并在事件里写明拦截会怎么做（429、403 或验证）。", "The policy observes: going over only records, and the event says what blocking would do (429, 403 or a challenge).")} />}
 
-      <label className="cc-f"><span>{t("名称", "Name")}</span>
+      <label className="cc-f"><span>{t("名称", "Name")}<Tip>{t("小写字母、数字与 -，最多 63 个，策略内不重复。", "Lower-case letters, digits and -, at most 63, unique in the policy.")}</Tip></span>
         <Input size="small" value={r.name} maxLength={63} placeholder="api-burst" onChange={(v) => set("name", v)} />
-        <span className="faint cc-help">{rule && r.name !== rule.name
-          ? t("改名等于删掉旧规则、加一条新规则：计数从零开始，保存时按放宽确认。", "A new name is the old rule removed and a new one added: counts start from zero, and the save is confirmed as relaxing.")
-          : t("小写字母、数字与 -，最多 63 个，策略内不重复。", "Lower-case letters, digits and -, at most 63, unique in the policy.")}</span>
+        {rule && r.name !== rule.name && <span className="faint cc-help">{t("改名等于删掉旧规则、加一条新规则：计数从零开始，保存时按放宽确认。", "A new name is the old rule removed and a new one added: counts start from zero, and the save is confirmed as relaxing.")}</span>}
       </label>
 
       <div className="cc-grid2">
-        <label className="cc-f"><span>{t("路径匹配", "Path match")}</span>
+        <div className="cc-f"><span>{t("路径匹配", "Path match")}</span>
           <Radio.Group type="button" size="small" value={r.pathMatch ?? "Prefix"} onChange={(v: "Prefix" | "Exact") => set("pathMatch", v === "Exact" ? "Exact" : rule?.pathMatch ? "Prefix" : undefined)}
             options={[{ label: t("前缀", "Prefix"), value: "Prefix" }, { label: t("精确", "Exact"), value: "Exact" }]} />
-        </label>
-        <label className="cc-f"><span>{t("路径", "Path")}</span>
+        </div>
+        <label className="cc-f"><span>{t("路径", "Path")}<Tip>{t("与去掉查询串、规范化之后的路径比较（解一次百分号编码、合并 /、去 ;参数、解析 . 与 ..），不分大小写。规则路径要直接写成规范形式。", "Compared with the path without its query, normalised (percent-decoded once, runs of / merged, ;parameters dropped, . and .. resolved), ignoring case. Write the rule's path in that form.")}</Tip></span>
           <Input size="small" value={r.path} maxLength={1024} placeholder="/api/" className="mono" onChange={(v) => set("path", v)} />
         </label>
       </div>
       <div className="cc-hints">
-        <p className="faint cc-help">{t("与去掉查询串、规范化之后的路径比较（解一次百分号编码、合并 /、去 ;参数、解析 . 与 ..），不分大小写。规则路径要直接写成规范形式。", "Compared with the path without its query, normalised (percent-decoded once, runs of / merged, ;parameters dropped, . and .. resolved), ignoring case. Write the rule's path in that form.")}</p>
         {(r.pathMatch ?? "Prefix") === "Prefix" && r.path.length > 1 && !r.path.endsWith("/") && (
           <p className="faint cc-help"><I name="info" />{t(`前缀按字节比较：${r.path} 也会命中 ${r.path}v2；要按段匹配写成 ${r.path}/`, `Prefixes compare bytes: ${r.path} also matches ${r.path}v2; write ${r.path}/ to match by segment`)}</p>
         )}
@@ -258,11 +255,10 @@ function RateRuleDrawer({ policy, rule, onClose, onSaved, onConflict }: { policy
         )}
       </div>
 
-      <label className="cc-f"><span>{t("方法", "Methods")}</span>
+      <div className="cc-f"><span>{t("方法", "Methods")}<Tip>{t(`最多 ${MAX_RATE_METHODS} 个，与请求比较时不分大小写。`, `At most ${MAX_RATE_METHODS}, compared with the request's ignoring case.`)}</Tip></span>
         <Select size="small" mode="multiple" allowCreate allowClear placeholder={t("不选即全部方法", "None chosen is every method")} value={r.methods ?? []}
           options={METHOD_OPTIONS} onChange={(v: string[]) => { const m = [...new Set(v.map((x) => x.trim().toUpperCase()).filter((x) => x !== ""))].slice(0, MAX_RATE_METHODS + 1); set("methods", m.length ? m : undefined); }} />
-        <span className="faint cc-help">{t(`最多 ${MAX_RATE_METHODS} 个，与请求比较时不分大小写。`, `At most ${MAX_RATE_METHODS}, compared with the request's ignoring case.`)}</span>
-      </label>
+      </div>
 
       <div className="cc-grid2">
         <label className="cc-f"><span>{t("阈值（窗口内允许的次数）", "Threshold (allowed per window)")}</span>
@@ -273,24 +269,22 @@ function RateRuleDrawer({ policy, rule, onClose, onSaved, onConflict }: { policy
         </label>
       </div>
 
-      <label className="cc-f"><span>{t("来源", "Source")}</span>
+      <div className="cc-f"><span>{t("来源", "Source")}<Tip>{perHint(r.per, t)}</Tip></span>
         <Radio.Group type="button" size="small" value={r.per ?? "Address"} onChange={(v: "Address" | "Network") => set("per", v === "Network" ? "Network" : rule?.per ? "Address" : undefined)}
           options={[{ label: t("按地址", "Per address"), value: "Address" }, { label: t("按网段", "Per network"), value: "Network" }]} />
-        <span className="faint cc-help">{perHint(r.per, t)}</span>
-      </label>
+      </div>
 
-      <label className="cc-f"><span>{t("超过后", "Then")}</span>
-        <Radio.Group type="button" size="small" value={r.action}
-          onChange={(a: RateAction) => setR((x) => (a === "Ban" ? { ...x, action: a, banSeconds: x.banSeconds ?? 600 } : withField({ ...x, action: a }, "banSeconds", undefined)))}
-          options={offered.map((a) => ({ label: { Record: t("只记录", "Record"), Limit: t("限流 429", "Limit (429)"), Challenge: t("人机验证", "Challenge"), Ban: t("封禁", "Ban") }[a], value: a }))} />
-        <span className="faint cc-help">{{
+      <div className="cc-f"><span>{t("超过后", "Then")}<Tip>{{
           Record: t("只出信号和事件，不影响请求。新规则建议先用它看一段时间。", "Signals and events only; requests are not touched. Start new rules here for a while."),
           Limit: t("回 429（带 Retry-After），只限这条规则的请求，计数回落就恢复，不进封禁表。", "Answers 429 (with Retry-After) on this rule's requests only, until the count falls; never enters the ban list."),
           Challenge: t("要求人机验证。拿到令牌后有效期内（默认 30 分钟）不再因这条规则受阻；要硬上限用限流或封禁。", "Asks for a human check. With a valid pass (30 minutes by default) the rule no longer holds the source back; for a hard limit use Limit or Ban."),
           Ban: t("封禁一段时间，对整个网关的所有路由生效。", "Bans for a while, on every route of the gateway."),
-        }[r.action]}</span>
-      </label>
-      {limited && <p className="faint cc-help"><I name="info" />{t("这条策略作用在命名空间或应用上：封禁与人机验证对整个网关生效，只给网关层的策略用（平台可在安装时放开）；限流只影响本路由，可以用。", "This policy targets a namespace or an application: bans and challenges hold on the whole gateway and are for Gateway policies (the platform can allow them at install); Limit holds on this route only and is allowed.")}</p>}
+        }[r.action]}</Tip></span>
+        <Radio.Group type="button" size="small" value={r.action}
+          onChange={(a: RateAction) => setR((x) => (a === "Ban" ? { ...x, action: a, banSeconds: x.banSeconds ?? 600 } : withField({ ...x, action: a }, "banSeconds", undefined)))}
+          options={offered.map((a) => ({ label: { Record: t("只记录", "Record"), Limit: t("限流 429", "Limit (429)"), Challenge: t("人机验证", "Challenge"), Ban: t("封禁", "Ban") }[a], value: a }))} />
+      </div>
+      {limited && <p className="faint cc-help">{t("封禁与人机验证只给网关层的策略用", "Bans and challenges are for Gateway policies only")}<Tip>{t("这条策略作用在命名空间或应用上：封禁与人机验证对整个网关生效，只给网关层的策略用（平台可在安装时放开）；限流只影响本路由，可以用。", "This policy targets a namespace or an application: bans and challenges hold on the whole gateway and are for Gateway policies (the platform can allow them at install); Limit holds on this route only and is allowed.")}</Tip></p>}
       {r.action === "Ban" && (
         <label className="cc-f"><span>{t("封禁时长（秒）", "Ban (seconds)")}</span>
           <InputNumber size="small" min={1} max={MAX_RATE_BAN} precision={0} value={r.banSeconds} suffix={r.banSeconds ? `= ${duration(r.banSeconds, t)}` : undefined} onChange={(n) => set("banSeconds", Number.isFinite(n) ? n : undefined)} />

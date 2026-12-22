@@ -249,6 +249,9 @@ pub(crate) struct Run<'a> {
     pub(crate) excluded_targets: &'a [crate::waf::TargetExclusion],
     /// Values the semantic layer does not block on, by kind.
     pub(crate) semantic_exclusions: &'a [crate::waf::SemanticExclusion],
+    /// Categories whose rules do not run because the semantic layer decides
+    /// them. Unlike `excluded_rules`, this releases no semantic finding.
+    pub(crate) unloaded: &'a [crate::category::Category],
 }
 
 impl Default for Run<'_> {
@@ -259,6 +262,7 @@ impl Default for Run<'_> {
             excluded_rules: &[],
             excluded_targets: &[],
             semantic_exclusions: &[],
+            unloaded: &[],
         }
     }
 }
@@ -341,6 +345,8 @@ struct Transaction<'a> {
     detection_only_by_rule: bool,
     /// Rule ids the caller excluded for this request.
     excluded: &'a [(u64, u64)],
+    /// Categories whose rules do not run; see [`Run::unloaded`].
+    unloaded: &'a [crate::category::Category],
     /// A rule asked for the body to be read as a form.
     form_body: bool,
     /// The evaluation started in detection only, because the policy observes
@@ -749,6 +755,7 @@ impl<'a> Transaction<'a> {
             pending: Vec::new(),
             detection_only_by_rule: false,
             excluded: &[],
+            unloaded: &[],
             form_body: false,
             held_back: false,
             max_arguments,
@@ -1338,6 +1345,10 @@ impl<'a> Transaction<'a> {
                     .iter()
                     .any(|&(first, last)| (first..=last).contains(&rule.id))
                 || self
+                    .unloaded
+                    .iter()
+                    .any(|category| category.covers(rule.id))
+                || self
                     .removed
                     .iter()
                     .any(|reference| applies(reference, rule))
@@ -1463,6 +1474,7 @@ impl RuleSet {
         transaction.engine = mode;
         transaction.held_back = mode == EngineMode::DetectionOnly;
         transaction.excluded = run.excluded_rules;
+        transaction.unloaded = run.unloaded;
         // An exclusion that does not convert is one `Policy::problems`
         // reports, and the request is refused for it; nothing is left out
         // under a guess.
@@ -1597,7 +1609,7 @@ impl<'a> Session<'a> {
                 .rules
                 .iter()
                 .filter(|rule| !rule.removed && applies(reference, rule))
-                .flat_map(|rule| crate::semantic::released_by(&rule.tags))
+                .flat_map(|rule| crate::semantic::released_by(rule.id))
                 .collect()
         };
         let mut removed: Vec<Kind> = t.removed.iter().flat_map(|r| kinds_of(r)).collect();
@@ -1621,7 +1633,7 @@ impl<'a> Session<'a> {
                 .rules
                 .iter()
                 .filter(|rule| !rule.removed && applies(reference, rule))
-                .flat_map(|rule| crate::semantic::released_by(&rule.tags))
+                .flat_map(|rule| crate::semantic::released_by(rule.id))
                 .collect();
             kinds.sort_by_key(|kind| Kind::ALL.iter().position(|k| k == kind));
             kinds.dedup();

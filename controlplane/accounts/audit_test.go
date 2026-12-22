@@ -18,7 +18,7 @@ func TestPGAudit(t *testing.T) {
 	t0 := time.Date(2026, 11, 20, 23, 30, 0, 0, time.UTC)
 	ok := int32(200)
 	rows := []AuditRow{
-		{Time: t0, Event: "write", Actor: "mxwaf-account:alice", Operation: "update", Result: "success", Status: &ok, Relaxes: true, Record: json.RawMessage(`{"a":1}`)},
+		{Time: t0, Event: "write", Actor: "mxwaf-account:alice", Operation: "update", Resource: "settings/login-security", Result: "success", Status: &ok, Relaxes: true, Record: json.RawMessage(`{"a":1}`)},
 		{Time: t0.Add(time.Hour), Event: "sign-in", Actor: "bob", Result: "success", Record: json.RawMessage(`{"b":2}`)},
 		{Time: t0.Add(2 * time.Hour), Event: "sign-in refused", Result: "refused", Record: json.RawMessage(`{"c":"\u0000"}`)},
 	}
@@ -33,6 +33,13 @@ func TestPGAudit(t *testing.T) {
 	got, err := p.ListAudit(ctx, AuditQuery{Since: t0.Add(-time.Hour), Until: t0.Add(3 * time.Hour), Relaxes: &yes, Actor: "mxwaf-account:alice", Limit: 10})
 	if err != nil || len(got) != 1 || got[0].Status == nil || *got[0].Status != 200 {
 		t.Fatalf("%v %+v", err, got)
+	}
+	byResource, err := p.ListAudit(ctx, AuditQuery{Since: t0.Add(-time.Hour), Until: t0.Add(3 * time.Hour), Resource: "settings/login-security", Limit: 10})
+	if err != nil || len(byResource) != 1 || byResource[0].Event != "write" {
+		t.Fatalf("by resource: %v %+v", err, byResource)
+	}
+	if none, err := p.ListAudit(ctx, AuditQuery{Since: t0.Add(-time.Hour), Until: t0.Add(3 * time.Hour), Resource: "settings", Limit: 10}); err != nil || len(none) != 0 {
+		t.Fatalf("a resource is matched exactly: %v %+v", err, none)
 	}
 	page, err := p.ListAudit(ctx, AuditQuery{Since: t0.Add(-time.Hour), Until: t0.Add(3 * time.Hour), Limit: 1, AfterTime: all[0].Time, AfterID: all[0].ID})
 	if err != nil || len(page) != 1 || page[0].ID != all[1].ID {

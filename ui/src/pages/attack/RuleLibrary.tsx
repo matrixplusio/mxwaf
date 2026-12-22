@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { RulesArt } from "../../components/art/RulesArt.tsx";
 import { CountUp } from "../../components/CountUp.tsx";
 import { I } from "../../components/icons.tsx";
-import { Async, Badge, Empty, Guide, NotWired, PageHead, Panel } from "../../components/ui.tsx";
+import { Async, Badge, Empty, Guide, NotWired, PageHead, Panel, Tip } from "../../components/ui.tsx";
 import type { AnyPolicy, InventoryRule, Signal, WAFPolicySpec } from "../../api/types.ts";
 import { useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
@@ -327,8 +327,8 @@ export function RuleLibrary() {
                     ]}
                   />
                   <div className="atk-note">
-                    <I name="info" />
-                    <span>{t("名称按 CRS 规则文件归类：清单只有规则号和标签，没有规则说明。点行展开看全部标签。", "Names come from the CRS file each id belongs to: the inventory holds ids and tags, not descriptions. Click a row for all its tags.")}</span>
+                    <span>{t("点行展开看全部标签", "Click a row for all its tags")}</span>
+                    <Tip>{t("名称按 CRS 规则文件归类：清单只有规则号和标签，没有规则说明。", "Names come from the CRS file each id belongs to: the inventory holds ids and tags, not descriptions.")}</Tip>
                     {policies.data?.continue && <span>{t("策略太多没有列全，排除情况可能不完整。", "Too many policies to list; exclusions shown may be incomplete.")}</span>}
                     {policies.error && <span>{t("读不到 WAF 策略，排除情况不显示。", "WAF policies could not be read, so exclusions are not shown.")}</span>}
                   </div>

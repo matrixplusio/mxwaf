@@ -1,6 +1,6 @@
 import { Input, InputNumber, Radio, Select, Table } from "@arco-design/web-react";
 import { useState } from "react";
-import { Badge, Empty, Panel } from "../../components/ui.tsx";
+import { Badge, Empty, Panel, Tip } from "../../components/ui.tsx";
 import { useApp, useLoad } from "../../lib/app.tsx";
 import { useLang } from "../../lib/i18n.tsx";
 import { apiBase, backupCommands, type ControlPlane, controlPlaneOf, DEFAULT_HOURS, DEFAULT_SA, DURATION_PRESETS, MAX_HOURS, MIN_HOURS, PREFIX_PLACEHOLDER, revokeCommand, saNameProblem, tokenCommands, tryCommand, type Access } from "./apiAccess.ts";
@@ -78,34 +78,32 @@ export function ApiAccess() {
 
       <Panel title={t("生成令牌命令", "Token commands")}>
         <div className="set-form set-api-form">
-          <label className="set-f"><span>{t("命名空间", "Namespace")}</span>
+          <div className="set-f"><span>{t("命名空间", "Namespace")}</span>
             <Select className="set-api-sel" showSearch value={scope || undefined} placeholder={t("选择命名空间", "Pick a namespace")} onChange={(v: string) => setScope(v)}
               options={[{ label: t("全部命名空间", "All namespaces"), value: ALL }, ...nsOptions]} />
             {all && <span className="set-err">{t("全局，慎用：能读写所有命名空间；读写的还能读审计日志", "Cluster-wide, use with care: it reaches every namespace; read-write ones can also read the audit log")}</span>}
             {listed.data?.truncated && <span className="faint set-help">{t("命名空间较多，只列出了一部分。", "There are more namespaces than are listed.")}</span>}
-          </label>
+          </div>
           {all && (
-            <label className="set-f"><span>{t("ServiceAccount 放在", "ServiceAccount in")}</span>
+            <div className="set-f"><span>{t("ServiceAccount 放在", "ServiceAccount in")}</span>
               <Select className="set-api-sel" showSearch value={saHome || undefined} placeholder={t("选择命名空间", "Pick a namespace")} onChange={(v: string) => setHome(v)} options={nsOptions} />
-            </label>
+            </div>
           )}
-          <label className="set-f"><span>{t("权限", "Access")}</span>
+          <div className="set-f"><span>{t("权限", "Access")}<Tip>{access === "reader" ? t("各类策略、IP 组、网关与路由、网关事件，只读", "The policies, IP groups, Gateways, routes and gateway events, read only") : t("另可增删改 WAF、访问、认证策略与 IP 组，创建与修改 HTTPRoute", "Also create, change and delete WAF, access and authentication policies and IP groups, and create and change HTTPRoutes")}</Tip></span>
             <Radio.Group type="button" value={access} onChange={(v: Access) => setAccess(v)} options={[{ label: t("只读", "Read only"), value: "reader" }, { label: t("读写", "Read and write"), value: "editor" }]} />
-            <span className="faint set-help">{access === "reader" ? t("各类策略、IP 组、网关与路由、网关事件，只读", "The policies, IP groups, Gateways, routes and gateway events, read only") : t("另可增删改 WAF、访问、认证策略与 IP 组，创建与修改 HTTPRoute", "Also create, change and delete WAF, access and authentication policies and IP groups, and create and change HTTPRoutes")}</span>
-          </label>
-          <label className="set-f"><span>{t("有效期", "Lifetime")}</span>
+          </div>
+          <div className="set-f"><span>{t("有效期", "Lifetime")}<Tip>{t("1 小时到 1 年；API 服务器可能把它缩短到集群允许的上限", "An hour to a year; the API server may shorten it to the cluster's limit")}</Tip></span>
             <span className="set-name set-wrap">
               <Radio.Group type="button" size="small" value={DURATION_PRESETS.find((p) => p.hours === hours)?.hours} onChange={(v: number) => setHours(v)}
                 options={DURATION_PRESETS.map((p) => ({ label: p.key, value: p.hours }))} />
               <InputNumber className="set-api-hours" size="small" min={MIN_HOURS} max={MAX_HOURS} precision={0} value={hours} suffix={t("小时", "h")} onChange={(v) => setHours(typeof v === "number" ? v : 0)} />
             </span>
-            <span className="faint set-help">{t("1 小时到 1 年；API 服务器可能把它缩短到集群允许的上限", "An hour to a year; the API server may shorten it to the cluster's limit")}</span>
-          </label>
-          <label className="set-f"><span>{t("ServiceAccount 名", "ServiceAccount name")}</span>
+          </div>
+          <label className="set-f"><span>{t("ServiceAccount 名", "ServiceAccount name")}<Tip>{t("专给这个脚本或 CI 用一个，不要用控制面自己的 ServiceAccount", "One for this script or CI alone; never the control plane's own ServiceAccount")}</Tip></span>
             <Input className="set-api-sel" value={sa} maxLength={63} spellCheck={false} autoComplete="off" status={saProblem ? "error" : undefined} onChange={(v) => setSa(v.trim())} />
             {saProblem
               ? <span className="set-err">{saProblem === "empty" ? t("要填一个名字", "A name is needed") : t("小写字母、数字和 -，1–63 个字符，首尾是字母或数字", "Lower-case letters, digits and -, 1 to 63, starting and ending with a letter or digit")}</span>
-              : <span className="faint set-help">{t("专给这个脚本或 CI 用一个，不要用控制面自己的 ServiceAccount", "One for this script or CI alone; never the control plane's own ServiceAccount")}</span>}
+              : null}
           </label>
         </div>
         {cmds ? (
@@ -144,6 +142,7 @@ export function Backup() {
   const { t } = useLang();
   const { info } = useApp();
   const { cp, loading } = useControlPlane();
+  if (info.hostConfig) return <HostBackup />;
   if (info.mode === "file") {
     return (
       <Panel title={t("备份", "Backup")}>
@@ -181,6 +180,39 @@ export function Backup() {
         <span className="faint set-note">{t("<release> 换成 Helm release 名。", "Replace <release> with the Helm release name.")}</span>
         <PrefixNote cp={cp} loading={loading} />
         <p className="set-note">{t("恢复步骤见 docs/operations.md（恢复要停写、要动 Secret，控制台不提供一键恢复）。", "Restoring is in docs/operations.md (it stops writes and touches Secrets; the console has no one-click restore).")}</p>
+      </div>
+    </Panel>
+  );
+}
+
+// The host edition keeps state in three directories and one database; the paths are the
+// install script's (packaging/host/README.md), not anything read from the host. umask 077 in
+// a subshell: the archive holds private keys and the dump password hashes, and both would
+// otherwise land world-readable.
+const HOST_FILES = "(umask 077; sudo tar -czf mxwaf-files-$(date +%Y%m%d).tgz /etc/mxwaf /var/lib/mxwaf /etc/mxwaf-pki)";
+const HOST_DB = "(umask 077; sudo -u postgres pg_dump -Fc mxwaf > mxwaf-db-$(date +%Y%m%d).dump)";
+
+function HostBackup() {
+  const { t } = useLang();
+  const rows: BackupRow[] = [
+    { what: t("配置、上传的证书、告警设置、口令与连接串", "Configuration, uploaded certificates, alert settings, passwords and connection strings"), where: "/etc/mxwaf/", lost: t("站点、证书与告警都没了；控制面连不上数据库", "Sites, certificates and alerts are gone; the control plane cannot reach its database") },
+    { what: t("配置历史", "Configuration history"), where: "/var/lib/mxwaf/", lost: t("「站点与路由」里不能回退到以前的版本", "Earlier versions can no longer be restored under Sites and routes") },
+    { what: t("内部 CA 与各服务证书", "The internal CAs and service certificates"), where: "/etc/mxwaf-pki/", lost: t("要重建全部内部证书", "Every internal certificate must be rebuilt") },
+    { what: t("账号、审计、事件、流量汇总", "Accounts, audit, events, traffic summaries"), where: t("PostgreSQL 库 mxwaf", "PostgreSQL database mxwaf"), lost: t("账号要重建；审计与事件丢失", "Accounts must be rebuilt; audit and events are lost") },
+  ];
+  return (
+    <Panel title={t("备份", "Backup")} sub={t("要备份的东西与命令，在主机上执行；控制台不读、不显示任何口令或私钥", "What to back up and how, run on the host; the console reads and shows no password or key")}>
+      <Table rowKey="what" data={rows} pagination={false} border={false} columns={[
+        { title: t("内容", "What"), render: (_, r: BackupRow) => <b>{r.what}</b> },
+        { title: t("在哪", "Where"), render: (_, r: BackupRow) => <span className="dim mono">{r.where}</span> },
+        { title: t("丢了会怎样", "If lost"), render: (_, r: BackupRow) => <span className="dim">{r.lost}</span> },
+      ]} />
+      <div className="set-api-out">
+        <span className="set-f">{t("文件", "Files")} <Badge tone="bad" icon="lock">{t("敏感", "Sensitive")}</Badge></span>
+        <Cmd text={HOST_FILES} what={t("命令", "the command")} />
+        <span className="set-err">{t("含口令、私钥与 CA 密钥，离线加密保存，不要提交进任何仓库", "Holds passwords, private keys and CA keys: keep it encrypted and offline, never commit it to any repository")}</span>
+        <span className="set-f"><span>{t("数据库", "The database")}<Tip>{t("用外部数据库（安装时 --no-postgres）的，按 /etc/mxwaf/db/ 里连接串指向的库导出。", "With an external database (installed with --no-postgres), dump the one the connection strings in /etc/mxwaf/db/ name.")}</Tip></span></span>
+        <Cmd text={HOST_DB} what={t("命令", "the command")} />
       </div>
     </Panel>
   );

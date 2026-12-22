@@ -1,6 +1,7 @@
 package envoycfg
 
 import (
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -121,14 +122,16 @@ func TestHTTP10OnlyWhenOpened(t *testing.T) {
 }
 
 func TestErrorPagesOnGatewayErrorsOnly(t *testing.T) {
-	if hcmOf(t, sample()).LocalReplyConfig != nil {
-		t.Error("local replies mapped without error pages")
+	if lr := hcmOf(t, sample()).LocalReplyConfig; lr == nil || len(lr.Mappers) != mapperCount {
+		t.Errorf("without error pages: %v", lr)
 	}
 	g := sample()
 	page := "<p>%REQ(cookie)% unavailable</p>"
 	g.HTTP.ErrorPages = []Response{{Status: 503, ContentType: "text/html", Body: page}, {Status: 404, ContentType: "application/json", Body: `{"error":"not found"}`}}
 	lr := hcmOf(t, g).LocalReplyConfig
-	if lr == nil || len(lr.Mappers) != 2 || lr.BodyFormat != nil {
+	// The two pages set come first and win; the installation's page keeps
+	// the other two statuses, and a 503 set has no line of its own.
+	if lr == nil || len(lr.Mappers) != 2+mapperCount-1 || lr.BodyFormat != nil {
 		t.Fatalf("%v", lr)
 	}
 	m := lr.Mappers[1]
@@ -252,5 +255,37 @@ func TestDirectResponseIsChecked(t *testing.T) {
 		if len(g.Validate()) == 0 {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+// An API client gets a line for the gateway's own 5xx, not the proxy's words
+// on why the backend could not be reached; a backend's own 5xx is no local
+// reply, and a status with a page set keeps that page.
+func TestGatewayErrorLines(t *testing.T) {
+	lines := func(g Gateway) map[uint32]string {
+		out := map[uint32]string{}
+		for _, m := range hcmOf(t, g).LocalReplyConfig.Mappers {
+			and := m.Filter.GetAndFilter().GetFilters()
+			// Status and flags alone: no content type keeps the proxy's words.
+			if m.BodyFormatOverride.GetContentType() != "text/plain; charset=utf-8" || len(and) != 2 {
+				continue
+			}
+			code := and[0].GetStatusCodeFilter().GetComparison().GetValue().GetDefaultValue()
+			if code == 0 || len(and[1].GetResponseFlagFilter().GetFlags()) == 0 {
+				continue
+			}
+			out[code] = m.Body.GetInlineString()
+		}
+		return out
+	}
+	got := lines(sample())
+	want := map[uint32]string{502: "Bad gateway.\n", 503: "Service unavailable.\n", 504: "Gateway timeout.\n"}
+	if !maps.Equal(got, want) {
+		t.Errorf("lines %v", got)
+	}
+	g := sample()
+	g.HTTP.ErrorPages = []Response{{Status: 503, ContentType: "text/html", Body: "x"}}
+	if got := lines(g); got[503] != "" || got[502] == "" {
+		t.Errorf("with a 503 page: %v", got)
 	}
 }

@@ -315,7 +315,7 @@ pub fn inventory(paths: &[&Path]) -> Result<String, Vec<String>> {
             rule.removed
         );
         let released = if runs {
-            mxwaf_engine::released_by(&rule.tags)
+            mxwaf_engine::released_by(rule.id)
         } else {
             Vec::new()
         };

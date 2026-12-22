@@ -1,0 +1,7 @@
+# The threat model the engine ships with. Format: see src/threat.rs and
+# docs/design/semantic-engine.md, section 6. One row per line, tab-separated:
+#
+# effect	reading	location	category	confidence	explanation
+#
+# No analyzer reports effects yet; rows come with the analyzers that report
+# them, one category at a time, each measured before it decides anything.

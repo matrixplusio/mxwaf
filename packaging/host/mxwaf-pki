@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# 主机版的内部证书：控制面、事件存储、网关之间的双向 TLS。
+# Internal certificates of the host edition: mutual TLS between the control
+# plane, the event store and the gateway.
+#
+#   mxwaf-pki init            make the CAs and every certificate not yet there
+#   mxwaf-pki renew [--force] issue again what expires within 30 days (all with --force)
+#   mxwaf-pki status          when each certificate expires; exit 1 if one is within 30 days
+#
+# Run as root. Two CAs, so that neither stands for the other: the server CA
+# issues only the services' certificates, the client CA only the gateway's.
+# The control plane and the event store take a client certificate from the
+# client CA as the gateway its common name names, so nothing else may ever
+# be issued from it. The CA keys stay in /etc/mxwaf-pki/ca, root's alone.
+#
+# Everything under /etc/mxwaf-pki is root's. A certificate's directory and
+# its files carry the group of the one service that reads them (0750,
+# 0640), so the service reads but cannot rename or replace anything there:
+# root never follows a link a service could have put in its way.
+#
+# Each certificate lives in a directory of its own, laid out as Kubernetes
+# lays out a mounted Secret: tls.crt and tls.key are links into ..data,
+# itself a link to the generation in use. Renewal writes a new generation
+# and swaps ..data in one rename, which is what Envoy, the control plane and
+# the event store watch for; none of them needs a restart, and none ever
+# reads a certificate beside the wrong key.
+set -euo pipefail
+umask 077
+
+PKI=${MXWAF_PKI:-/etc/mxwaf-pki}
+CA_DIR=$PKI/ca
+HOST_ENV=${MXWAF_HOST_ENV:-/etc/sysconfig/mxwaf}
+CA_DAYS=3650
+LEAF_DAYS=365
+RENEW_DAYS=30
+
+die() { echo "mxwaf-pki: $*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "run as root"
+command -v openssl >/dev/null || die "openssl is required"
+
+gateway_name() {
+  local name=""
+  if [ -r "$HOST_ENV" ]; then
+    # Read the one value, never source the file: it is configuration, not a
+    # script.
+    name=$(sed -n 's/^MXWAF_GATEWAY=\([a-z0-9.-]*\)$/\1/p' "$HOST_ENV" | tail -n 1)
+  fi
+  [ -n "$name" ] || name=main
+  # The common name is the gateway's identity (controlplane/gatewayid): a
+  # DNS subdomain, never the form of a hash name.
+  [[ "$name" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$ ]] || die "MXWAF_GATEWAY is not a DNS name: $name"
+  [ "${#name}" -le 64 ] || die "MXWAF_GATEWAY is longer than a certificate's common name may be"
+  case "$name" in gw-*) die "MXWAF_GATEWAY must not start with gw-, the form of hashed gateway names" ;; esac
+  printf '%s\n' "$name"
+}
+
+make_ca() {
+  local name=$1 subject=$2
+  [ -s "$CA_DIR/$name.crt" ] && [ -s "$CA_DIR/$name.key" ] && return 0
+  install -d -m 0755 -o root -g root "$PKI"
+  install -d -m 0700 -o root -g root "$CA_DIR"
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$CA_DIR/$name.key.tmp"
+  openssl req -x509 -new -key "$CA_DIR/$name.key.tmp" -subj "/CN=$subject" -days "$CA_DAYS" \
+    -set_serial "0x$(openssl rand -hex 16)" \
+    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
+    -out "$CA_DIR/$name.crt.tmp"
+  mv "$CA_DIR/$name.key.tmp" "$CA_DIR/$name.key"
+  mv "$CA_DIR/$name.crt.tmp" "$CA_DIR/$name.crt"
+  chmod 0600 "$CA_DIR/$name.key"
+  chmod 0644 "$CA_DIR/$name.crt"
+  echo "made $CA_DIR/$name.crt"
+}
+
+# The CA certificates, public, beside the root-only key directory: the
+# configuration may name the server CA to check the console behind the
+# gateway, and a browser may import it.
+publish_ca() {
+  local name tmp
+  for name in server-ca client-ca; do
+    tmp=$(mktemp "$PKI/.$name.XXXXXXXX")
+    cp "$CA_DIR/$name.crt" "$tmp"
+    chmod 0644 "$tmp"
+    mv -T "$tmp" "$PKI/$name.crt"
+  done
+}
+
+# publish DIR OWNER SRC FILE... puts the given files from SRC into DIR as
+# a new generation and swaps ..data to it.
+publish() {
+  local dir=$1 owner=$2 src=$3
+  shift 3
+  install -d -m 0755 -o root -g root "$PKI"
+  [ -L "$dir" ] && die "$dir is a link"
+  if [ -d "$dir" ]; then
+    # Taken back first: earlier versions let the service own it. $PKI is
+    # root's, so $dir itself cannot be swapped for a link meanwhile.
+    chown root:"$owner" "$dir"
+    chmod 0750 "$dir"
+  else
+    install -d -m 0750 -o root -g "$owner" "$dir"
+  fi
+  local gen f
+  gen=$(mktemp -d "$dir/..gen.XXXXXXXXXX")
+  for f in "$@"; do
+    install -m 0640 -o root -g "$owner" "$src/$f" "$gen/$f"
+  done
+  chgrp "$owner" "$gen"
+  chmod 0750 "$gen"
+  ln -s "$(basename "$gen")" "$gen/..data"
+  mv -T "$gen/..data" "$dir/..data"
+  # The links are made again each time: one an earlier version let the
+  # service own may point anywhere.
+  for f in "$@"; do
+    ln -s "..data/$f" "$gen/$f.link"
+    mv -T "$gen/$f.link" "$dir/$f"
+  done
+  # Older generations, now unused. rm does not follow a link it is given.
+  local old
+  for old in "$dir"/..gen.*; do
+    [ "$old" = "$gen" ] || rm -r -- "$old"
+  done
+  return 0
+}
+
+# issue DIR OWNER CA KIND SUBJECT [SAN] writes tls.crt and tls.key, and
+# the CA certificate the other end is checked against, as ca.crt.
+issue() {
+  local dir=$1 owner=$2 ca=$3 kind=$4 subject=$5 san=${6:-}
+  local trust
+  case "$kind" in
+    server) trust=client-ca ;;
+    client) trust=server-ca ;;
+    *) die "unknown kind $kind" ;;
+  esac
+  local tmp
+  tmp=$(mktemp -d)
+  # A RETURN trap outlives the function in bash: clear it as it runs, or it
+  # fires again when the caller returns, with tmp gone.
+  trap 'rm -rf -- "$tmp"; trap - RETURN' RETURN
+  {
+    echo "basicConstraints=critical,CA:FALSE"
+    echo "keyUsage=critical,digitalSignature"
+    echo "extendedKeyUsage=${kind}Auth"
+    echo "subjectKeyIdentifier=hash"
+    echo "authorityKeyIdentifier=keyid"
+    [ -z "$san" ] || echo "subjectAltName=$san"
+  } >"$tmp/ext"
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$tmp/tls.key"
+  openssl req -new -key "$tmp/tls.key" -subj "/CN=$subject" -out "$tmp/tls.csr"
+  openssl x509 -req -in "$tmp/tls.csr" -CA "$CA_DIR/$ca.crt" -CAkey "$CA_DIR/$ca.key" \
+    -set_serial "0x$(openssl rand -hex 16)" -days "$LEAF_DAYS" -sha256 \
+    -extfile "$tmp/ext" -out "$tmp/tls.crt" 2>/dev/null
+  cp "$CA_DIR/$trust.crt" "$tmp/ca.crt"
+  publish "$dir" "$owner" "$tmp" tls.crt tls.key ca.crt
+  echo "issued $dir/tls.crt ($subject)"
+}
+
+# The certificates, one line each: directory, owner, CA, kind, subject, SAN.
+leaves() {
+  local gw
+  gw=$(gateway_name)
+  local host
+  host=$(hostname -f 2>/dev/null || hostname)
+  # Proxies check the control plane by the name localhost (render -ads-host).
+  printf '%s\n' \
+    "$PKI/xds|mxwaf|server-ca|server|mxwaf-controlplane|DNS:localhost,IP:127.0.0.1,IP:::1" \
+    "$PKI/eventstore|mxwaf|server-ca|server|mxwaf-eventstore|DNS:localhost,IP:127.0.0.1,IP:::1" \
+    "$PKI/console|mxwaf|server-ca|server|$host|DNS:localhost,DNS:$host,IP:127.0.0.1,IP:::1" \
+    "$PKI/gateway|mxwaf-gw|client-ca|client|$gw|"
+}
+
+# cert_file PATH: true when PATH ends at a regular file of a certificate's
+# size. A FIFO, device or huge file a service put in its place would make
+# root's openssl hang or read without end; such a one counts as missing.
+cert_file() {
+  [ -f "$1" ] && [ "$(stat -L -c %s -- "$1" 2>/dev/null || echo 0)" -gt 0 ] &&
+    [ "$(stat -L -c %s -- "$1")" -le 65536 ]
+}
+
+# enddate PATH prints the certificate's expiry, or "missing".
+enddate() {
+  local end=""
+  cert_file "$1" && end=$(openssl x509 -in "$1" -noout -enddate 2>/dev/null | cut -d= -f2)
+  echo "${end:-missing}"
+}
+
+expires_within() {
+  # True when the certificate is missing or expires within $2 days.
+  cert_file "$1" || return 0
+  ! openssl x509 -in "$1" -noout -checkend $(($2 * 86400)) >/dev/null
+}
+
+# laid_out DIR: true when DIR is in this version's layout, all of it root's:
+# a migration from the service-owned layout cut short leaves the service's
+# generation behind ..data, and that one is issued again.
+laid_out() {
+  local dir=$1 gen
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  [ -z "$(find "$dir" ! -user root -print -quit 2>/dev/null)" ] || return 1
+  [ -L "$dir/..data" ] || return 1
+  gen=$(readlink -- "$dir/..data")
+  [[ "$gen" =~ ^\.\.gen\.[A-Za-z0-9]+$ ]] && [ -d "$dir/$gen" ] && [ ! -L "$dir/$gen" ] || return 1
+  cert_file "$dir/tls.crt" && cert_file "$dir/tls.key"
+}
+
+cmd_init() {
+  make_ca server-ca "MXWAF internal server CA"
+  make_ca client-ca "MXWAF internal gateway CA"
+  publish_ca
+  local dir owner ca kind subject san
+  while IFS='|' read -r dir owner ca kind subject san; do
+    if laid_out "$dir"; then
+      continue
+    fi
+    # Missing, laid out by an earlier version with the service owning the
+    # directory, or a migration from it cut short: issued again into the
+    # layout above.
+    issue "$dir" "$owner" "$ca" "$kind" "$subject" "$san"
+  done < <(leaves)
+}
+
+cmd_renew() {
+  local force=no
+  [ "${1:-}" = --force ] && force=yes
+  local dir owner ca kind subject san n=0
+  publish_ca
+  while IFS='|' read -r dir owner ca kind subject san; do
+    if [ "$force" = yes ] || expires_within "$dir/tls.crt" "$RENEW_DAYS"; then
+      issue "$dir" "$owner" "$ca" "$kind" "$subject" "$san"
+      n=$((n + 1))
+    fi
+  done < <(leaves)
+  echo "renewed $n certificate(s); services take them up without a restart"
+}
+
+cmd_status() {
+  local dir owner ca kind subject san late=0 end
+  for ca in server-ca client-ca; do
+    printf '%-40s %s\n' "$CA_DIR/$ca.crt" "$(enddate "$CA_DIR/$ca.crt")"
+    # A CA is not renewed by renew: see the README for replacing one.
+    if expires_within "$CA_DIR/$ca.crt" "$RENEW_DAYS"; then
+      late=1
+    fi
+  done
+  while IFS='|' read -r dir owner ca kind subject san; do
+    printf '%-40s %s\n' "$dir/tls.crt" "$(enddate "$dir/tls.crt")"
+    if expires_within "$dir/tls.crt" "$RENEW_DAYS"; then
+      late=1
+    fi
+  done < <(leaves)
+  # Last on standard output: what a browser should see for the console's
+  # issuer, to tell it from a page another local user put on the same port.
+  echo "server CA SHA-256 $(openssl x509 -in "$CA_DIR/server-ca.crt" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)"
+  [ "$late" = 0 ] || { echo "a certificate expires within $RENEW_DAYS days or is missing: run mxwaf-pki renew (a CA: see the README)" >&2; return 1; }
+}
+
+case "${1:-}" in
+  init) cmd_init ;;
+  renew) shift; cmd_renew "$@" ;;
+  status) cmd_status ;;
+  *) echo "usage: mxwaf-pki init | renew [--force] | status" >&2; exit 2 ;;
+esac

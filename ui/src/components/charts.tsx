@@ -1,6 +1,7 @@
 import { useId, useState, type CSSProperties, type ReactNode } from "react";
 import { compact } from "../lib/events.ts";
 import { useLang } from "../lib/i18n.tsx";
+import { dateOnly, dateTime, timeOnly } from "../lib/time.ts";
 
 // Series colours in their fixed order; "accent" is the brand colour for a lone series.
 export type Tone = "s1" | "s2" | "s3" | "s4" | "s5" | "accent";
@@ -35,8 +36,8 @@ function timeLabel(iso: string, spanMs: number): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
   return spanMs > 2 * 86_400_000
-    ? d.toLocaleDateString(undefined, { month: "2-digit", day: "2-digit" })
-    : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    ? dateOnly(d).slice(5)
+    : timeOnly(d).slice(0, 5);
 }
 
 const S = {
@@ -134,7 +135,7 @@ export function TimeChart({ times, series, kind = "line", height = 160, noXAxis,
                         opacity={hover === null || hover === i ? 1 : 0.45}
                         style={{ transition: "opacity var(--t-fast) var(--ease)" }}
                       >
-                        <title>{`${new Date(times[i] ?? "").toLocaleString()} · ${s.label}: ${v.toLocaleString()}`}</title>
+                        <title>{`${dateTime(times[i] ?? "")} · ${s.label}: ${v.toLocaleString()}`}</title>
                       </rect>
                     )),
                   )
@@ -160,7 +161,7 @@ export function TimeChart({ times, series, kind = "line", height = 160, noXAxis,
                   />
                 ))}
               <div style={{ ...S.tip, left: `${pct(hover)}%`, transform: pct(hover) > 60 ? "translateX(calc(-100% - 10px))" : "translateX(10px)" }}>
-                <span className="faint">{new Date(times[hover] ?? "").toLocaleString()}</span>
+                <span className="faint">{dateTime(times[hover] ?? "")}</span>
                 {series.map((s) => (
                   <span key={s.key} style={S.row}>
                     <span><i style={{ ...S.sw, background: toneVar(s.tone) }} />{s.label}</span>
@@ -203,7 +204,7 @@ export function TrendChart({ series, times, area }: { series: Series[]; times: s
             </thead>
             <tbody>
               {times.map((time, i) => (
-                <tr key={time}><td className="mono">{new Date(time).toLocaleString()}</td>{series.map((s) => <td key={s.key} className="num" style={{ textAlign: "right" }}>{s.values[i]}</td>)}</tr>
+                <tr key={time}><td className="mono">{dateTime(time)}</td>{series.map((s) => <td key={s.key} className="num" style={{ textAlign: "right" }}>{s.values[i]}</td>)}</tr>
               ))}
             </tbody>
           </table>

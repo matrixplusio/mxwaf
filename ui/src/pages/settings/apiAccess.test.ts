@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { apiBase, backupCommands, controlPlaneOf, DEFAULT_HOURS, DURATION_PRESETS, MAX_HOURS, revokeCommand, saNameProblem, tokenCommands, tryCommand, validHours, type TokenForm } from "./apiAccess.ts";
+import { apiBase, backupCommands, bearerTryCommand, controlPlaneOf, tokenDaysLeft, tokenExpired, tokenHoursValid, tokenNameProblem, tokenPresets, DEFAULT_HOURS, DURATION_PRESETS, MAX_HOURS, revokeCommand, saNameProblem, tokenCommands, tryCommand, validHours, type TokenForm } from "./apiAccess.ts";
 
 test("the control plane's name comes from the appearance ConfigMap, or not at all", () => {
   assert.deepEqual(controlPlaneOf("mxwaf-system/dev-controlplane-appearance"), { namespace: "mxwaf-system", prefix: "dev-controlplane" });
@@ -75,4 +75,37 @@ test("backup commands fill what is known and leave the release", () => {
   const u = backupCommands(null);
   assert.equal(u.settings, "kubectl get -n <ns> configmap <release>-controlplane-defaults <release>-controlplane-appearance <release>-controlplane-alerting -o yaml > mxwaf-settings.yaml");
   assert.ok(u.database.startsWith("kubectl exec -n <ns> "));
+});
+
+test("host token names follow the server's rule", () => {
+  assert.equal(tokenNameProblem("", []), "empty");
+  assert.equal(tokenNameProblem("deploy-bot", []), null);
+  assert.equal(tokenNameProblem("ci.v2_x", []), null);
+  assert.equal(tokenNameProblem("Deploy", []), "form");
+  assert.equal(tokenNameProblem("-x", []), "form");
+  assert.equal(tokenNameProblem("x-", []), "form");
+  assert.equal(tokenNameProblem("a".repeat(64), []), "form");
+  assert.equal(tokenNameProblem("a".repeat(63), []), null);
+  assert.equal(tokenNameProblem("grafana", ["grafana"]), "taken");
+});
+
+test("host token lifetimes", () => {
+  const now = Date.parse("2026-12-20T00:00:00Z");
+  assert.equal(tokenExpired("2026-12-19T23:59:59Z", now), true);
+  assert.equal(tokenExpired("2026-12-20T00:00:01Z", now), false);
+  assert.equal(tokenExpired("garbage", now), true);
+  assert.deepEqual(tokenPresets(1, 8784).map((p) => p.key), ["1h", "24h", "7d", "30d", "90d", "1y"]);
+  assert.deepEqual(tokenPresets(24, 720).map((p) => p.key), ["24h", "7d", "30d"]);
+  assert.equal(tokenHoursValid(8784, 1, 8784), true);
+  assert.equal(tokenHoursValid(8785, 1, 8784), false);
+  assert.equal(tokenHoursValid(1.5, 1, 8784), false);
+  assert.equal(tokenHoursValid(undefined, 1, 8784), false);
+  assert.doesNotMatch(bearerTryCommand("http://127.0.0.1:5192"), /mxwt_/);
+});
+
+test("days left on a token round down", () => {
+  const now = Date.parse("2026-12-20T00:00:00Z");
+  assert.equal(tokenDaysLeft("2026-12-27T12:00:00Z", now), 7);
+  assert.equal(tokenDaysLeft("2026-12-20T05:00:00Z", now), 0);
+  assert.equal(tokenDaysLeft("2026-12-19T00:00:00Z", now), 0);
 });

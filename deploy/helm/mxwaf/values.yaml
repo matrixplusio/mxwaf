@@ -128,7 +128,7 @@ controlplane:
     # Bytes of one datagram of a summary, 1024 to 65507.
     partBytes: 60000
   # Rule files, as PATH or PATH=SHA256 inside the gateway image. Empty means
-  # the image's defaults (the rule set and mxwaf-defaults.conf). Any entry
+  # the image's defaults (the rule set with mxwaf-setup.conf and mxwaf-defaults.conf). Any entry
   # replaces the defaults as a whole.
   rules: []
   # A rule inventory for custom rules, as a path the control plane can read
@@ -210,6 +210,15 @@ controlplane:
     ui:
       enabled: false
       adminSecret: ""
+      # The Secret, key "key" (32 random bytes in base64), that two-step
+      # verification secrets are sealed with. Empty: the chart generates one
+      # and keeps it across upgrades and uninstalls; give your own when
+      # rendering without a cluster (helm template, GitOps). Lost or
+      # replaced, accounts using two-step verification cannot sign in until
+      # theirs is reset (mxwaf-controlplane accounts reset-totp NAME).
+      # The sign-in rules themselves are changed in the console (Settings,
+      # Accounts) and kept in the ConfigMap <release>-controlplane-login-security.
+      totpKeySecret: ""
       # How long the copy of the management API's audit records in the
       # account database is kept, whole hours from 24h to 87600h (180 days by
       # default), for the UI's audit log; past it they are deleted every

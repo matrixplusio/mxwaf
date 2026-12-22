@@ -76,7 +76,9 @@ func TestBenchRequestID(t *testing.T) {
 	logged.Operations = &Operations{AccessLog: true}
 	traced := sample()
 	traced.Operations = &Operations{Tracing: &Tracing{Host: "otel.monitoring.svc", Port: 4317, Plaintext: true, SamplingPercent: 1}}
-	for name, g := range map[string]Gateway{"waf": wafSample(), "access log": logged, "tracing": traced} {
+	sent := sample()
+	sent.Operations = &Operations{AccessLogService: true}
+	for name, g := range map[string]Gateway{"waf": wafSample(), "access log": logged, "tracing": traced, "access log service": sent} {
 		if v := hcmOf(t, g).GenerateRequestId; v != nil {
 			t.Errorf("%s: generate_request_id %v", name, v)
 		}

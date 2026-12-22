@@ -178,3 +178,48 @@ h1, p { margin: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+/* The scene and the hint follow the answer, as the texts do: the refusal by default; a gateway
+   with no site yet lets the request through to the server; a host or page nothing serves stops
+   it, unrefused, at the gate; a backend that cannot be reached is where it fails. */
+.i-ok, .i-q, .mx-h { display: none; }
+.mx-h-block { display: inline; }
+.i-ok { fill: none; stroke: var(--i-emb-x); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.i-q path { fill: none; stroke: var(--i-emb-x); stroke-width: 1.5; stroke-linecap: round; }
+.i-q circle { fill: var(--i-emb-x); }
+[data-r="w"] .mx-h-block, [data-r="n"] .mx-h-block, [data-s="404"] .mx-h-block,
+[data-s="502"] .mx-h-block, [data-s="503"] .mx-h-block, [data-s="504"] .mx-h-block,
+[data-r="w"] .i-x, [data-r="n"] .i-x, [data-s="404"] .i-x,
+[data-s="502"] .i-x, [data-s="503"] .i-x, [data-s="504"] .i-x,
+[data-r="w"] .bp-src, [data-s="502"] .bp-src, [data-s="503"] .bp-src, [data-s="504"] .bp-src,
+[data-r="w"] .bp-spark, [data-r="n"] .bp-spark, [data-s="404"] .bp-spark,
+[data-s="502"] .bp-spark, [data-s="503"] .bp-spark, [data-s="504"] .bp-spark,
+[data-r="w"] .bp-ring, [data-r="n"] .bp-ring, [data-s="404"] .bp-ring,
+[data-s="502"] .bp-ring, [data-s="503"] .bp-ring, [data-s="504"] .bp-ring { display: none; }
+[data-r="n"] .mx-h-miss, [data-s="404"] .mx-h-miss,
+[data-s="502"] .mx-h-down, [data-s="503"] .mx-h-down, [data-s="504"] .mx-h-down { display: inline; }
+[data-r="w"] .i-ok, [data-s="502"] .i-ok, [data-s="503"] .i-ok, [data-s="504"] .i-ok,
+[data-r="n"] .i-q, [data-s="404"] .i-q { display: inline; }
+/* Through: a green request, the lanes on both sides of the gate alive. */
+[data-r="w"] .i-pk { --t: #8deab0; --l: #2fb866; --r: #1e8f4e; }
+[data-r="w"] .i-lane path { stroke: #8deab0; }
+[data-r="w"] .i-lane.off .da { opacity: .7; animation: i-dash 1.2s linear infinite; }
+[data-r="w"] .bp-pk { animation: in-run 4.4s linear infinite; }
+/* Not found: a plain request that has nowhere to go. */
+[data-r="n"] .i-pk, [data-s="404"] .i-pk { --t: rgba(255, 255, 255, .85); --l: rgba(255, 255, 255, .55); --r: rgba(255, 255, 255, .35); }
+[data-r="n"] .i-lane path, [data-s="404"] .i-lane path { stroke: #fff; }
+[data-r="n"] .i-lane.bad .da, [data-s="404"] .i-lane.bad .da { opacity: .4; }
+/* Unreachable: through the gate, lost on the way to a server whose light is out. */
+[data-s="502"] .i-pk, [data-s="503"] .i-pk, [data-s="504"] .i-pk { --t: rgba(255, 255, 255, .85); --l: rgba(255, 255, 255, .55); --r: rgba(255, 255, 255, .35); }
+[data-s="502"] .i-lane.bad path, [data-s="503"] .i-lane.bad path, [data-s="504"] .i-lane.bad path { stroke: #fff; }
+[data-s="502"] .i-lane.off path, [data-s="503"] .i-lane.off path, [data-s="504"] .i-lane.off path { stroke: var(--i-bad-t); }
+[data-s="502"] .i-lane.off .da, [data-s="503"] .i-lane.off .da, [data-s="504"] .i-lane.off .da { opacity: .8; }
+[data-s="502"] .i-led, [data-s="503"] .i-led, [data-s="504"] .i-led { fill: var(--i-bad-l); }
+[data-s="502"] .bp-pk, [data-s="503"] .bp-pk, [data-s="504"] .bp-pk { animation: in-run 4.4s linear infinite; }
+@keyframes in-run {
+  0% { transform: translate(-47.9px, 27.6px); opacity: 0; }
+  8% { opacity: 1; }
+  45% { transform: none; opacity: 1; }
+  56%, 100% { transform: translate(5.8px, -3.4px); opacity: 0; }
+}
+/* A gateway with no site yet has nothing to look up: no request id, no time. */
+[data-r="w"] .mx-card { display: none; }

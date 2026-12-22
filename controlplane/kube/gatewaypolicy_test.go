@@ -186,3 +186,31 @@ func TestConvertCarriesSettings(t *testing.T) {
 		t.Errorf("settings not carried: %+v", res.Gateway.Settings)
 	}
 }
+
+func TestGatewayPolicyLocation(t *testing.T) {
+	ps := ResolveGatewayPolicies([]v1alpha1.GatewayPolicy{
+		gwPolicy("shop", "tune", "edge", 0, func(s *v1alpha1.GatewayPolicySpec) {
+			s.Location = &v1alpha1.SiteLocation{Name: "香港", Country: "HK", Lat: "22.3193", Lon: "114.1694"}
+		}),
+	}, map[policy.ObjectRef]bool{shopEdge: true}, 0)
+	if l := ps.Location(shopEdge); l == nil || l.Name != "香港" || l.Lat != 22.3193 || l.Lon != 114.1694 {
+		t.Fatalf("%+v", l)
+	}
+	for name, loc := range map[string]v1alpha1.SiteLocation{
+		"lat out":  {Name: "x", Lat: "95", Lon: "0"},
+		"not num":  {Name: "x", Lat: "north", Lon: "0"},
+		"bad name": {Name: "a\nb", Lat: "0", Lon: "0"},
+	} {
+		// A bad location is said and not shown; the limits beside it stay
+		// in force.
+		ps := ResolveGatewayPolicies([]v1alpha1.GatewayPolicy{gwPolicy("shop", "tune", "edge", 0, func(s *v1alpha1.GatewayPolicySpec) {
+			n := int64(100)
+			s.Location, s.MaxConnections = &loc, &n
+		})},
+			map[policy.ObjectRef]bool{shopEdge: true}, 0)
+		st := ps.Status[policy.ObjectRef{Namespace: "shop", Name: "tune"}]
+		if st.Reason != GatewayPolicyAccepted || !strings.Contains(st.Message, "location is not shown") || ps.Location(shopEdge) != nil || ps.MaxConnections(shopEdge) != 100 {
+			t.Errorf("%s: %+v", name, st)
+		}
+	}
+}

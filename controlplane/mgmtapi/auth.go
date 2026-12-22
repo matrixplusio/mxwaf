@@ -29,6 +29,8 @@ type User struct {
 	// account is set for a web UI account's session; such a user is
 	// authorised by its account, never by SubjectAccessReview.
 	account *accounts.Account
+	// token is set for a host's API token (hosttokens.go).
+	token *accounts.APIToken
 }
 
 // key is the user written out in full, for cache keys: two users that
