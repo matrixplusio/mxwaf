@@ -7,4 +7,5 @@
 # Embedded into the binary (go:embed); the build fails without it.
 !inventory/default.json
 !challenge/page/*
+!envoycfg/deniedpage/*
 **/*_test.go
